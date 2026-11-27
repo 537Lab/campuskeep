@@ -1,0 +1,31 @@
+// Actual frontend functions; fixed data, denied IO and controlled save replies.
+const fs=require('fs'),vm=require('vm'),assert=require('assert'),path=require('path');
+const root=path.resolve(__dirname,'..'),el={innerHTML:'',textContent:'',style:{},addEventListener(){}};
+const nav=['classroom','tasks','news'].map(tab=>({dataset:{tab},hidden:false,classList:{toggle(){}}}));
+const sandbox={URLSearchParams,Date,console,document:{querySelector(){return el},querySelectorAll(s){return s==='aside nav a[data-tab]'?nav:[]},getElementById(){return null},addEventListener(){},visibilityState:'visible'},window:{addEventListener(){}},location:{hash:'#news',search:''},setInterval(){},setTimeout(){},clearTimeout(){},fetch(){throw Error('Unexpected IO')}};
+vm.createContext(sandbox);vm.runInContext(fs.readFileSync(root+'/src/web/app.js','utf8'),sandbox);
+const run=code=>vm.runInContext(code,sandbox);let checks=0;const check=fn=>{fn();checks++};
+run(`S={tasks:[{key:'course_1/assignments/1',kind:'canvas',title:'Report',source_due:1900000000,recorded_source_due_at:1900000000,personal_due:2000000000,due_epoch:2000000000,due_basis:'personal_due_override',deadline_authoritative:false},{key:'course_2/assignments/2',kind:'canvas',title:'Project',source_due:1950000000,recorded_source_due_at:1950000000,personal_due:1800000000,due_epoch:1800000000,due_basis:'personal_due_override',deadline_authoritative:false}],courses:[],news_timeline:[{key:'notice-b',kind:'announcements',text:'Due 2020-01-01',related_tasks:[{key:'course_2/assignments/2'}]},{key:'notice-c',kind:'announcements',text:'Due 2019-01-01',source_published_at:'2030-01-01T00:00:00Z'},{key:'notice-a',kind:'announcements',related_tasks:[{key:'course_1/assignments/1'}]}]};newsSort='deadline'`);
+check(()=>assert.deepEqual(Array.from(run('selectedNews().map(n=>n.key)')),['notice-a','notice-b','notice-c']));
+check(()=>assert.equal(run('relatedNewsDate(S.news_timeline[0]).epoch'),1950000000));
+check(()=>{const date=run('relatedSourceDate({source_unlock_at:1800000000,personal_due:1800000000})');assert.equal(date.epoch,null);assert.equal(date.kind,'undated')});
+check(()=>{run('renderNews()');assert(el.innerHTML.includes('无相关截止 · 公告与资料仍保留'));assert.equal((el.innerHTML.match(/data-news-key=/g)||[]).length,3);assert(el.innerHTML.includes('个人目标'));assert(el.innerHTML.includes('data-news-view="latest"'));assert(el.innerHTML.includes('data-news-view="deadline"'))});
+check(()=>{run('S.news_timeline[0].source_published_at="2031-01-01T00:00:00Z";newsSort="published"');assert.equal(run('selectedNews()[0].key'),'notice-b')});
+check(()=>{const html=run('assignmentWorkEntry({kind:"canvas",key:"course_1/assignments/3",text:"<p>Read.</p>",work_entry:{status:"AVAILABLE",requirements:{},original_text:"<script>text only</script>",submission:{allowed_extensions:["pdf","zip"]}}})');assert(html.includes('原文未说明'));assert(html.includes('允许格式不等于必须提交这些文件'));assert(html.includes('&lt;script&gt;'));assert(!html.includes('<script>'))});
+(async()=>{
+ const status={textContent:''},small={textContent:''},submit={disabled:false},controls=[];
+ const form={elements:{},querySelector(s){return s==='#preferences-status'?status:null},querySelectorAll(){return controls}};
+ for(const id of ['overview','news','tasks','files','classroom','ai']){let input={name:'module_'+id,checked:id!=='ai',disabled:false,closest(s){return s==='#preferences-form'?form:{querySelector(){return small}}}};form.elements[input.name]=input;controls.push(input)}controls.push(submit);
+ sandbox.moduleInput=form.elements.module_classroom;
+ run('settingsToken="synthetic";preferenceRevision="revision1";displayPreferences.module_visibility.classroom=true');
+ let resolve,request;sandbox.saveStub=async(url,options)=>{request={url,options};return new Promise(r=>resolve=r)};run('localJSON=saveStub');
+ sandbox.moduleInput.checked=false;let pending=run('saveModuleVisibility(moduleInput)');
+ check(()=>assert.equal(nav[0].hidden,true));
+ check(()=>{let payload=JSON.parse(request.options.body);assert.equal(payload.revision,'revision1');assert.equal(payload.values.module_visibility.classroom,false);assert.equal(payload.values.ai_announcement_enabled,undefined);assert.equal(request.options.headers['X-Canvas-Study-Token'],'synthetic')});
+ resolve({response:{ok:false},value:{error:'preferences_conflict'}});await pending;
+ check(()=>{assert.equal(nav[0].hidden,false);assert.equal(sandbox.moduleInput.checked,true);assert(status.textContent.includes('保存冲突'));assert(controls.every(n=>!n.disabled));assert.equal(run('preferenceRevision'),'revision1')});
+ sandbox.moduleInput.checked=false;pending=run('saveModuleVisibility(moduleInput)');let values=JSON.parse(request.options.body).values;
+ resolve({response:{ok:true},value:{values,revision:'revision2'}});await pending;
+ check(()=>{assert.equal(nav[0].hidden,true);assert.equal(run('preferenceRevision'),'revision2');assert(status.textContent.includes('后台采集与通知不受此开关控制'))});
+ console.log(JSON.stringify({checks,passed:checks,scope:'Actual frontend VM; no browser/native/provider acceptance',external_attempts:0}));
+})().catch(e=>{console.error(e);process.exitCode=1});

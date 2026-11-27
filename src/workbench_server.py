@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""Private loopback workbench. Optional explicit AI; no arbitrary file access."""
+import sys
+# A single bounded offline-startup trace stays in the private native service log.
+# Cancel immediately once the private runtime is active; no recurring watchdog.
+if '--offline-rc' in sys.argv:
+    import faulthandler
+    faulthandler.dump_traceback_later(4, repeat=False)
+import contextlib
+import stat
+import argparse,datetime,hashlib,http.server,json,mimetypes,os,re,secrets,signal,socket,sqlite3,subprocess,sys,threading,time,urllib.parse,uuid
+from pathlib import Path
+# -I deliberately excludes cwd/script paths; admit only this frozen entry's source.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from platform_compat import lock_file, unlock_file, open_path_native, verify_safe_tree_windows, safe_chmod, platform_name
+OFFLINE_RC = '--offline-rc' in sys.argv
+if OFFLINE_RC:
+    from rc_runtime import activate
+    RC_PRIVATE = activate()
+    faulthandler.cancel_dump_traceback_later()
+from service_resources import resource_files, resource_digest
+from workbench_store import Store,load,iso,source_index
+from classroom_library import Library
+from native_reminders import Bridge
+from change_feed import feed
+from news_timeline import build_timeline
+from assignment_workflow import project as project_assignment_workflow
+from study_briefs import Worker,enrich,automatic_target
+from power_state import lid_state
+from trust_coverage import coverage
+from module_registry import settings_snapshot, documentation_page
+import ui_preferences
+import integration_settings
+import reminder_preferences
+import reminder_policy
+import reminder_local_candidates
+from local_files import Catalog, history_snapshot
+from study_portal import completed_source_generation, STALE_HOURS
+from settings import APP_BUNDLE_NAME, APP_EXECUTABLE_NAME, config_path, data_root, load_config, user_home, canvas_url
+def _web_root():
+    if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+        bundled = Path(sys._MEIPASS) / 'src' / 'web'
+        if bundled.is_dir():
+            return bundled
+    return Path(__file__).resolve().parent / 'web'
+
+PORT=18474
+RUNNING_SHA=hashlib.sha256(Path(__file__).read_bytes()).hexdigest() if Path(__file__).is_file() else hashlib.sha256(b'').hexdigest()
+_res_root=_web_root() if getattr(sys,'frozen',False) else Path(__file__).parent
+RUNNING_RESOURCES_SHA=resource_digest(resource_files(_res_root)) if _res_root.is_dir() else ''
+RUNNING_PYTHON_SHA=hashlib.sha256(Path(sys.executable).resolve().read_bytes()).hexdigest() if Path(sys.executable).is_file() else hashlib.sha256(b'').hexdigest()
+
+def default_native_binary():
+    return user_home()/'Applications'/APP_BUNDLE_NAME/'Contents'/'MacOS'/APP_EXECUTABLE_NAME
+
+class Workbench:
+    def __init__(self,root,recordings,binary):
+        self.root=Path(root);self.store=Store(root);self.library=Library(root,recordings,self.store);self.bridge=Bridge(self.store,binary)
+        self.token=secrets.token_urlsafe(32);self.lock=threading.RLock();self.process=None;self.job=None;self.closed=False;self.feed_cache=(None,[])
+        self.catalog_lock=threading.Lock();self.catalog_thread=None
+        self.catalog_snapshot={'rows':[],'error':None,'at':0,'state':'pending'}
+        self.briefs=Worker(root,config_path().parent/'translation_config.json')
+        self.integrations=integration_settings.Settings(config_path(),self.briefs.config)
+    def settings_overview(self):
+        return settings_snapshot(config_path(), self.briefs.config, self.bridge.binary) | {'read_only': False, 'module_catalog_read_only': True, 'integration_configuration_writable': True, 'preferences': ui_preferences.snapshot(), 'token': self.token, 'integrations':self.integrations.snapshot()}
+    def reminders_preview(self):
+        preferences = reminder_preferences.snapshot()
+        return reminder_local_candidates.inventory(self.root, preferences['values'], now=time.time()) | {
+            'preferences': preferences, 'token': self.token}
+    def recordings_snapshot(self):
+        # macOS directory consent and large-file hashing must not block DDL,
+        # health, or notifications. Retain the last catalog if access fails.
+        with self.catalog_lock:
+            if (self.catalog_thread is None or not self.catalog_thread.is_alive()) and time.time()-self.catalog_snapshot['at']>30:
+                self.catalog_snapshot['state']='loading'
+                self.catalog_thread=threading.Thread(target=self.scan_recordings,daemon=True)
+                self.catalog_thread.start()
+            return dict(self.catalog_snapshot)
+    def scan_recordings(self):
+        try:rows=self.library.catalog();error=None
+        except PermissionError:rows=None;error='macOS 尚未允许读取录音目录。请允许 CampusKeep 访问“文稿”；其他学习功能仍可使用。'
+        except OSError as e:rows=None;error='录音目录访问失败：'+type(e).__name__
+        except Exception as e:rows=None;error='录音索引未完成：'+type(e).__name__
+        with self.catalog_lock:
+            self.catalog_snapshot.update(error=error,at=time.time(),state='failed' if error else 'ready')
+            if rows is not None:self.catalog_snapshot['rows']=rows
+    def jobs(self):
+        with self.store.db() as c:return [dict(id=r[0],kind=r[1],target=r[2],status=r[3],created=r[4],updated=r[5],result=load_json(r[6])) for r in c.execute('select * from jobs order by created desc limit 30')]
+    def job_state(self,jid,status,result=None):
+        with self.store.db() as c:c.execute('update jobs set status=?,updated=?,result=? where id=?',(status,time.time(),json.dumps(result or {}),jid))
+    def enqueue(self,kind,target):
+        with self.store.db() as c:
+            old=c.execute("select id from jobs where kind=? and target=? and status in ('queued','running','deferred')",(kind,target)).fetchone()
+            if old:return old[0]
+            jid=uuid.uuid4().hex;c.execute('insert into jobs values(?,?,?,?,?,?,?)',(jid,kind,target,'queued',time.time(),time.time(),'{}'))
+        return jid
+    def briefs_digest(self):
+        """Track both the index and full translated details before publishing."""
+        folder=self.root/'assistant_shared'
+        paths=[folder/'STUDY_BRIEFS.md',*sorted((folder/'briefs').glob('*.md'))]
+        if not paths[0].exists():return None
+        digest=hashlib.sha256()
+        for path in paths:
+            digest.update(str(path.relative_to(folder)).encode())
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+        return digest.hexdigest()
+    def news(self):
+        stamp=load(self.root/'LAST_COMPLETED_RUN.json').get('at')
+        # A cached run stamp never proves the canonical bytes remain readable.
+        # Re-query only the guarded disposable snapshot; preserve prior rows on failure.
+        with history_snapshot(self.root) as connection:rows=feed(self.root,connection=connection)
+        self.feed_cache=(stamp,rows)
+        seen=set(self.store.setting('seen_news',[]))
+        rows=[]
+        for item in self.feed_cache[1]:
+            events=[dict(event,read=event['id'] in seen) for event in item.get('events',[item])]
+            rows.append(dict(item,events=events,event_ids=[e['id'] for e in events],
+                             read=all(e['read'] for e in events),
+                             read_count=sum(e['read'] for e in events),
+                             unread_count=sum(not e['read'] for e in events)))
+        return rows
+    def overview(self):
+        index,index_status=source_index(self.root/'assistant_shared/STUDY_INDEX.json')
+        recordings=self.recordings_snapshot()
+        priorities=self.store.setting('content_priorities',{});checks=self.store.setting('content_step_checks',{})
+        retries=load(self.root/'content_briefs/retries.json')
+        manual=set(load(self.root/'content_briefs/manual_requests.json',[]))
+        def item_view(item):
+            row=enrich(self.root,item,priorities.get(item['key']),checks.get(item['key']))
+            retry=retries.get(row['content_hash'],{})
+            attempts=retry.get('attempts',0)
+            if attempts:
+                row['brief_retry']={'status':'manual_retry_required' if retry.get('exhausted') else 'retry_wait','attempts':attempts,'reason':retry.get('reason'),'retry_after':retry.get('retry_after')}
+            elif row['content_hash'] in manual:
+                row['brief_retry']={'status':'queued_for_retry','attempts':0}
+            elif item.get('kind')=='announcements' and not automatic_target(item) and (not row.get('brief') or row['brief'].get('mode')!='full'):
+                row['brief_retry']={'status':'archived','attempts':0}
+            else:row['brief_retry']=None
+            return row
+        items={i['key']:item_view(i) for i in index.get('items',[])}
+        tasks=[dict(t,**{k:items[t.get('source_key',t['key'])][k] for k in ('policy','brief','action_steps','content_hash','brief_retry')}) if t.get('source_key',t['key']) in items else t for t in self.store.tasks()]
+        source_rows={}
+        for i in items.values():
+            if isinstance(i.get('source'),str) and i['source']:source_rows.setdefault(i['source'],[]).append(i)
+        by_source={source:rows[0] for source,rows in source_rows.items() if len(rows)==1}
+        news_status={'status':'AVAILABLE','note':'当前缓存的变化记录；时效请核对来源观察。 / Cached changes; check source observation freshness.'}
+        try:
+            if index_status['status']=='UNAVAILABLE':raise ValueError('source_index_unavailable')
+            source_news=self.news()
+        except (sqlite3.Error,OSError,ValueError,KeyError,TypeError):
+            source_news=self.feed_cache[1];news_status={'status':'UNAVAILABLE','note':'本地变化记录暂时不可读取，不表示没有变化；个人待办仍可使用。 / Local change records unavailable, not empty; personal tasks remain usable.'}
+        news=[dict(n,**{k:by_source[n['source']][k] for k in ('policy','brief','action_steps','content_hash','brief_retry','key')}) if n.get('source') in by_source else enrich(self.root,n,priorities.get(n['key']),checks.get(n['key'])) for n in source_news]
+        announcements=[i for i in items.values() if i['kind']=='announcements']
+        timeline=[]
+        if news_status['status']=='AVAILABLE':
+            try:
+                with history_snapshot(self.root) as connection:
+                    timeline=build_timeline(connection,announcements,news,set(self.store.setting('seen_news',[])))
+            except (sqlite3.Error,OSError,ValueError,KeyError,TypeError):
+                news_status={'status':'UNAVAILABLE','note':'时间索引暂时不可读取，数量与时间未知；来源和个人数据保留。 / Timeline unavailable; source and personal data retained.'}
+        files=Catalog(self.root,canvas_url())
+        for row in tasks:row['local_files']=files.association(row.get('source_key',row['key']),items.get(row.get('source_key',row['key'])))
+        for row in items.values():row['local_files']=files.association(row['key'],row)
+        for row in news:row['local_files']=files.association(row.get('key'),items.get(row.get('key')))
+        for row in timeline:row['local_files']=files.association(row.get('key'),items.get(row.get('key')))
+        project_assignment_workflow(self.root,items,tasks,news,timeline,canvas_url(),files)
+        return {'source_index_status':index_status,'local_files':files.view(),'news_status':news_status,'news_timeline':timeline,'tasks':tasks,'news':news,'announcements':announcements,
+                'candidates':self.store.candidates(),'decks':index.get('decks',[]),'courses':index.get('courses',[]),
+                'lectures':recordings['rows'],'lecture_error':recordings['error'],'lecture_state':recordings['state'],'jobs':self.jobs(),'now':iso(time.time()),
+                'health':{k:load(self.root/(k+'.json')) for k in ['RUN_RESULT','LAST_COMPLETED_RUN','SOURCE_GENERATION','CLOUD_RESULT','SCHEDULE_STATE','SYNC_PROGRESS','NOTIFICATION_STATUS','RETRY_STATE']},
+                'offline_replay':load(self.root/'OFFLINE_REPLAY.json'),
+                'source_health':index.get('source_health',[]),'trust_coverage':coverage(index.get('source_health',[]),completed_source_generation(self.root),stale_hours=STALE_HOURS),'native_available':Path(self.bridge.binary).is_file(),'reminders':self.store.setting('reminders_status',{}),'desktop':self.store.setting('desktop_status',{}),'desktop_native':self.store.setting('desktop_native_status',{}),
+                'background_error':self.store.setting('background_error'),'token':self.token,'version':1,
+                'runtime':{'pid':os.getpid(),'parent_pid':os.getppid(),'server_sha256':RUNNING_SHA},'briefs_status':self.briefs.status()}
+    def deck_file(self,key):
+        index=load(self.root/'assistant_shared/STUDY_INDEX.json')
+        deck=next((x for x in index.get('decks',[]) if x['key']==key),None)
+        if not deck:raise ValueError('file_not_found')
+        files=Catalog(self.root,canvas_url())
+        match=re.fullmatch(r'((?:course|group)_[1-9][0-9]{0,19})/([1-9][0-9]{0,19})',str(key))
+        entry=next((e for e in files.entries if match and (e['scope'],e['file_id'])==match.groups() and e['version']==deck.get('version')),None)
+        if not entry:raise ValueError('local_file_not_found')
+        verified=files.open_verified(entry['key'])
+        if str(verified.path)!=deck.get('path') or verified.path.suffix.lower() not in ('.pdf','.ppt','.pptx'):
+            verified.stream.close();raise ValueError('local_file_unsafe')
+        return verified
+    def file_path(self,kind,key):
+        if kind=='media':return Path(self.library.get(key)['source'])
+        if kind=='deck':
+            with self.deck_file(key) as verified:return verified.path
+        raise ValueError('invalid_file_kind')
+    def action(self,body):
+        name=body.get('action');key=body.get('key')
+        with self.lock:
+            if name in ('priority','step_check'):
+                items=load(self.root/'assistant_shared/STUDY_INDEX.json').get('items',[])
+                if not any(i['key']==key for i in items) and not any(i['key']==key for i in self.news()):raise ValueError('source_not_found')
+                setting='content_priorities' if name=='priority' else 'content_step_checks';values=self.store.setting(setting,{})
+                if name=='priority':
+                    from study_policy import LABELS,positive_canvas_points
+                    value=body.get('value')
+                    if value and value not in LABELS:raise ValueError('invalid_priority')
+                    source=next((i for i in items if i['key']==key),None)
+                    if source and positive_canvas_points(source) and value not in ('','graded',None):
+                        raise ValueError('Canvas 显示正分值，必须保留最高优先级；如评分设置有误，请核对课程原文')
+                    if value:values[key]=value
+                    else:values.pop(key,None)
+                    self.store.set_setting('native_dirty',True)
+                else:
+                    step=body.get('step','')
+                    if not isinstance(body.get('checked'),bool) or not re.fullmatch('[0-9a-f]{64}:\\d{1,3}',step):raise ValueError('invalid_step')
+                    values.setdefault(key,{})[step]=body['checked']
+                self.store.set_setting(setting,values)
+                if name=='priority':
+                    self.store.export_tasks();self.briefs.export();self.enqueue('publish','briefs')
+                return {'ok':True}
+            if name=='task':return self.store.save_task(body)
+            if name=='task_save_status':return self.store.task_save_status(body.get('operation_id'),key)
+            if name=='retry_brief':return self.briefs.retry_failed(key)
+            if name=='add_task':key=self.store.add_task(body);self.store.set_setting('native_dirty',True);self.store.export_tasks();return {'key':key}
+            if name=='read_news':
+                ids=set(self.store.setting('seen_news',[])); selected=set(body.get('ids',[key])); ids=ids-selected if body.get('read') is False else ids|selected; self.store.set_setting('seen_news',sorted(ids));return {'ok':True}
+            if name=='note':self.library.get(key);self.store.save_note(key,body['segment'],body['value']);return {'ok':True}
+            if name=='lecture_date':
+                value=body.get('value');datetime.date.fromisoformat(value);self.library.get(key);self.store.set_setting('lecture_date:'+key,value);self.library.cache.pop(key,None);return {'ok':True}
+            if name=='export':
+                result=self.library.export(key,cloud=body.get('cloud') is True)
+                if result['cloud_queued']:result['job']=self.enqueue('publish','classroom')
+                return result
+            if name=='transcribe':
+                row=self.library.get(key)
+                if row['status']=='paused':
+                    marker=Path(row['output'])/'暂停.json'
+                    # User pressed Continue for this exact recording; archive the marker.
+                    if marker.exists():marker.rename(marker.with_name('暂停已解除_'+str(int(time.time()))+'.json'))
+                return {'job':self.enqueue('transcribe',key)}
+            if name=='pause':
+                row=self.library.get(key)
+                if row.get('output'):(Path(row['output'])/'暂停.json').write_text(json.dumps({'reason':'user_paused','at':iso(time.time())}),encoding='utf-8')
+                for job in self.jobs():
+                    if job['kind']=='transcribe' and job['target']==key and job['status'] in ('queued','running','deferred'):self.job_state(job['id'],'paused')
+                if self.job and self.job['target']==key and self.process:self.process.terminate()
+                return {'ok':True}
+            if name in ('authorize', 'reminders_plan'):return self.bridge.plan()
+            if name=='reminders_inspect':return self.bridge.inspect(authorize_read=body.get('authorize_read') is True)
+            if name=='reminders_apply':return self.bridge.apply(body.get('plan_digest'), authorize_write=body.get('authorize_write') is True)
+            if name=='native_sync':return self.bridge.plan()
+            if name in ('open_local_file','reveal_local_file','copy_local_file'):
+                if set(body)!={'action','key'} or not isinstance(key,str):raise ValueError('local_file_invalid_action')
+                path=Catalog(self.root,canvas_url()).resolve(key)
+                if name=='copy_local_file' or sys.platform not in ('darwin','win32'):return {'ok':True,'path':str(path),'status':'VERIFIED_PATH'}
+                try:
+                    ok = open_path_native(path, reveal=(name=='reveal_local_file'))
+                except (OSError,subprocess.TimeoutExpired):raise ValueError('local_file_open_failed') from None
+                if not ok:raise ValueError('local_file_open_failed')
+                return {'ok':True,'status':'OPEN_REQUESTED'}
+            if name=='open':
+                kind=body.get('kind')
+                if kind not in ('deck','media','recordings'):raise ValueError('invalid_file_kind')
+                path=self.library.recordings if kind=='recordings' else self.file_path(kind,key)
+                open_path_native(path, reveal=False);return {'ok':True}
+            if name=='semester_archive_preview':
+                from semester_archive import preview_archive
+                return preview_archive(self, scopes=body.get('scopes'))
+            if name=='semester_archive_export':
+                from semester_archive import export_archive
+                return export_archive(
+                    self,
+                    scopes=body.get('scopes'),
+                    include_files=bool(body.get('include_files', True)),
+                    include_notes=bool(body.get('include_notes', True)),
+                    create_zip=bool(body.get('create_zip', True)),
+                )
+            if name=='reveal_archive_export':
+                from semester_archive import reveal_archive
+                return reveal_archive(self, body.get('archive_id'))
+            raise ValueError('unknown_action')
+    def tick(self):
+        last_native=last_notify=last_briefs_publish=0
+        self.briefs.start()
+        # Only jobs owned by this queue are resumed after a server restart.
+        for j in self.jobs():
+            if j['status']=='running':self.job_state(j['id'],'deferred',{'reason':'server_restarted'})
+        while not self.closed:
+            try:
+                self.step()
+                if lid_state()!='closed':
+                    digest=self.briefs_digest()
+                    if digest and time.time()-last_briefs_publish>300 and digest!=self.store.setting('briefs_publish_verified_hash'):
+                        self.enqueue('publish','briefs')
+                        last_briefs_publish=time.time()
+                    if time.time()-last_native>300 or self.store.setting('native_dirty',False):
+                        with self.lock:
+                            self.bridge.sync();self.store.set_setting('native_dirty',False);self.store.export_tasks()
+                        last_native=time.time()
+                    if time.time()-last_notify>60:self.deliver();last_notify=time.time()
+            except Exception as e:self.store.set_setting('background_error',{'at':time.time(),'reason':type(e).__name__,'status':'unresolved'})
+            time.sleep(3)
+    def step(self):
+        with self.lock:
+            if self.process:
+                if self.process.poll() is None:
+                    if self.job['kind']=='transcribe' and lid_state()=='closed':self.process.terminate();self.job_state(self.job['id'],'deferred',{'reason':'lid_closed'})
+                    return
+                job=self.job;code=self.process.returncode
+                state=next(j for j in self.jobs() if j['id']==job['id'])['status']
+                if state not in ('paused','deferred'):
+                    result={'exit_code':code}
+                    if job['kind']=='publish' and code==0:
+                        from workbench_store import epoch
+                        remote=load(self.root/'CLOUD_REFRESH_RESULT.json')
+                        if remote.get('status') not in ('verified','disabled','local_mirror_written_remote_unverified') or (epoch(remote.get('at')) or 0)<job['updated']:
+                            code=75;result={'exit_code':code,'reason':'publication_not_yet_verified'}
+                        elif job['target']=='briefs':
+                            # A translation may finish while rclone uploads. In that
+                            # case the next tick must publish the newer content too.
+                            current=self.briefs_digest()
+                            if current and current==job.get('briefs_digest'):
+                                self.store.set_setting('briefs_publish_verified_hash',current)
+                            else:result['newer_briefs_pending']=True
+                    logfile=self.root/'workbench_jobs'/(job['id']+'.log')
+                    try:
+                        with logfile.open('rb') as log:
+                            log.seek(max(0,logfile.stat().st_size-8192));lines=log.read().decode('utf-8',errors='replace').splitlines()
+                        for line in reversed(lines):
+                            if line.startswith('{'):
+                                result.update(load_json(line));break
+                    except OSError:pass
+                    self.job_state(job['id'],'done' if code==0 else ('paused' if code==77 else ('deferred' if code in (75,76) else 'failed')),result)
+                self.process=None;self.job=None;self.library.cache.clear()
+            if lid_state()=='closed':return
+            jobs=[j for j in self.jobs() if j['status']=='queued' or j['status']=='deferred' and time.time()-j['updated']>60]
+            if not jobs:return
+            job=jobs[-1]
+            if job['kind']=='authorize':
+                # Retained legacy queue jobs cannot install/apply implicitly.
+                self.job_state(job['id'],'failed',{'status':'reviewed_plan_required'});return
+            if job['kind']=='publish':cmd=[sys.executable,str(Path(__file__).parent/'sync.py'),'--publish-only']
+            else:
+                cmd=[sys.executable,str(Path(__file__).parent/'classroom_worker.py'),str(self.root),str(self.library.recordings),job['target']]
+            log=self.root/'workbench_jobs';log.mkdir(exist_ok=True)
+            with (log/(job['id']+'.log')).open('a') as out:self.process=subprocess.Popen(cmd,stdout=out,stderr=out,env=dict(os.environ,PYTHONUNBUFFERED='1'))
+            self.job=job
+            if job['kind']=='publish' and job['target']=='briefs':self.job['briefs_digest']=self.briefs_digest()
+            self.job_state(job['id'],'running',{'pid':self.process.pid})
+    def deliver(self):
+        folder=self.root/'desktop_outbox';sent=set(self.store.setting('desktop_delivered',[]));last={}
+        translation=self.briefs.status();issue=translation.get('status')
+        active_translation_id=None
+        # Automatic backoff is self-healing and should remain visible in Health,
+        # without creating a desktop alert for every model formatting retry.
+        if issue in ('provider_required','credential_required','error','needs_review'):
+            signature=issue+':'+str(translation.get('provider'))+':'+str(translation.get('reason'))
+            active_translation_id='translation-'+hashlib.sha256(signature.encode()).hexdigest()[:20]
+            if self.store.setting('briefs_reported_issue')!=signature:
+                from study_briefs import atomic
+                payload={'id':active_translation_id,'at':time.time(),'title':'中文解读需要处理','body':translation.get('reason') or '部分中文内容尚未生成。原文、同步和已生成译文仍可使用。','route':'health'}
+                atomic(folder/(payload['id']+'.json'),payload);self.store.set_setting('briefs_reported_issue',signature)
+        # Old unread items remain in the inbox; deliver only recent unsent requests.
+        for p in sorted(folder.glob('*.json')):
+            payload=load(p)
+            if payload.get('id') in sent:continue
+            if str(payload.get('id','')).startswith('translation-') and payload['id']!=active_translation_id:
+                sent.add(payload['id']);continue
+            if time.time()-payload.get('at',0)>86400:sent.add(payload['id']);continue
+            result=self.bridge.call('notify',payload);last=result
+            if result.get('status')=='accepted':sent.add(payload['id'])
+            else:break
+        if last:self.store.set_setting('desktop_status',dict(last,at=time.time()))
+        native=self.bridge.call('notification_status')
+        if native.get('status')=='notification_status':self.store.set_setting('desktop_native_status',dict(native,at=time.time()))
+        self.store.set_setting('desktop_delivered',sorted(sent))
+
+def load_json(s):
+    try:return json.loads(s)
+    except (ValueError,TypeError):return {}
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version='CampusKeep/1'
+    def setup(self):
+        self.request.settimeout(3)
+        super().setup()
+    def log_message(self,*args):pass
+    def valid_host(self):return self.headers.get('Host') in ('127.0.0.1:'+str(self.server.server_port),'localhost:'+str(self.server.server_port))
+    def reply(self,status,value,mime='application/json; charset=utf-8'):
+        payload=json.dumps(value,ensure_ascii=False).encode() if not isinstance(value,bytes) else value
+        try:
+            self.send_response(status);self.send_header('Content-Type',mime);self.send_header('Content-Length',str(len(payload)))
+            self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer')
+            self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.end_headers();self.wfile.write(payload)
+        except (BrokenPipeError,ConnectionResetError):pass  # Window closed/reloaded.
+    def do_GET(self):
+        if not self.valid_host():return self.reply(403,{'error':'invalid_host'})
+        q=urllib.parse.urlsplit(self.path);args=urllib.parse.parse_qs(q.query);wb=self.server.wb
+        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/identity','/api/state','/api/preferences','/api/settings','/api/calendar.ics'):
+            return self.reply(403,{'error':'rc_offline_operation_disabled'})
+        try:
+            if q.path=='/api/calendar.ics':
+                from calendar_export import export_ics_bytes, VALID_MODES
+                mode=(args.get('mode') or ['both'])[0]
+                if mode not in VALID_MODES:return self.reply(400,{'error':'invalid_calendar_mode'})
+                filename={'both':'campuskeep-schedule.ics','official':'campuskeep-official.ics','personal':'campuskeep-personal.ics'}[mode]
+                payload=export_ics_bytes(wb.overview(),mode=mode)
+                self.send_response(200);self.send_header('Content-Type','text/calendar; charset=utf-8')
+                self.send_header('Content-Disposition',f'attachment; filename="{filename}"')
+                self.send_header('Content-Length',str(len(payload)));self.send_header('Cache-Control','no-store')
+                self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer')
+                self.send_header('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+                self.end_headers();self.wfile.write(payload);return
+            if q.path=='/api/identity':return self.reply(200,service_identity(wb.root,self.server.no_background))
+            if q.path=='/api/reminders-preview':return self.reply(200,wb.reminders_preview())
+            if q.path=='/api/reminders-plan':return self.reply(200,wb.bridge.plan())
+            if q.path=='/api/integration-settings':return self.reply(200,wb.integrations.snapshot())
+            if q.path=='/api/preferences':return self.reply(200,ui_preferences.snapshot())
+            if q.path=='/api/settings':return self.reply(200,wb.settings_overview())
+            if q.path.startswith('/docs/'):
+                page=documentation_page(q.path[len('/docs/'):],Path(__file__).parent)
+                return self.reply(404,{'error':'not_found'}) if page is None else self.reply(200,page,'text/html; charset=utf-8')
+            if q.path=='/api/state':return self.reply(200,wb.overview())
+            if q.path=='/api/lecture':return self.reply(200,wb.library.analyze(args['id'][0]))
+            if q.path=='/media':
+                if OFFLINE_RC:return self.reply(403,{'error':'rc_offline_operation_disabled'})
+                return self.stream(wb.file_path('media',args['key'][0]))
+            if q.path=='/file':
+                with wb.deck_file(args['key'][0]) as verified:return self.stream(verified.path,attachment=True,verified=verified)
+            allowed={'/':'index.html','/app.js':'app.js','/command-palette.js':'command-palette.js','/app.css':'app.css','/favicon.svg':'favicon.svg','/favicon.png':'favicon.png'}
+            if q.path in allowed:
+                path=_web_root()/allowed[q.path]
+                if q.path=='/':
+                    # A long-lived WKWebView can retain old JS across app updates.
+                    # Version the asset URLs from the installed bytes, rather than
+                    # relying on a manual hard reload or a release-specific string.
+                    page=path.read_text(encoding='utf-8')
+                    cfg = getattr(getattr(wb, 'desktop_sync', None), 'config', {}) or {}
+                    modern_offline = bool(cfg.get('rc4') or cfg.get('rc52') or cfg.get('demo_semester'))
+                    if OFFLINE_RC and modern_offline:
+                        pass
+                    elif OFFLINE_RC and getattr(wb, 'desktop_sync', None) and wb.desktop_sync.configured:
+                        page=page.replace('<main id="main-content">','<main id="main-content"><p class="rc2-mode-note">CampusKeep 候选版 · 资料保存在这台 Mac。点击同步并确认后获取 Canvas 更新；逐门显示采集进度与未完成情况。</p>')
+                    elif OFFLINE_RC:
+                        page=page.replace('<main id="main-content">','<main id="main-content"><p role="status">CampusKeep RC · 离线历史缓存 / Offline saved data · 网络同步、AI、凭据及提醒事项操作禁用。Effective DDL: DEFERRED。</p>')
+                    for asset in ('app.js','command-palette.js','app.css'):
+                        if (path.parent/asset).is_file():
+                            revision=hashlib.sha256((path.parent/asset).read_bytes()).hexdigest()[:12]
+                            page=page.replace('/'+asset+'"','/'+asset+'?v='+revision+'"')
+                    return self.reply(200,page.encode(),mimetypes.guess_type(path)[0]+'; charset=utf-8')
+                return self.reply(200,path.read_bytes(),mimetypes.guess_type(path)[0]+'; charset=utf-8')
+            return self.reply(404,{'error':'not_found'})
+        except sqlite3.Error:return self.reply(400,{'error':'local_source_unavailable'})
+        except (OSError,ValueError,KeyError) as e:return self.reply(400,{'error':str(e) if isinstance(e,ValueError) else type(e).__name__})
+    def do_POST(self):
+        if OFFLINE_RC and self.path not in ('/api/action','/api/preferences'):
+            return self.reply(403,{'error':'rc_offline_operation_disabled'})
+        if not self.valid_host():return self.reply(403,{'error':'invalid_host'})
+        origin=self.headers.get('Origin');expected='http://'+self.headers['Host']
+        if origin!=expected or not secrets.compare_digest(self.headers.get('X-Canvas-Study-Token',''),self.server.wb.token):return self.reply(403,{'error':'request_not_from_workbench'})
+        try:
+            length=int(self.headers.get('Content-Length','0'))
+            if length<2 or length>100000:raise ValueError('request_size')
+            if self.path in ('/api/integration-settings','/api/integration-credential'):
+                if self.headers.get('Content-Type','').split(';')[0].strip().lower()!='application/json':
+                    raise ValueError('integration_content_type')
+                if self.headers.get('Transfer-Encoding') or length>16384:raise ValueError('integration_request_size')
+                try:payload=json.loads(self.rfile.read(length))
+                except (ValueError,UnicodeError):raise ValueError('integration_invalid') from None
+                try:
+                    operation=self.server.wb.integrations.credential if self.path=='/api/integration-credential' else self.server.wb.integrations.save
+                    return self.reply(200,operation(payload))
+                except (OSError,ValueError,KeyError,TypeError) as error:
+                    allowed={'integration_busy','integration_invalid','integration_unavailable','integration_consent_required','integration_conflict','integration_other_active_provider_requires_manual_review','integration_legacy_secret_requires_manual_migration','integration_managed_provider_conflict','credential_invalid','credential_configuration_unavailable','credential_save_failed'}
+                    label=str(error) if isinstance(error,ValueError) and str(error) in allowed else 'integration_unavailable'
+                    return self.reply(409 if label=='integration_conflict' else 400,{'error':label})
+            if self.path in ('/api/preferences','/api/reminders-policy'):
+                if length>4096:raise ValueError('preferences_invalid')
+                try:payload=json.loads(self.rfile.read(length))
+                except (ValueError,UnicodeError):raise ValueError('preferences_invalid') from None
+                return self.reply(200,(reminder_preferences if self.path=='/api/reminders-policy' else ui_preferences).save(payload))
+            if self.path!='/api/action':return self.reply(404,{'error':'not_found'})
+            return self.reply(200,self.server.wb.action(json.loads(self.rfile.read(length))))
+        except sqlite3.Error:return self.reply(400,{'error':'local_source_unavailable'})
+        except (OSError,ValueError,KeyError) as e:return self.reply(400,{'error':str(e) if isinstance(e,ValueError) else type(e).__name__})
+    def stream(self,path,attachment=False,verified=None):
+        if verified and not verified.unchanged():raise ValueError('local_file_changed')
+        size=os.fstat(verified.stream.fileno()).st_size if verified else path.stat().st_size;start=0;end=size-1;status=200
+        range_value=self.headers.get('Range')
+        if range_value:
+            match=re.fullmatch(r'bytes=(\d*)-(\d*)',range_value)
+            if not match or not any(match.groups()):return self.reply(416,{'error':'invalid_range'})
+            a,b=match.groups()
+            if a:start=int(a);end=min(int(b) if b else end,end)
+            else:start=max(0,size-int(b))
+            if start>end:return self.reply(416,{'error':'invalid_range'})
+            status=206
+        self.send_response(status);self.send_header('Content-Type',mimetypes.guess_type(path)[0] or 'application/octet-stream')
+        if attachment:self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+urllib.parse.quote(path.name))
+        self.send_header('Accept-Ranges','bytes');self.send_header('Content-Length',str(end-start+1));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff')
+        if status==206:self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
+        self.end_headers()
+        try:
+            with contextlib.nullcontext(verified.stream) if verified else path.open('rb') as f:
+                f.seek(start);left=end-start+1
+                while left:
+                    data=f.read(min(262144,left))
+                    if not data:break
+                    self.wfile.write(data);left-=len(data)
+        except (BrokenPipeError,ConnectionResetError):pass
+
+def path_identity(path):
+    return hashlib.sha256(str(Path(path).expanduser().resolve()).encode()).hexdigest()
+
+def service_identity(root,no_background):
+    # Never expose paths, configuration, request tokens or domain data here.
+    return {'application':'CampusKeep','protocol':1,'server_sha256':RUNNING_SHA,
+            'code_resources_sha256':RUNNING_RESOURCES_SHA,'python_sha256':RUNNING_PYTHON_SHA,
+            'root_identity':path_identity(root),'config_identity':path_identity(config_path()),
+            'no_background':bool(no_background)}
+
+@contextlib.contextmanager
+def writer_lease(root):
+    # Refuse aliasing at every directory component and at the lock file.
+    root=Path(root).expanduser().absolute()
+    if sys.platform=='win32':
+        safe_root=verify_safe_tree_windows(root)
+        safe_root.mkdir(parents=True,exist_ok=True)
+        lock_path=safe_root/'.workbench-writer.lock'
+        if lock_path.exists():
+            verify_safe_tree_windows(lock_path)
+        with lock_path.open('a+b') as handle:
+            if not handle.tell():
+                handle.write(b'\x00');handle.flush()
+            try:lock_file(handle,exclusive=True,nonblocking=True)
+            except (BlockingIOError,OSError):raise RuntimeError('workbench_writer_already_running') from None
+            try:yield
+            finally:unlock_file(handle)
+        return
+    directory=os.open('/',os.O_RDONLY|os.O_DIRECTORY)
+    handle=None
+    try:
+        for part in root.parts[1:]:
+            try:child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=directory)
+            except FileNotFoundError:
+                try:os.mkdir(part,0o700,dir_fd=directory)
+                except FileExistsError:pass
+                child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=directory)
+            os.close(directory);directory=child
+        info=os.fstat(directory)
+        if info.st_uid!=os.getuid() or info.st_mode&0o022:raise ValueError('unsafe_workbench_root')
+        handle=os.open('.workbench-writer.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600,dir_fd=directory)
+        info=os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid!=os.getuid() or info.st_mode&0o077:
+            raise ValueError('unsafe_workbench_writer_lock')
+        try:lock_file(handle,exclusive=True,nonblocking=True)
+        except BlockingIOError:raise RuntimeError('workbench_writer_already_running') from None
+        yield
+    finally:
+        if handle is not None:os.close(handle)
+        os.close(directory)
+
+def main():
+    config=load_config()
+    p=argparse.ArgumentParser();p.add_argument('--root',default=str(data_root()));p.add_argument('--recordings',default=str(Path(config['recordings_root']).expanduser()));p.add_argument('--binary',default=str(default_native_binary()));p.add_argument('--port',type=int,default=PORT);p.add_argument('--no-background',action='store_true');p.add_argument('--offline-rc',action='store_true');p.add_argument('--listen-fd',type=int);a=p.parse_args()
+    channel=config.get('app_channel')
+    dynamic=channel in ('beta','stable') and a.listen_fd==0 and 0<a.port<65536
+    if a.offline_rc and ((not dynamic and a.port not in (18591, 18592, 18593, 18594, 18595, 18596, 18597, 18598, 18599, 18601, 18602, 18603, 18604)) or not a.no_background):raise ValueError('rc_launch_contract')
+    # Bind before initializing any writable store; fail without touching data if occupied.
+    if a.listen_fd is not None:
+        if not dynamic or not a.offline_rc:raise ValueError('inherited_listener_requires_channel')
+        inherited=socket.fromfd(a.listen_fd,socket.AF_INET,socket.SOCK_STREAM)
+        if inherited.getsockname()!=('127.0.0.1',a.port) or inherited.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)!=socket.SOCK_STREAM:
+            inherited.close();raise ValueError('inherited_listener_identity_mismatch')
+        # SO_ACCEPTCONN is not queryable on every supported macOS/Python pair.
+        # listen is idempotent for the already reserved native listener.
+        inherited.listen(16)
+        server=http.server.ThreadingHTTPServer(('127.0.0.1',a.port),Handler,bind_and_activate=False)
+        server.socket.close();server.socket=inherited
+        server.server_address=inherited.getsockname();server.server_name='127.0.0.1';server.server_port=a.port
+        os.close(a.listen_fd)
+    else:
+        if channel:raise ValueError('channel_requires_inherited_listener')
+        server=http.server.ThreadingHTTPServer(('127.0.0.1',a.port),Handler)
+    try:
+        with writer_lease(a.root):
+            if channel:
+                from data_lifecycle import migrate_schema
+                migrate_schema(Path(a.root).parent)
+            wb=Workbench(a.root,a.recordings,str(RC_PRIVATE/'disabled-native') if OFFLINE_RC else a.binary);server.wb=wb;server.no_background=a.no_background
+            if OFFLINE_RC:
+                from rc_runtime import configure
+                configure(wb)
+            if channel:
+                from sync import atomic, packed
+                atomic(Path(a.root).parent/'logs/runtime.json', packed({'pid':os.getpid(),'parent_pid':os.getppid(),'port':a.port,
+                    'root_identity':path_identity(a.root),'resources':RUNNING_RESOURCES_SHA}))
+            if not a.no_background:threading.Thread(target=wb.tick,daemon=True).start()
+            if OFFLINE_RC and channel:
+                threading.Thread(target=wb.daily_driver.run,daemon=True,name='campuskeep-app-automation').start()
+            def stop(_signal,_frame):raise KeyboardInterrupt
+            signal.signal(signal.SIGTERM,stop)
+            try:server.serve_forever()
+            except KeyboardInterrupt:pass
+            finally:
+                wb.closed=True
+                wb.briefs.closed=True
+                if wb.process and wb.process.poll() is None:
+                    wb.process.terminate()
+                    try:wb.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:wb.process.kill();wb.process.wait(timeout=2)
+                    if wb.job:wb.job_state(wb.job['id'],'deferred',{'reason':'server_restarted'})
+    finally:server.server_close()
+if __name__=='__main__':main()

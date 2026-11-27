@@ -1,0 +1,389 @@
+"""Fail-closed, offline desktop profile; reuse the existing Store and Workbench."""
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+import threading
+import subprocess
+from contextlib import contextmanager
+
+# A dispatch capability exists only while a Catalog-verified descriptor is held.
+_launch = threading.local()
+_network = threading.local()
+_legacy_read = threading.local()
+DEMO = False
+
+
+@contextmanager
+def legacy_source_read(root):
+    """Admit only recognized old stores for an explicit, read-only preview.
+
+    This capability cannot admit a writable SQLite URI or another file in an
+    old application's directory, and is removed before applying target changes.
+    """
+    from legacy_import import allowed_source_paths
+    root=Path(root).absolute()
+    if root not in allowed_source_paths() or root.resolve() != root:
+        raise PermissionError('legacy_unrecognized_source')
+    paths={root/'workbench.sqlite3',root/'history.sqlite3',root/'assistant_shared/STUDY_INDEX.json'}
+    previous=getattr(_legacy_read,'paths',set())
+    _legacy_read.paths=paths
+    try:
+        yield
+    finally:
+        _legacy_read.paths=previous
+
+
+def legacy_read_allowed(path, database=None):
+    path=Path(path).absolute()
+    if path not in getattr(_legacy_read,'paths',set()) or path.resolve() != path:
+        return False
+    if database is not None:
+        from urllib.parse import urlsplit, parse_qs
+        if not database.startswith('file:') or parse_qs(urlsplit(database).query) != {'mode':['ro']}:
+            return False
+    return True
+
+@contextmanager
+def manual_network():
+    """Thread-scoped exception for an explicitly requested C1-L desktop GET."""
+    _network.enabled = True
+    try:
+        yield
+    finally:
+        _network.enabled = False
+
+def check_launch(executable, argv):
+    capability = getattr(_launch, "capability", None)
+    if not capability or executable != "/usr/bin/open" or tuple(argv) != capability[0]:
+        raise PermissionError("rc_process_disabled")
+    verified = capability[1]
+    if getattr(_launch, "archive_mode", False):
+        target = Path(verified).resolve()
+        import settings
+        exports_root = (Path(settings.base_dir()) / "exports").resolve()
+        if target.parent != exports_root or target.is_symlink() or not target.is_dir():
+            raise PermissionError("rc_file_open_disabled")
+        return
+    from local_files import anchored_stream
+    if not verified.unchanged():
+        raise PermissionError("rc_file_open_disabled")
+    with anchored_stream(verified.path) as current:
+        info = os.fstat(current.fileno())
+        if verified.signature != tuple(getattr(info, k) for k in ("st_dev", "st_ino", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")):
+            raise PermissionError("rc_file_open_disabled")
+
+def dispatch_archive_reveal(target):
+    """仅允许揭示 private/exports 目录内已验证存在的学期档案文件夹。"""
+    import settings
+    from platform_compat import is_reparse_or_symlink, open_path_native, verify_safe_tree_windows
+    exports_root = (Path(settings.base_dir()) / "exports").resolve()
+    resolved = Path(target).resolve()
+    if resolved.parent != exports_root or is_reparse_or_symlink(resolved) or not resolved.is_dir():
+        raise ValueError("archive_path_unavailable")
+    if sys.platform == "win32":
+        verify_safe_tree_windows(resolved)
+        if not open_path_native(resolved, reveal=True):
+            raise ValueError("archive_reveal_failed")
+        return {"ok": True, "status": "OPEN_REQUESTED"}
+    argv = ["/usr/bin/open", "-R", str(resolved)]
+    _launch.capability = (tuple(argv), resolved)
+    _launch.archive_mode = True
+    try:
+        check_launch(argv[0], argv)
+        result = subprocess.run(argv, timeout=10, check=False, capture_output=True)
+        if result.returncode:
+            raise ValueError("archive_reveal_failed")
+        return {"ok": True, "status": "OPEN_REQUESTED"}
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("archive_reveal_failed") from None
+    finally:
+        _launch.capability = None
+        _launch.archive_mode = False
+
+def dispatch_verified(verified, action):
+    if action not in ("open_local_file", "reveal_local_file", "open_local_folder"):
+        raise ValueError("local_file_invalid_action")
+    if action == "open_local_file" and verified.path.suffix.lower() not in (".pdf", ".ppt", ".pptx", ".doc", ".docx", ".xlsx", ".csv", ".txt", ".md", ".png", ".jpg", ".jpeg", ".zip", ".ipynb", ".json", ".tsv", ".sql", ".rtf", ".tar", ".gz", ".7z"):
+        raise ValueError("rc_verified_pdf_required")
+    target = verified.path.parent if action == "open_local_folder" else verified.path
+    if sys.platform == "win32":
+        from platform_compat import open_path_native, verify_safe_tree_windows
+        if not verified.unchanged():
+            raise PermissionError("rc_file_open_disabled")
+        verify_safe_tree_windows(target)
+        if not open_path_native(target, reveal=(action == "reveal_local_file")):
+            raise ValueError("local_file_open_failed")
+        return {"ok": True, "status": "OPEN_REQUESTED"}
+    argv = ["/usr/bin/open"] + (["-R"] if action == "reveal_local_file" else []) + [str(target)]
+    _launch.capability = (tuple(argv), verified)
+    try:
+        check_launch(argv[0], argv)
+        result = subprocess.run(argv, timeout=10, check=False, capture_output=True)
+        if result.returncode:
+            raise ValueError("local_file_open_failed")
+        return {"ok": True, "status": "OPEN_REQUESTED"}
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("local_file_open_failed") from None
+    finally:
+        _launch.capability = None
+
+
+
+def activate():
+    global DEMO
+    os.umask(0o077)
+    args = sys.argv
+    root = Path(args[args.index('--root') + 1]).absolute()
+    config = Path(os.environ['CAMPUSKEEP_CONFIG']).absolute()
+    if root.resolve() != root or config.parent != root.parent or root.name != 'data':
+        raise ValueError('rc_isolation_required')
+    private = root.parent
+    for path in (private, root, config):
+        info = path.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077 or stat.S_ISLNK(info.st_mode):
+            raise ValueError('rc_private_permissions_required')
+    value = json.loads(config.read_text(encoding="utf-8"))
+    from demo_semester import enabled as demo_enabled
+    DEMO = demo_enabled(root)
+    if value.get('demo_semester') and not DEMO:
+        raise ValueError('demo_requires_offline_synthetic_config')
+    if value.get('data_root') != str(root) or value.get('rc_offline') is not True:
+        raise ValueError('rc_config_required')
+    channel = value.get('app_channel')
+    if channel is not None:
+        from app_channels import channel_root
+        marker = json.loads((private/'channel.json').read_text(encoding="utf-8"))
+        if channel not in ('beta','stable') or private != channel_root(channel) or marker.get('channel') != channel or marker.get('version') != 1:
+            raise ValueError('channel_isolation_required')
+    (private/'tmp').mkdir(mode=0o700, exist_ok=True)
+    (private/'logs').mkdir(mode=0o700, exist_ok=True)
+    tempfile.tempdir = str(private/'tmp')
+    os.chdir(private)
+    # CPython's open audit event omits dir_fd. Validate its actual directory
+    # before the event, preserving the existing no-follow atomic writers.
+    original_open = os.open
+    def guarded_open(path, flags, mode=0o777, *, dir_fd=None):
+        if isinstance(path, (str, bytes)) and flags & (os.O_WRONLY|os.O_RDWR|os.O_CREAT):
+            target = Path(os.fsdecode(path))
+            if not target.is_absolute():
+                base = Path(fcntl.fcntl(dir_fd, 50, bytes(1024)).split(b'\0')[0].decode()) if dir_fd is not None else private
+                target = base/target
+            if not target.resolve().is_relative_to(private):
+                raise PermissionError('rc_write_isolation')
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+    os.open = guarded_open
+
+    def audit(event, args):
+        if event in ('socket.connect', 'socket.connect_ex', 'socket.getaddrinfo') and not getattr(_network, 'enabled', False):
+            raise PermissionError('rc_network_disabled')
+        if event in ('os.system', 'os.posix_spawn', 'os.posix_spawnp'):
+            raise PermissionError('rc_process_disabled')
+        if event == 'subprocess.Popen':
+            check_launch(*args[:2])
+        if event == 'sqlite3.connect' and args[0] != ':memory:':
+            name = os.fsdecode(args[0])
+            original_name=name
+            if name.startswith('file:'):
+                from urllib.parse import urlsplit, unquote
+                name = unquote(urlsplit(name).path)
+            if not Path(name).resolve().is_relative_to(private) and not legacy_read_allowed(name,original_name):
+                raise PermissionError('rc_database_isolation')
+        if event == 'open' and isinstance(args[0], (str, bytes)):
+            path = Path(os.fsdecode(args[0])).absolute()
+            mode, flags = args[1:3]
+            writing = isinstance(mode, str) and any(c in mode for c in 'wax+') or isinstance(flags, int) and flags & (os.O_WRONLY|os.O_RDWR|os.O_CREAT)
+            if ('/Library/Application Support/' in str(path) or 'CityU-Study' in str(path)) and not (channel and path.resolve().is_relative_to(private)) and not (not writing and legacy_read_allowed(path)):
+                raise PermissionError('rc_formal_data_disabled')
+            if writing and not path.resolve().is_relative_to(private):
+                raise PermissionError('rc_write_isolation')
+    sys.addaudithook(audit)
+    import settings
+    settings.base_dir = lambda: private
+    with (private/'logs'/'lifecycle.jsonl').open('a') as stream:
+        stream.write(json.dumps({'event':'offline_service_start', 'network':'disabled'})+'\n')
+    return private
+
+
+def configure(wb):
+    wb.recordings_snapshot = lambda: {'rows':[], 'error':None, 'state':'disabled'}
+    original_overview = wb.overview
+    from desktop_sync import DesktopSync
+    desktop = DesktopSync(wb)
+    wb.desktop_sync = desktop
+    from desktop_files import DesktopFiles, DesktopDownload
+    files = DesktopFiles(wb, desktop)
+    download = DesktopDownload(wb, desktop, files)
+    from daily_driver import DailyDriver
+    daily = DailyDriver(wb, desktop, files, download)
+    wb.daily_driver=daily
+    from legacy_import import LegacyImporter
+    legacy = LegacyImporter(wb.root)
+    from ai_organizer import Organizer
+    wb.ai_organizer = Organizer(wb)
+    from assignment_intelligence import Intelligence
+    wb.assignment_intelligence = Intelligence(wb)
+    from channel_credentials import snapshot as connection_snapshot
+    def desktop_state():
+        return dict(desktop.state(), connection=connection_snapshot(wb, desktop.config))
+    def overview():
+        with wb.lock:
+            view = daily.project(dict(desktop.project(original_overview()), offline_rc=True, desktop_sync=desktop_state(), file_sync=files.state(), file_download=download.state(), workspace_preferences=wb.store.setting("rc4_preferences", {})))
+            preferences = wb.store.setting('rc53_task_priorities', {})
+            for task in view.get('tasks', []):
+                task['home_preference'] = preferences.get(task['key'], 'auto')
+                if task['home_preference'] == 'high' and task.get('action_class') not in ('complete','historical'):
+                    task['home_visible'] = True
+                elif task['home_preference'] == 'normal': task['home_rank'] = 80
+            from app_channels import runtime_info
+            view['application'] = runtime_info(wb.root)
+            auto=view.get('auto_sync',{})
+            view['application']['network_policy']='automatic_opt_in' if auto.get('mode')!='manual' and not auto.get('connection_required') and not auto.get('paused_reason') else 'manual_only'
+            view['legacy_import_status']=legacy.status()
+            from demo_semester import project as demo_project
+            return demo_project(wb.ai_organizer.project(wb.assignment_intelligence.project(view)), wb.root)
+    wb.overview = overview
+    original_settings = wb.settings_overview
+    def settings_overview():
+        value = original_settings()
+        from app_channels import runtime_info
+        value['application'] = runtime_info(wb.root)
+        return dict(value, offline_rc=True, integration_configuration_writable=False,
+                    desktop_sync=desktop_state(),
+                    note=('同步需课程同意，AI 仅在你确认时整理。Canvas 记录与个人计划分别保存。 / Course-consented sync and explicitly requested AI; source and personal state remain separate.' if desktop.configured else 'RC 离线候选版：仅显示历史资料和保存个人偏好；网络同步、凭据、AI、提醒事项及课堂集成操作禁用。 / Offline RC; external operations disabled.'))
+    wb.settings_overview = settings_overview
+    original = wb.action
+
+    def action(body):
+        name = body.get('action')
+        if DEMO and name not in {'task','task_save_status','add_task','new_task','bulk_tasks','undo_tasks',
+                                'activity_read','activity_priority','favorite_file','task_home_priority',
+                                'workspace_preferences','open_local_file','reveal_local_file',
+                                'preview_local_file','preview_item','read_text','reminders_preferences',
+                                'read_changes','semester_archive_preview','semester_archive_export','reveal_archive_export'}:
+            raise ValueError('demo_external_capability_disabled')
+        if name == 'semester_archive_preview':
+            from semester_archive import preview_archive
+            return preview_archive(wb, scopes=body.get('scopes'))
+        if name == 'semester_archive_export':
+            from semester_archive import export_archive
+            return export_archive(
+                wb,
+                scopes=body.get('scopes'),
+                include_files=bool(body.get('include_files', True)),
+                include_notes=bool(body.get('include_notes', True)),
+                create_zip=bool(body.get('create_zip', True)),
+            )
+        if name == 'reveal_archive_export':
+            from semester_archive import reveal_archive
+            return reveal_archive(wb, body.get('archive_id'))
+        if name == 'setup_canvas':
+            from channel_credentials import setup
+            return setup(wb,desktop,body)
+        if name == 'prepare_canvas_access':
+            from channel_credentials import prepare
+            return prepare(wb,desktop.config,body)
+        if name == 'authorize_canvas_access':
+            from channel_credentials import authorize
+            return authorize(wb,desktop.config,body)
+        if name == 'reuse_canvas_connection':
+            from channel_credentials import reuse
+            return reuse(wb,desktop.config,body)
+        if name == 'canvas_credential':
+            from channel_credentials import save
+            return save(wb, desktop.config, body)
+        if name == 'legacy_import_preview':
+            with wb.lock: return {'ok':True,'preview':legacy.preview()}
+        if name == 'legacy_import_apply':
+            if body.get('confirm') is not True: raise ValueError('legacy_explicit_choices_required')
+            with wb.lock:
+                result=legacy.apply(body.get('snapshot_id'),body.get('choices'))
+                wb.store.export_tasks()
+                return {'ok':True,'result':{k:result.get(k) for k in ('receipt_id','status','changed','repeated')}}
+        if name == 'legacy_import_undo':
+            with wb.lock:
+                result=legacy.undo(body.get('receipt_id'))
+                wb.store.export_tasks()
+                return {'ok':True,'result':{k:result.get(k) for k in ('receipt_id','status','changed','repeated')}}
+        if name == 'requirements_review': return wb.assignment_intelligence.action(body)
+        if name == 'ai_settings': return wb.ai_organizer.save(body)
+        if name == 'ai_test': return wb.ai_organizer.test(body)
+        if name == 'ai_preview': return wb.ai_organizer.preview(body)
+        if name == 'ai_clear': return wb.ai_organizer.clear(body)
+        if name == 'ai_edit': return wb.ai_organizer.edit(body)
+        if name == 'ai_summarize': return wb.ai_organizer.summarize(body)
+        if name == 'task_home_priority':
+            with wb.lock:
+                if body.get('value') not in ('auto','high','normal','hidden') or not any(t['key']==body.get('key') for t in wb.overview().get('tasks', [])): raise ValueError('invalid_priority')
+                values = wb.store.setting('rc53_task_priorities', {})
+                values[body['key']] = body['value']
+                wb.store.set_setting('rc53_task_priorities', values)
+            return {'ok': True}
+        if name in ('activity_read','activity_priority','favorite_file'):
+            from product_experience import action as experience_action
+            return experience_action(wb,body)
+        if name == 'configure_auto_sync': return daily.configure(body)
+        if name == 'task': return daily.edit(body)
+        if name == 'auto_sync_tick': return daily.tick(body.get('launch') is True)
+        if name == 'bulk_tasks': return daily.bulk(body)
+        if name == 'undo_tasks': return daily.undo(body)
+        if name == 'read_changes':
+            with wb.lock:
+                seen=set(wb.store.setting('rc5_seen_changes', []))
+                from daily_driver import changes
+                valid={r['id'] for r in changes(wb.root,set())}
+                selected=body.get('ids',[])
+                if not isinstance(selected,list) or not set(selected)<=valid: raise ValueError('invalid_changes')
+                wb.store.set_setting('rc5_seen_changes', sorted(seen|set(selected)))
+            return {'ok':True}
+        if name == 'workspace_preferences':
+            values={k:body[k] for k in ('density','theme','welcome_dismissed') if k in body}
+            if not values or set(body)-{'action','density','theme','welcome_dismissed'}: raise ValueError('invalid_preferences')
+            if 'welcome_dismissed' in values and type(values['welcome_dismissed']) is not bool: raise ValueError('invalid_preferences')
+            if 'density' in values and values['density'] not in ('compact','comfortable'): raise ValueError('invalid_density')
+            if 'theme' in values and values['theme'] not in ('light','dark','system'): raise ValueError('invalid_theme')
+            with wb.lock:
+                wb.store.set_setting('rc4_preferences', {**wb.store.setting('rc4_preferences',{}),**values})
+            return {'ok': True}
+        if name == 'sync_files':
+            if download.state().get('status') == 'running': raise ValueError('sync_already_running')
+            return files.start(body)
+        if name == 'download_file' and desktop.config.get('rc41') is True:
+            return download.start(body)
+        if name in ('discover_courses','select_courses'):
+            if files.state().get('status')=='running' or download.state().get('status')=='running': raise ValueError('sync_already_running')
+            return desktop.discover(body) if name=='discover_courses' else desktop.select_courses(body)
+        if name == 'manual_sync':
+            if files.state().get('status') == 'running' or download.state().get('status') == 'running':
+                raise ValueError('sync_already_running')
+            return desktop.start(body)
+        local = ('open_local_file', 'reveal_local_file', 'open_local_folder', 'copy_local_file')
+        if name in local or name == 'open' and body.get('kind') == 'deck':
+            # No caller path, URL, process argument or virtual folder ID is accepted.
+            expected = {'action', 'key', 'kind'} if name == 'open' else {'action', 'key'}
+            if set(body) != expected or not isinstance(body.get('key'), str):
+                raise ValueError('local_file_invalid_action')
+            from local_files import Catalog
+            from settings import canvas_url
+            with wb.lock:
+                handle = wb.deck_file(body['key']) if name == 'open' else Catalog(wb.root, canvas_url()).open_verified(body['key'])
+                with handle as verified:
+                    if name == 'copy_local_file':
+                        return {'ok': True, 'path': str(verified.path), 'status': 'VERIFIED_PATH'}
+                    result=dispatch_verified(verified, 'open_local_file' if name == 'open' else name)
+                    if name in ('open_local_file','open'):
+                        import time
+                        recent=wb.store.setting('rc52_recent_files',{})
+                        recent[body['key']]=time.time()
+                        wb.store.set_setting('rc52_recent_files',dict(sorted(recent.items(),key=lambda r:r[1],reverse=True)[:60]))
+                    return result
+        if name not in ('task', 'task_save_status', 'add_task', 'read_news', 'step_check'):
+            raise ValueError('rc_offline_operation_disabled')
+        return original(body)
+    wb.action = action

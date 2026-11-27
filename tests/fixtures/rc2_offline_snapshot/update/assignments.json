@@ -1,0 +1,32 @@
+[
+  {
+    "id": 990101,
+    "course_id": 990001,
+    "name": "【合成测试】任务 A · 有截止日期",
+    "description": "<p>合成测试数据，不对应任何真实课程；仅用于验证待办聚合、截止日期展示与跨课程隔离。</p>",
+    "due_at": "2026-10-24T15:59:00Z",
+    "created_at": "2026-10-19T01:00:00Z",
+    "updated_at": "2026-10-20T00:30:00Z",
+    "submission_types": ["online_upload"],
+    "allowed_extensions": ["pdf"],
+    "points_possible": 10,
+    "published": true,
+    "workflow_state": "published",
+    "html_url": "https://canvas.cityu.edu.hk/courses/990001/assignments/990101"
+  },
+  {
+    "id": 990102,
+    "course_id": 990001,
+    "name": "【合成测试】任务 B · 无截止日期",
+    "description": "<p>合成测试数据，用于验证无日期待办仍可与有日期待办分开显示。</p>",
+    "due_at": null,
+    "created_at": "2026-10-19T01:05:00Z",
+    "updated_at": "2026-10-19T01:05:00Z",
+    "submission_types": ["online_text_entry"],
+    "allowed_extensions": [],
+    "points_possible": 0,
+    "published": true,
+    "workflow_state": "published",
+    "html_url": "https://canvas.cityu.edu.hk/courses/990001/assignments/990102"
+  }
+]

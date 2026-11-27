@@ -1,0 +1,192 @@
+{
+  "dataset": "U2_FICTIONAL_COURSE_CONTENT",
+  "clock": "2026-10-14T12:00:00+08:00",
+  "courses": [
+    {
+      "id": 1,
+      "course_code": "CS3201",
+      "name": "数据管理与数据库设计",
+      "workflow_state": "available",
+      "enrollments": [
+        {
+          "enrollment_state": "active"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "course_code": "CS3302",
+      "name": "人机交互与产品设计",
+      "workflow_state": "available",
+      "enrollments": [
+        {
+          "enrollment_state": "active"
+        }
+      ]
+    }
+  ],
+  "announcements": [
+    {
+      "course_id": 1,
+      "id": 101,
+      "case": "clear_title_short",
+      "title": "本周实验课改到计算机实验室 B402",
+      "message": "<p>本周四的数据库实验课改在 B402 进行，上课时间仍为 14:00。请带上电脑，课前安装课程资料中的 SQLite 工具。</p>",
+      "posted_at": "2026-10-14T10:30:00+08:00",
+      "read": false
+    },
+    {
+      "course_id": 2,
+      "id": 102,
+      "case": "vague_title_long",
+      "title": "Important update",
+      "message": "<h2>小组原型评审安排</h2><p>下周二课堂进行第一轮原型评审。每组准备三张主要页面和一条完整操作流程，用五分钟演示用户如何完成核心任务。</p><p>请说明目标用户、用户希望解决的问题，以及你们如何根据访谈修改设计。页面可以使用纸面草图或可交互原型，本次不要求完成程序开发。</p><p>演示后每组有三分钟回答同学问题。请将其他组提出的问题记录在小组文档中，并在下一轮迭代时说明采纳或未采纳的原因。</p><p>评审顺序将于课堂开始时公布。缺席同学的安排请直接向教师询问；本公告没有说明替代评审方式。</p>",
+      "posted_at": "2026-10-14T09:00:00+08:00",
+      "read": false
+    },
+    {
+      "course_id": 1,
+      "id": 103,
+      "case": "attachment",
+      "title": "实验二：建表练习资料已发布",
+      "message": "<p>实验二建表练习资料已上传。请先阅读<a href=\"/courses/1/files/201\">实验二字段说明.txt</a>。</p><p>请从<a href=\"/courses/1/assignments/301\">实验二作业入口</a>核对要求并提交 PDF 报告与 ZIP 源码包；公告日期不作为个人截止日期。</p>",
+      "posted_at": "2026-10-13T16:00:00+08:00",
+      "read": true
+    },
+    {
+      "course_id": 2,
+      "id": 104,
+      "case": "date_change",
+      "title": "访谈报告提交日期调整",
+      "message": "<p>访谈报告原定 10 月 16 日提交，现调整为 10 月 20 日 23:59。报告要求保持不变，请以 Canvas 作业页面显示的日期为准。</p><p>本公告仅说明访谈报告，不涉及小组原型评审。</p><p>查看<a href=\"https://canvas.example/courses/2/assignments/302\">用户访谈报告作业入口</a>核对日期及提交要求。</p>",
+      "posted_at": "2026-10-13T14:00:00+08:00",
+      "updated_at": "2026-10-14T08:00:00+08:00",
+      "read": false
+    },
+    {
+      "course_id": 1,
+      "id": 105,
+      "case": "missing_publication",
+      "title": "答疑安排",
+      "message": "<p>数据库设计答疑在周五 16:00 进行，地点为 B405。请带上你在实体关系图练习中遇到的问题。</p>",
+      "posted_at": null,
+      "read": false
+    },
+    {
+      "course_id": 2,
+      "id": 106,
+      "case": "empty_insufficient",
+      "title": "",
+      "message": "",
+      "posted_at": null,
+      "read": null
+    },
+    {
+      "course_id": 2,
+      "id": 107,
+      "case": "missing_title_with_body",
+      "title": "",
+      "message": "<p>下次设计课请带纸和笔，我们将练习把用户访谈记录转成流程草图。</p>",
+      "posted_at": "2026-10-12T10:00:00+08:00",
+      "read": true
+    }
+  ],
+  "assignments": [
+    {
+      "course_id": 1,
+      "id": 301,
+      "case": "explicit_requirements",
+      "name": "实验二：设计学生选课数据库",
+      "description": "<h2>实验二提交要求</h2><p>设计 Student 与 Enrollment 两张表，并说明主键、外键及选择原因。提交 2 个文件：一份 PDF 设计报告和一份 ZIP SQL 源码包。</p><p>PDF 文件命名为 studentID_lab2_report.pdf，ZIP 文件命名为 studentID_lab2_source.zip；请将 studentID 替换为本人学号。</p><p>在 Canvas 作业页面上传 PDF 与 ZIP 文件；先运行 SQL 检查建表结果。</p><p>实验材料：<a href=\"/courses/1/files/201\">实验二字段说明.txt</a>。</p><p>原文参考：<a href=\"https://www.sqlite.org/lang_createtable.html\">SQLite CREATE TABLE 文档</a>。</p>",
+      "due_at": "2026-10-16T23:59:00+08:00",
+      "unlock_at": "2026-10-12T09:00:00+08:00",
+      "points_possible": 10,
+      "submission": {
+        "workflow_state": "unsubmitted"
+      },
+      "submission_types": [
+        "online_upload"
+      ],
+      "allowed_extensions": [
+        "pdf",
+        "zip"
+      ],
+      "allowed_attempts": 3,
+      "lock_at": "2026-10-18T23:59:00+08:00"
+    },
+    {
+      "course_id": 2,
+      "id": 302,
+      "case": "date_needs_confirmation",
+      "name": "用户访谈报告",
+      "description": "<p>完成两次用户访谈，整理问题、主要发现和三条设计建议。提交不超过四页的 PDF。</p><p>请核对作业页面与日期调整公告；小组与个人日期可能不同。</p>",
+      "due_at": "2026-10-20T23:59:00+08:00",
+      "points_possible": 15,
+      "submission": {
+        "workflow_state": "unsubmitted"
+      }
+    },
+    {
+      "course_id": 2,
+      "id": 303,
+      "case": "available_not_due",
+      "name": "原型评审准备",
+      "description": "<p>准备三张主要页面和一条操作流程，课堂演示五分钟。此页面没有提供提交截止日期。</p>",
+      "due_at": null,
+      "unlock_at": "2026-10-14T09:00:00+08:00",
+      "points_possible": 0,
+      "submission": {
+        "workflow_state": "unsubmitted"
+      }
+    },
+    {
+      "course_id": 1,
+      "id": 304,
+      "case": "empty_assignment",
+      "name": "",
+      "description": "",
+      "due_at": null,
+      "submission": {
+        "workflow_state": "unknown"
+      }
+    },
+    {
+      "course_id": 1,
+      "id": 305,
+      "case": "submitted_distinct_local",
+      "name": "实验一：查询练习",
+      "description": "<p>上传 SELECT 查询练习答案，使用课程提供的数据表。</p>",
+      "due_at": "2026-10-13T23:59:00+08:00",
+      "points_possible": 5,
+      "submission": {
+        "workflow_state": "submitted"
+      }
+    }
+  ],
+  "personal_tasks": [
+    {
+      "id": "reading",
+      "title": "复习主键与外键，整理两道错题",
+      "course": "CS3201",
+      "due_at": "2026-10-14T20:00:00+08:00",
+      "note": "阅读课堂笔记第 3 节，重新写出两道练习的 SQL，并记录出错原因。",
+      "status": "todo"
+    },
+    {
+      "id": "questions",
+      "title": "准备下次用户访谈的问题",
+      "course": "CS3302",
+      "due_at": null,
+      "note": "写出五个开放式问题，避免在问题中暗示答案。",
+      "status": "doing"
+    },
+    {
+      "id": "overdue",
+      "title": "整理第一周数据库学习笔记",
+      "course": "CS3201",
+      "due_at": "2026-10-13T20:00:00+08:00",
+      "note": "补上实体、属性与关系的例子；这是我自己的复习计划。",
+      "status": "todo"
+    }
+  ]
+}

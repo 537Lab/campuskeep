@@ -1,0 +1,2117 @@
+{
+  "token": "synthetic-offline-only",
+  "application": {
+    "channel": "beta",
+    "notifications": "disabled_for_channel"
+  },
+  "courses": [
+    {
+      "scope": "course_1",
+      "code": "VIS201",
+      "course": "VIS201",
+      "course_name": "视觉与图像",
+      "term": {
+        "name": "2026 秋季"
+      }
+    },
+    {
+      "scope": "course_2",
+      "code": "NET202",
+      "course": "NET202",
+      "course_name": "计算机网络",
+      "term": {
+        "name": "2026 秋季"
+      }
+    },
+    {
+      "scope": "course_3",
+      "code": "SWE203",
+      "course": "SWE203",
+      "course_name": "软件工程",
+      "term": {
+        "name": "2026 秋季"
+      }
+    },
+    {
+      "scope": "course_4",
+      "code": "ML204",
+      "course": "ML204",
+      "course_name": "机器学习",
+      "term": {
+        "name": "2026 秋季"
+      }
+    },
+    {
+      "scope": "course_5",
+      "code": "DATA205",
+      "course": "DATA205",
+      "course_name": "数据工程",
+      "term": {
+        "name": "2026 秋季"
+      }
+    },
+    {
+      "scope": "course_6",
+      "code": "ECON206",
+      "course": "ECON206",
+      "course_name": "经济系统与人工智能",
+      "term": {
+        "name": "2026 秋季"
+      }
+    }
+  ],
+  "tasks": [
+    {
+      "id": "A",
+      "key": "course_2/assignments/1001",
+      "kind": "canvas",
+      "scope": "course_2",
+      "course": "NET202",
+      "title": "研究报告 · 第一部分",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/2/assignments/1001",
+      "source_due_at": "2026-10-28T23:59:00+08:00",
+      "source_due": 1793203140.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-28T23:59:00+08:00",
+      "due_epoch": 1793203140.0,
+      "canvas_status": {
+        "state": "submitted",
+        "label": "已提交",
+        "received": true,
+        "resolved": true,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": "2026-10-28T17:32:00+08:00",
+        "attempt": 1
+      },
+      "canvas_submission": "已提交",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "complete",
+      "action_label": "已完成",
+      "action_reason": "Canvas 记录已提交",
+      "action_summary": "Canvas 记录已提交",
+      "next_action_label": "查看完成记录",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "source_submitted"
+      ],
+      "next_action": "查看提交记录或教师反馈",
+      "next_action_kind": "review_submission",
+      "home_rank": 80,
+      "home_visible": false,
+      "action_timing": "later",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "complete",
+      "personal_focus": false
+    },
+    {
+      "id": "B",
+      "key": "course_4/assignments/1002",
+      "kind": "canvas",
+      "scope": "course_4",
+      "course": "ML204",
+      "title": "图像分类实验",
+      "status": "doing",
+      "personal_status": "doing",
+      "personal_progress_explicit": true,
+      "personal_due": 1793268000.0,
+      "note": "先核对结果图，再导出最终 PDF。",
+      "source": "https://canvas.invalid/courses/4/assignments/1002",
+      "source_due_at": "2026-10-29T23:59:00+08:00",
+      "source_due": 1793289540.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-29T18:00:00+08:00",
+      "due_epoch": 1793268000.0,
+      "canvas_status": {
+        "state": "unsubmitted",
+        "label": "未提交",
+        "received": false,
+        "resolved": false,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "未提交",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": [
+          {
+            "key": "demo-brief",
+            "file_id": "8101",
+            "scope": "course_4",
+            "course": "ML204",
+            "name": "Experiment-brief.pdf",
+            "status": "AVAILABLE",
+            "size": 2048,
+            "demo_content": "# Experiment brief\n\nSubmit the PDF of your completed notebook to Canvas.\nInclude your method and two result figures. Do not submit the dataset.\nThis is an individual assignment."
+          },
+          {
+            "key": "demo-notebook",
+            "file_id": "8102",
+            "scope": "course_4",
+            "course": "ML204",
+            "name": "Starter.ipynb",
+            "status": "NOT_DOWNLOADED",
+            "size": 4096
+          }
+        ]
+      },
+      "work_entry": {
+        "original_text": "Submit the PDF of your completed notebook to Canvas. Include your method and two result figures. Do not submit the dataset. This is an individual assignment.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": [
+            {
+              "label": "PDF",
+              "evidence": [
+                "Submit the PDF of your completed notebook to Canvas."
+              ]
+            },
+            {
+              "label": "Notebook",
+              "evidence": [
+                "Submit the PDF of your completed notebook to Canvas."
+              ]
+            }
+          ],
+          "status": "EXPLICIT_SOURCE"
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "near_deadline",
+      "action_label": "临近截止",
+      "action_reason": "个人目标将在7天内到达；你标记为进行中",
+      "action_summary": "个人目标将在7天内到达",
+      "next_action_label": "继续任务",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "personal_target_near",
+        "personal_doing"
+      ],
+      "next_action": "查看作业要求，安排下一步",
+      "next_action_kind": "review_requirements",
+      "home_rank": 0,
+      "home_visible": true,
+      "action_timing": "near",
+      "action_basis": "personal",
+      "action_scope": "personal_plan",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "open",
+      "inbox_group": "doing",
+      "personal_focus": false
+    },
+    {
+      "id": "C",
+      "key": "course_5/assignments/1003",
+      "kind": "canvas",
+      "scope": "course_5",
+      "course": "DATA205",
+      "title": "数据库设计报告",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/5/assignments/1003",
+      "source_due_at": "2026-10-30T23:59:00+08:00",
+      "source_due": 1793375940.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-30T23:59:00+08:00",
+      "due_epoch": 1793375940.0,
+      "canvas_status": {
+        "state": "unknown",
+        "label": "状态不可用",
+        "received": false,
+        "resolved": false,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "状态不可用",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "near_deadline",
+      "action_label": "临近截止",
+      "action_reason": "Canvas 截止日期在7天内；尚无可确认的提交记录",
+      "action_summary": "Canvas 截止日期在7天内",
+      "next_action_label": "查看要求与提交记录",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "source_due_near",
+        "submission_unknown"
+      ],
+      "next_action": "查看作业要求；提交状态需在 Canvas 核对",
+      "next_action_kind": "verify_submission",
+      "home_rank": 8,
+      "home_visible": true,
+      "action_timing": "near",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "needs",
+      "personal_focus": true
+    },
+    {
+      "id": "D",
+      "key": "course_2/assignments/1004",
+      "kind": "canvas",
+      "scope": "course_2",
+      "course": "NET202",
+      "title": "网络测量记录",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/2/assignments/1004",
+      "source_due_at": "2026-10-28T23:59:00+08:00",
+      "source_due": 1793203140.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": false,
+      "deadline_authoritative": true,
+      "deadline_actionable": false,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-28T23:59:00+08:00",
+      "due_epoch": 1793203140.0,
+      "canvas_status": {
+        "state": "unsubmitted",
+        "label": "待核对 · 上次未提交",
+        "received": false,
+        "resolved": false,
+        "current": false,
+        "observed_at": "2026-10-26T09:00:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "待核对 · 上次未提交",
+      "canvas_submission_status": "observed",
+      "actionable": false,
+      "observed_at": "2026-10-26T09:00:00+08:00",
+      "date_observed_at": "2026-10-26T09:00:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "actionable",
+      "action_label": "待核对提交状态",
+      "action_reason": "按最近保存日期：Canvas 截止日期已过；能否补交尚未确认；提交状态尚未重新确认",
+      "action_summary": "按最近保存日期：Canvas 截止日期已过",
+      "next_action_label": "查看要求与提交记录",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "source_due_elapsed",
+        "acceptance_unconfirmed",
+        "source_not_current"
+      ],
+      "next_action": "先查看要求与资料；提交前在 Canvas 核对当前状态",
+      "next_action_kind": "verify_source",
+      "home_rank": 65,
+      "home_visible": true,
+      "action_timing": "overdue",
+      "action_basis": "last_observation",
+      "action_scope": "submission",
+      "action_freshness": "stale_or_unverified",
+      "action_observed_at": "2026-10-26T09:00:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "needs",
+      "personal_focus": true
+    },
+    {
+      "id": "E",
+      "key": "course_3/assignments/1005",
+      "kind": "canvas",
+      "scope": "course_3",
+      "course": "SWE203",
+      "title": "课堂展示 · 设计取舍",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": true,
+      "personal_due": 1793325600.0,
+      "note": "",
+      "source": "https://canvas.invalid/courses/3/assignments/1005",
+      "source_due_at": "2026-10-30T23:59:00+08:00",
+      "source_due": 1793375940.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-30T10:00:00+08:00",
+      "due_epoch": 1793325600.0,
+      "canvas_status": {
+        "state": "no_online",
+        "label": "无需在线提交",
+        "received": false,
+        "resolved": false,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "on_paper"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "无需在线提交",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Present your design choices in class. No online submission is required. Bring your own notes.",
+        "submission": {
+          "submission_types": [
+            "on_paper"
+          ],
+          "allowed_extensions": []
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "near_deadline",
+      "action_label": "临近截止",
+      "action_reason": "个人目标将在7天内到达；无需在线提交，不代表线下工作已经完成",
+      "action_summary": "个人目标将在7天内到达",
+      "next_action_label": "查看要求与文件",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "personal_target_near",
+        "no_online_submission_required"
+      ],
+      "next_action": "查看线下或阅读要求，并自行记录完成进度",
+      "next_action_kind": "check_offline_work",
+      "home_rank": 0,
+      "home_visible": true,
+      "action_timing": "near",
+      "action_basis": "personal",
+      "action_scope": "personal_plan",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "needs",
+      "personal_focus": true
+    },
+    {
+      "id": "F",
+      "key": "course_1/assignments/1006",
+      "kind": "canvas",
+      "scope": "course_1",
+      "course": "VIS201",
+      "title": "图像滤波练习",
+      "status": "done",
+      "personal_status": "done",
+      "personal_progress_explicit": true,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/1/assignments/1006",
+      "source_due_at": "2026-10-29T20:00:00+08:00",
+      "source_due": 1793275200.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-29T20:00:00+08:00",
+      "due_epoch": 1793275200.0,
+      "canvas_status": {
+        "state": "unsubmitted",
+        "label": "未提交",
+        "received": false,
+        "resolved": false,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "未提交",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "complete",
+      "action_label": "已完成",
+      "action_reason": "你已标记个人完成",
+      "action_summary": "你已标记个人完成",
+      "next_action_label": "查看完成记录",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "personal_done"
+      ],
+      "next_action": "个人已完成；可在 Canvas 核对提交结果",
+      "next_action_kind": "review_completion",
+      "home_rank": 80,
+      "home_visible": false,
+      "action_timing": "later",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "open",
+      "inbox_group": "complete",
+      "personal_focus": false
+    },
+    {
+      "id": "G",
+      "key": "course_6/assignments/1007",
+      "kind": "canvas",
+      "scope": "course_6",
+      "course": "ECON206",
+      "title": "学期初阅读练习",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/6/assignments/1007",
+      "source_due_at": "2026-09-10T18:00:00+08:00",
+      "source_due": 1789034400.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": false,
+      "deadline_authoritative": true,
+      "deadline_actionable": false,
+      "canvas_due_state": "dated",
+      "due_at": "2026-09-10T18:00:00+08:00",
+      "due_epoch": 1789034400.0,
+      "canvas_status": {
+        "state": "unsubmitted",
+        "label": "待核对 · 上次未提交",
+        "received": false,
+        "resolved": false,
+        "current": false,
+        "observed_at": "2026-10-26T09:00:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "待核对 · 上次未提交",
+      "canvas_submission_status": "observed",
+      "actionable": false,
+      "observed_at": "2026-10-26T09:00:00+08:00",
+      "date_observed_at": "2026-10-26T09:00:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "historical",
+      "action_label": "历史记录",
+      "action_reason": "保存的截止或关闭时间已超过30天，未观察到需补交或重新提交的信号；提交状态尚未重新确认",
+      "action_summary": "保存的截止或关闭时间已超过30天，未观察到需补交或重新提交的信号",
+      "next_action_label": "查看要求与提交记录",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "old_due_without_current_obligation",
+        "source_not_current"
+      ],
+      "next_action": "先查看要求与资料；提交前在 Canvas 核对当前状态",
+      "next_action_kind": "verify_source",
+      "home_rank": 100,
+      "home_visible": false,
+      "action_timing": "past",
+      "action_basis": "last_observation",
+      "action_scope": "submission",
+      "action_freshness": "stale_or_unverified",
+      "action_observed_at": "2026-10-26T09:00:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "history",
+      "personal_focus": false
+    },
+    {
+      "id": "H",
+      "key": "course_3/assignments/1008",
+      "kind": "canvas",
+      "scope": "course_3",
+      "course": "SWE203",
+      "title": "复盘已提交的项目",
+      "status": "doing",
+      "personal_status": "doing",
+      "personal_progress_explicit": true,
+      "personal_due": 1793271600.0,
+      "note": "",
+      "source": "https://canvas.invalid/courses/3/assignments/1008",
+      "source_due_at": "2026-10-20T23:59:00+08:00",
+      "source_due": 1792511940.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-29T19:00:00+08:00",
+      "due_epoch": 1793271600.0,
+      "canvas_status": {
+        "state": "submitted",
+        "label": "已提交",
+        "received": true,
+        "resolved": true,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": "2026-10-28T17:32:00+08:00",
+        "attempt": 1
+      },
+      "canvas_submission": "已提交",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "near_deadline",
+      "action_label": "个人目标临近",
+      "action_reason": "个人目标将在7天内到达；Canvas 记录已提交；你的个人学习计划仍在进行；你标记为进行中",
+      "action_summary": "Canvas 已有提交记录；个人学习目标仍需完成",
+      "next_action_label": "继续个人目标",
+      "personal_work_remaining": true,
+      "action_reasons": [
+        "personal_target_near",
+        "source_submitted",
+        "personal_plan_remaining",
+        "personal_doing"
+      ],
+      "next_action": "继续个人学习目标，完成后标记个人完成",
+      "next_action_kind": "continue_personal_plan",
+      "home_rank": 0,
+      "home_visible": true,
+      "action_timing": "near",
+      "action_basis": "personal",
+      "action_scope": "personal_plan",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "doing",
+      "personal_focus": false
+    },
+    {
+      "id": "I",
+      "key": "course_4/assignments/1009",
+      "kind": "canvas",
+      "scope": "course_4",
+      "course": "ML204",
+      "title": "分类器报告 · 修订",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/4/assignments/1009",
+      "source_due_at": "2026-10-30T23:59:00+08:00",
+      "source_due": 1793375940.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-30T23:59:00+08:00",
+      "due_epoch": 1793375940.0,
+      "canvas_status": {
+        "state": "graded",
+        "label": "需要重新提交",
+        "received": true,
+        "resolved": false,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": true,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": "2026-10-28T17:32:00+08:00",
+        "attempt": 0,
+        "grade_visibility": "not_returned"
+      },
+      "canvas_submission": "已评分",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "near_deadline",
+      "action_label": "临近截止",
+      "action_reason": "Canvas 截止日期在7天内；Canvas 记录要求重新提交",
+      "action_summary": "Canvas 截止日期在7天内",
+      "next_action_label": "查看要求与文件",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "source_due_near",
+        "resubmission_requested"
+      ],
+      "next_action": "查看教师反馈并准备重新提交",
+      "next_action_kind": "resubmit",
+      "home_rank": 0,
+      "home_visible": true,
+      "action_timing": "near",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "open",
+      "inbox_group": "needs",
+      "personal_focus": true
+    },
+    {
+      "id": "J",
+      "key": "course_5/assignments/1010",
+      "kind": "canvas",
+      "scope": "course_5",
+      "course": "DATA205",
+      "title": "期末项目提案",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/5/assignments/1010",
+      "source_due_at": "2026-11-16T23:59:00+08:00",
+      "source_due": 1794844740.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-11-16T23:59:00+08:00",
+      "due_epoch": 1794844740.0,
+      "canvas_status": {
+        "state": "unsubmitted",
+        "label": "未提交",
+        "received": false,
+        "resolved": false,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "未提交",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "actionable",
+      "action_label": "可提前安排",
+      "action_reason": "截止尚有7天以上，可提前安排",
+      "action_summary": "截止尚有7天以上，可提前安排",
+      "next_action_label": "查看要求与文件",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "future_due"
+      ],
+      "next_action": "查看作业要求，安排下一步",
+      "next_action_kind": "review_requirements",
+      "home_rank": 40,
+      "home_visible": true,
+      "action_timing": "later",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "open",
+      "inbox_group": "needs",
+      "personal_focus": true
+    },
+    {
+      "id": "K",
+      "key": "course_4/assignments/1011",
+      "kind": "canvas",
+      "scope": "course_4",
+      "course": "ML204",
+      "title": "阅读：模型评估",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/4/assignments/1011",
+      "source_due_at": null,
+      "source_due": null,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "none",
+      "due_at": null,
+      "due_epoch": null,
+      "canvas_status": {
+        "state": "no_online",
+        "label": "无需在线提交",
+        "received": false,
+        "resolved": false,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "on_paper"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "无需在线提交",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Read the chapter on model evaluation before class. No online submission is required.",
+        "submission": {
+          "submission_types": [
+            "on_paper"
+          ],
+          "allowed_extensions": []
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "actionable",
+      "action_label": "Canvas 无截止日期",
+      "action_reason": "Canvas 未设置截止日期；无需在线提交，不代表线下工作已经完成",
+      "action_summary": "Canvas 未设置截止日期",
+      "next_action_label": "查看要求与文件",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "no_deadline",
+        "no_online_submission_required"
+      ],
+      "next_action": "查看线下或阅读要求，并自行记录完成进度",
+      "next_action_kind": "check_offline_work",
+      "home_rank": 40,
+      "home_visible": true,
+      "action_timing": "no_deadline",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "needs",
+      "personal_focus": true
+    },
+    {
+      "id": "L",
+      "key": "course_6/assignments/1012",
+      "kind": "canvas",
+      "scope": "course_6",
+      "course": "ECON206",
+      "title": "小组方案 · 日期待确认",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/6/assignments/1012",
+      "source_due_at": null,
+      "source_due": null,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": false,
+      "source_current": false,
+      "deadline_authoritative": false,
+      "deadline_actionable": false,
+      "canvas_due_state": "unavailable",
+      "due_at": null,
+      "due_epoch": null,
+      "canvas_status": {
+        "state": "unknown",
+        "label": "状态不可用",
+        "received": false,
+        "resolved": false,
+        "current": false,
+        "observed_at": "2026-10-26T09:00:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "状态不可用",
+      "canvas_submission_status": "observed",
+      "actionable": false,
+      "observed_at": "2026-10-26T09:00:00+08:00",
+      "date_observed_at": "2026-10-26T09:00:00+08:00",
+      "deadline_applicability": "UNKNOWN",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "actionable",
+      "action_label": "待核对提交状态",
+      "action_reason": "当前行动条件需要核对；提交状态尚未重新确认；尚无可确认的提交记录；日期对当前学生的适用性未核实",
+      "action_summary": "当前行动条件需要核对",
+      "next_action_label": "查看要求与提交记录",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "source_verification_needed",
+        "source_not_current",
+        "submission_unknown",
+        "date_applicability_unknown"
+      ],
+      "next_action": "查看作业要求；提交状态需在 Canvas 核对",
+      "next_action_kind": "verify_submission",
+      "home_rank": 73,
+      "home_visible": true,
+      "action_timing": "date_unknown",
+      "action_basis": "last_observation",
+      "action_scope": "submission",
+      "action_freshness": "stale_or_unverified",
+      "action_observed_at": "2026-10-26T09:00:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "needs",
+      "personal_focus": true
+    },
+    {
+      "id": "M",
+      "key": "course_2/assignments/1013",
+      "kind": "canvas",
+      "scope": "course_2",
+      "course": "NET202",
+      "title": "在线测验 · 外部平台",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/2/assignments/1013",
+      "source_due_at": "2026-10-30T15:00:00+08:00",
+      "source_due": 1793343600.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-30T15:00:00+08:00",
+      "due_epoch": 1793343600.0,
+      "canvas_status": {
+        "state": "external",
+        "label": "外部工具 · Canvas 未记录提交",
+        "received": false,
+        "resolved": false,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "external_tool"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "外部工具 · Canvas 未记录提交",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "external_tool"
+          ],
+          "allowed_extensions": []
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "near_deadline",
+      "action_label": "临近截止",
+      "action_reason": "Canvas 截止日期在7天内；外部工具完成状态须在工具内核对",
+      "action_summary": "Canvas 截止日期在7天内",
+      "next_action_label": "查看要求与文件",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "source_due_near",
+        "external_tool_status_unknown"
+      ],
+      "next_action": "打开作业中的外部工具核对完成与提交状态",
+      "next_action_kind": "check_external",
+      "home_rank": 0,
+      "home_visible": true,
+      "action_timing": "near",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "needs",
+      "personal_focus": true
+    },
+    {
+      "id": "N",
+      "key": "course_6/assignments/1014",
+      "kind": "canvas",
+      "scope": "course_6",
+      "course": "ECON206",
+      "title": "课堂参与记录",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/6/assignments/1014",
+      "source_due_at": "2026-10-22T18:00:00+08:00",
+      "source_due": 1792663200.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-22T18:00:00+08:00",
+      "due_epoch": 1792663200.0,
+      "canvas_status": {
+        "state": "graded",
+        "label": "已评分",
+        "received": false,
+        "resolved": true,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0,
+        "grade_visibility": "not_returned"
+      },
+      "canvas_submission": "已评分",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Participation is assessed in class. No written submission is specified.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "complete",
+      "action_label": "已完成",
+      "action_reason": "Canvas 记录已评分",
+      "action_summary": "Canvas 记录已评分",
+      "next_action_label": "查看完成记录",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "source_graded"
+      ],
+      "next_action": "查看提交记录或教师反馈",
+      "next_action_kind": "review_submission",
+      "home_rank": 80,
+      "home_visible": false,
+      "action_timing": "later",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "complete",
+      "personal_focus": false
+    },
+    {
+      "id": "O",
+      "key": "course_1/assignments/1015",
+      "kind": "canvas",
+      "scope": "course_1",
+      "course": "VIS201",
+      "title": "第一周实验 · 已提交记录",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/1/assignments/1015",
+      "source_due_at": "2026-09-12T23:59:00+08:00",
+      "source_due": 1789228740.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": false,
+      "deadline_authoritative": true,
+      "deadline_actionable": false,
+      "canvas_due_state": "dated",
+      "due_at": "2026-09-12T23:59:00+08:00",
+      "due_epoch": 1789228740.0,
+      "canvas_status": {
+        "state": "submitted",
+        "label": "已提交",
+        "received": true,
+        "resolved": true,
+        "current": false,
+        "observed_at": "2026-10-26T09:00:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": "2026-10-28T17:32:00+08:00",
+        "attempt": 1
+      },
+      "canvas_submission": "已提交",
+      "canvas_submission_status": "observed",
+      "actionable": false,
+      "observed_at": "2026-10-26T09:00:00+08:00",
+      "date_observed_at": "2026-10-26T09:00:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "complete",
+      "action_label": "已完成",
+      "action_reason": "Canvas 记录已提交；提交状态尚未重新确认",
+      "action_summary": "Canvas 记录已提交",
+      "next_action_label": "查看完成记录",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "source_submitted",
+        "source_not_current"
+      ],
+      "next_action": "查看提交记录或教师反馈",
+      "next_action_kind": "review_submission",
+      "home_rank": 80,
+      "home_visible": false,
+      "action_timing": "later",
+      "action_basis": "last_observation",
+      "action_scope": "submission",
+      "action_freshness": "stale_or_unverified",
+      "action_observed_at": "2026-10-26T09:00:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "complete",
+      "personal_focus": false
+    },
+    {
+      "id": "P",
+      "key": "course_1/assignments/1016",
+      "kind": "manual",
+      "scope": "personal",
+      "course": "个人",
+      "title": "整理下次课的提问",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": true,
+      "personal_due": 1793264400.0,
+      "note": "",
+      "source": null,
+      "source_due_at": null,
+      "source_due": null,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "none",
+      "due_at": "2026-10-29T17:00:00+08:00",
+      "due_epoch": 1793264400.0,
+      "canvas_status": null,
+      "canvas_submission": "未提交",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "near_deadline",
+      "action_label": "临近截止",
+      "action_reason": "个人目标将在7天内到达",
+      "action_summary": "个人目标将在7天内到达",
+      "next_action_label": "查看要求与文件",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "personal_target_near"
+      ],
+      "next_action": "查看作业要求，安排下一步",
+      "next_action_kind": "review_requirements",
+      "home_rank": 0,
+      "home_visible": true,
+      "action_timing": "near",
+      "action_basis": "personal",
+      "action_scope": "personal_plan",
+      "action_freshness": "current",
+      "action_observed_at": null,
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "needs",
+      "personal_focus": true
+    },
+    {
+      "id": "Q",
+      "key": "course_5/assignments/1017",
+      "kind": "canvas",
+      "scope": "course_5",
+      "course": "DATA205",
+      "title": "补充练习 · 已豁免",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/5/assignments/1017",
+      "source_due_at": "2026-10-29T23:59:00+08:00",
+      "source_due": 1793289540.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-29T23:59:00+08:00",
+      "due_epoch": 1793289540.0,
+      "canvas_status": {
+        "state": "excused",
+        "label": "已豁免",
+        "received": false,
+        "resolved": true,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "已豁免",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "complete",
+      "action_label": "已完成",
+      "action_reason": "Canvas 记录已豁免",
+      "action_summary": "Canvas 记录已豁免",
+      "next_action_label": "查看完成记录",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "source_excused"
+      ],
+      "next_action": "查看提交记录或教师反馈",
+      "next_action_kind": "review_submission",
+      "home_rank": 80,
+      "home_visible": false,
+      "action_timing": "later",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "complete",
+      "personal_focus": false
+    },
+    {
+      "id": "R",
+      "key": "course_6/assignments/1018",
+      "kind": "canvas",
+      "scope": "course_6",
+      "course": "ECON206",
+      "title": "继续旧学期的阅读笔记",
+      "status": "doing",
+      "personal_status": "doing",
+      "personal_progress_explicit": true,
+      "personal_due": 1793430000.0,
+      "note": "",
+      "source": "https://canvas.invalid/courses/6/assignments/1018",
+      "source_due_at": "2026-09-01T18:00:00+08:00",
+      "source_due": 1788256800.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": false,
+      "deadline_authoritative": true,
+      "deadline_actionable": false,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-31T15:00:00+08:00",
+      "due_epoch": 1793430000.0,
+      "canvas_status": {
+        "state": "unsubmitted",
+        "label": "待核对 · 上次未提交",
+        "received": false,
+        "resolved": false,
+        "current": false,
+        "observed_at": "2026-10-26T09:00:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "待核对 · 上次未提交",
+      "canvas_submission_status": "observed",
+      "actionable": false,
+      "observed_at": "2026-10-26T09:00:00+08:00",
+      "date_observed_at": "2026-10-26T09:00:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "near_deadline",
+      "action_label": "临近截止",
+      "action_reason": "个人目标将在7天内到达；提交状态尚未重新确认；你标记为进行中",
+      "action_summary": "个人目标将在7天内到达",
+      "next_action_label": "继续任务",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "personal_target_near",
+        "source_not_current",
+        "personal_doing"
+      ],
+      "next_action": "查看作业要求，安排下一步",
+      "next_action_kind": "review_requirements",
+      "home_rank": 0,
+      "home_visible": true,
+      "action_timing": "near",
+      "action_basis": "personal",
+      "action_scope": "personal_plan",
+      "action_freshness": "stale_or_unverified",
+      "action_observed_at": "2026-10-26T09:00:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "doing",
+      "personal_focus": false
+    },
+    {
+      "id": "S",
+      "key": "course_2/assignments/1019",
+      "kind": "canvas",
+      "scope": "course_2",
+      "course": "NET202",
+      "title": "网络实验",
+      "status": "todo",
+      "personal_status": "todo",
+      "personal_progress_explicit": false,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/2/assignments/1019",
+      "source_due_at": "2026-10-28T18:00:00+08:00",
+      "source_due": 1793181600.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-28T18:00:00+08:00",
+      "due_epoch": 1793181600.0,
+      "canvas_status": {
+        "state": "unsubmitted",
+        "label": "未提交",
+        "received": false,
+        "resolved": false,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "未提交",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "overdue",
+      "action_label": "截止已过",
+      "action_reason": "Canvas 截止日期已过；当前学生的在线提交时段尚未结束",
+      "action_summary": "Canvas 截止日期已过",
+      "next_action_label": "查看要求与文件",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "source_due_elapsed",
+        "submission_window_open"
+      ],
+      "next_action": "Canvas 记录提交入口开放；查看要求后前往提交",
+      "next_action_kind": "review_submission_entry",
+      "home_rank": 10,
+      "home_visible": true,
+      "action_timing": "overdue",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "open",
+      "inbox_group": "needs",
+      "personal_focus": true
+    },
+    {
+      "id": "T",
+      "key": "course_3/assignments/1020",
+      "kind": "canvas",
+      "scope": "course_3",
+      "course": "SWE203",
+      "title": "小组记录",
+      "status": "done",
+      "personal_status": "done",
+      "personal_progress_explicit": true,
+      "personal_due": null,
+      "note": "",
+      "source": "https://canvas.invalid/courses/3/assignments/1020",
+      "source_due_at": "2026-10-30T23:59:00+08:00",
+      "source_due": 1793375940.0,
+      "source_unlock_at": null,
+      "source_lock_at": null,
+      "source_lock_known": true,
+      "source_unlock_known": true,
+      "source_locked_for_user": false,
+      "source_allowed_attempts": -1,
+      "source_object_state": "present",
+      "source_verified": true,
+      "source_current": true,
+      "deadline_authoritative": true,
+      "deadline_actionable": true,
+      "canvas_due_state": "dated",
+      "due_at": "2026-10-30T23:59:00+08:00",
+      "due_epoch": 1793375940.0,
+      "canvas_status": {
+        "state": "unknown",
+        "label": "状态不可用",
+        "received": false,
+        "resolved": false,
+        "current": true,
+        "observed_at": "2026-10-29T11:40:00+08:00",
+        "needs_resubmission": false,
+        "missing": false,
+        "late": false,
+        "submission_types": [
+          "online_upload"
+        ],
+        "submitted_at": null,
+        "attempt": 0
+      },
+      "canvas_submission": "状态不可用",
+      "canvas_submission_status": "observed",
+      "actionable": true,
+      "observed_at": "2026-10-29T11:40:00+08:00",
+      "date_observed_at": "2026-10-29T11:40:00+08:00",
+      "deadline_applicability": "REQUESTER",
+      "test_data": true,
+      "local_files": {
+        "entries": []
+      },
+      "work_entry": {
+        "original_text": "Submit one PDF report to Canvas. Explain your method and include the results.",
+        "submission": {
+          "submission_types": [
+            "online_upload"
+          ],
+          "allowed_extensions": [
+            "pdf"
+          ]
+        },
+        "actionable_requirements": {
+          "outputs": []
+        }
+      },
+      "reminder_offset": "off",
+      "home_preference": "auto",
+      "action_class": "complete",
+      "action_label": "已完成",
+      "action_reason": "你已标记个人完成",
+      "action_summary": "你已标记个人完成",
+      "next_action_label": "查看完成记录",
+      "personal_work_remaining": false,
+      "action_reasons": [
+        "personal_done"
+      ],
+      "next_action": "个人已完成；可在 Canvas 核对提交结果",
+      "next_action_kind": "review_completion",
+      "home_rank": 80,
+      "home_visible": false,
+      "action_timing": "later",
+      "action_basis": "current_source",
+      "action_scope": "submission",
+      "action_freshness": "current",
+      "action_observed_at": "2026-10-29T11:40:00+08:00",
+      "action_priority_override": "auto",
+      "action_policy": {
+        "near_days": 7,
+        "history_days": 30
+      },
+      "action_acceptance": "unknown",
+      "inbox_group": "complete",
+      "personal_focus": false
+    }
+  ],
+  "activities": [],
+  "recent_changes": [],
+  "changes_status": "available",
+  "local_files": {
+    "entries": [
+      {
+        "key": "demo-brief",
+        "file_id": "8101",
+        "scope": "course_4",
+        "course": "ML204",
+        "name": "Experiment-brief.pdf",
+        "status": "AVAILABLE",
+        "size": 2048,
+        "demo_content": "# Experiment brief\n\nSubmit the PDF of your completed notebook to Canvas.\nInclude your method and two result figures. Do not submit the dataset.\nThis is an individual assignment."
+      },
+      {
+        "key": "demo-notebook",
+        "file_id": "8102",
+        "scope": "course_4",
+        "course": "ML204",
+        "name": "Starter.ipynb",
+        "status": "NOT_DOWNLOADED",
+        "size": 4096
+      }
+    ],
+    "folders": []
+  },
+  "workspace_preferences": {
+    "theme": "light"
+  },
+  "desktop_sync": {
+    "status": "idle",
+    "origin": "https://canvas.invalid",
+    "course_catalog": [],
+    "connection": {
+      "status": "saved"
+    },
+    "last_live_success_at": "2026-10-29T11:40:00+08:00"
+  },
+  "auto_sync": {
+    "mode": "manual"
+  },
+  "ai_settings": {
+    "enabled": false
+  },
+  "file_sync": {
+    "status": "idle"
+  },
+  "file_download": {
+    "status": "idle"
+  },
+  "now": 1793246400.0,
+  "fixture_metadata": {
+    "synthetic": true,
+    "clock": "2026-10-29T12:00:00+08:00",
+    "source_schema": "Actual /api/state fields; existing action_priority.project used for legacy projection",
+    "warning": "No real Canvas account, data or requests; prototype only"
+  }
+}

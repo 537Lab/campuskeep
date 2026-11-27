@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>CampusKeep</title>
+  <desc>Cobalt indigo academic archive prism with emerald verification spark.</desc>
+  <defs>
+    <linearGradient id="ck-bg" x1="120" y1="80" x2="920" y2="940" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="52%" stop-color="#2B59FF"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="ck-page" x1="280" y1="240" x2="740" y2="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2ECFF"/>
+    </linearGradient>
+    <linearGradient id="ck-spark" x1="650" y1="220" x2="800" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#ck-bg)"/>
+  <rect x="92" y="92" width="840" height="840" rx="198" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="10"/>
+  <path d="M262 324c0-26 20-47 46-47 72 0 142 22 184 58v414c-45-30-112-49-184-49-26 0-46-21-46-47V324z" fill="url(#ck-page)"/>
+  <path d="M762 324c0-26-20-47-46-47-72 0-142 22-184 58v414c45-30 112-49 184-49 26 0 46-21 46-47V324z" fill="#DDE9FF" opacity="0.92"/>
+  <path d="M512 335v414" stroke="#2B59FF" stroke-width="22" stroke-linecap="round"/>
+  <path d="M326 402h112M326 468h92M326 534h104" stroke="#2B59FF" stroke-width="24" stroke-linecap="round" opacity="0.82"/>
+  <circle cx="728" cy="296" r="88" fill="#0F172A" opacity="0.22"/>
+  <circle cx="728" cy="288" r="78" fill="url(#ck-spark)"/>
+  <path d="m692 289 24 24 48-52" fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

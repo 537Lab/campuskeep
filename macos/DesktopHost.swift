@@ -1,0 +1,412 @@
+import AppKit
+import WebKit
+import UserNotifications
+
+final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation, WKScriptMessageHandler {
+    var window: NSWindow!
+    var web: WKWebView!
+    var route = "overview"
+    private(set) var statusView: NSStackView!
+    private(set) var statusLabel: NSTextField!
+    private(set) var retryButton: NSButton!
+    private var statusCover: NSView!
+
+    private let localService = LocalService()
+    private var wakeObserver: NSObjectProtocol?
+    private var serviceTimer: Timer?
+    private var connectionGeneration = 0
+    private var connectionDeadline: DispatchWorkItem?
+    private var hasLoadedPage = false
+    private var pendingDestination: String?
+    private var navigationFinished = false
+    private var serviceNeedsRefresh = false
+    private let launchedAt = ProcessInfo.processInfo.systemUptime
+    private var windowClosed = false
+    private let injectedNotificationCenter:NotificationCenterAdapter?
+    private let notificationDefaults:UserDefaults
+    private let notificationCapable:Bool
+    init(notificationCenter:NotificationCenterAdapter?=nil,notificationDefaults:UserDefaults = .standard,notificationCapable:Bool?=nil) {
+        self.injectedNotificationCenter=notificationCenter
+        self.notificationDefaults=notificationDefaults
+        self.notificationCapable=notificationCapable ?? DesktopProfile.notificationsEnabled
+        super.init()
+    }
+    private lazy var notifications=NativeNotificationCoordinator(center:injectedNotificationCenter ?? SystemNotificationCenterAdapter(),
+        defaults:notificationDefaults,capable:notificationCapable) { [weak self] state in
+            self?.notificationState(state)
+        }
+
+    private func showStatus(_ message: String, canRetry: Bool) {
+        statusLabel.stringValue = message
+        retryButton.isHidden = !canRetry
+        statusCover.isHidden = hasLoadedPage
+        if hasLoadedPage && canRetry {
+            web.evaluateJavaScript("document.getElementById('banner').innerHTML=serviceRecovery(true)")
+        }
+    }
+    private func finishConnection() {
+        connectionDeadline?.cancel(); connectionDeadline = nil
+    }
+    @objc func reconnect(_ sender: Any? = nil) {
+        guard !windowClosed else { return }
+        // Reopen/deep-link events can arrive during the same initial connection.
+        guard connectionDeadline == nil else { return }
+        connectionGeneration += 1; let generation = connectionGeneration
+        finishConnection()
+        showStatus("正在连接本地服务…", canRetry: false)
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self = self, self.connectionGeneration == generation, !self.windowClosed else { return }
+            self.web.stopLoading(); self.showConnectionError()
+        }
+        connectionDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 30 : 12), execute: deadline)
+        localService.connect(allowStart:true) { [weak self] good,code in
+            guard let self=self,self.connectionGeneration==generation,!self.windowClosed else {return}
+            guard good else {self.showConnectionError();return}
+            self.recordPresentation("service_verified")
+            if self.hasLoadedPage && self.web.url?.port == DesktopProfile.port {
+                self.finishConnection();self.web.evaluateJavaScript("refresh()");return
+            }
+            let url=URL(string:"http://127.0.0.1:\(DesktopProfile.port)/#"+self.route)!
+            self.navigationFinished = false; self.hasLoadedPage = false
+            self.showStatus("正在打开已保存的课程… / Opening saved courses…", canRetry:false)
+            self.web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:10))
+        }
+    }
+    private func showConnectionError() {
+        serviceNeedsRefresh = true
+        finishConnection()
+        showStatus("无法连接 CampusKeep 本地页面。现有资料保留。\n请点击重新连接以重试；未经验证的服务不会加载。\n本机地址：http://127.0.0.1:\(DesktopProfile.port)/\n\nLocal service unavailable. Reconnect retries the trusted local service.", canRetry: true)
+    }
+    func createWindow() {
+        window=NSWindow(contentRect:NSRect(x:0,y:0,width:1180,height:820),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        window.isReleasedWhenClosed=false
+        window.delegate=self
+        window.title=DesktopProfile.name;window.center();window.minSize=NSSize(width:420,height:550)
+        let configuration=WKWebViewConfiguration()
+        if DesktopProfile.offlineRC {
+            // Business preferences persist in the isolated Store, never WebKit caches.
+            configuration.websiteDataStore = .nonPersistent()
+            window.isRestorable = false
+        }
+        configuration.userContentController.add(self,name:"campuskeepReconnect")
+        configuration.userContentController.add(self,name:"campuskeepNotifications")
+        configuration.userContentController.add(self,name:"campuskeepAppearance")
+        configuration.userContentController.add(self,name:"campuskeepPage")
+        // Capture the existing visible retry/refresh controls before the page's
+        // refresh handler: native identity/start checks run first, preserving DOM.
+        let reconnectScript="""
+        document.addEventListener('click',function(event){
+          const button=event.target.closest && event.target.closest('button');
+          if(!button || !(button.dataset.action==='retry_service' || button.id==='refresh'))return;
+          event.preventDefault();event.stopImmediatePropagation();
+          window.webkit.messageHandlers.campuskeepReconnect.postMessage('reconnect');
+        },true);
+        """
+        configuration.userContentController.addUserScript(WKUserScript(source:reconnectScript,injectionTime:.atDocumentStart,forMainFrameOnly:true))
+        web=WKWebView(frame:.zero,configuration:configuration);web.navigationDelegate=self
+        let content=NSView()
+        window.contentView=content
+        web.translatesAutoresizingMaskIntoConstraints=false
+        content.addSubview(web)
+        // A hidden WKWebView can defer compositing. Keep it attached and visible
+        // under a native loading surface until the data-backed page has painted.
+        statusCover=NSView();statusCover.wantsLayer=true
+        statusCover.layer?.backgroundColor=NSColor.windowBackgroundColor.cgColor
+        statusCover.translatesAutoresizingMaskIntoConstraints=false
+        content.addSubview(statusCover)
+        statusLabel=NSTextField(wrappingLabelWithString: "")
+        statusLabel.alignment = .center
+        statusLabel.font = NSFont.systemFont(ofSize: 18)
+        retryButton=NSButton(title:"重新连接 / Reconnect",target:self,action:#selector(reconnect(_:)))
+        statusView=NSStackView(views:[statusLabel,retryButton])
+        statusView.orientation = .vertical
+        statusView.spacing = 20
+        statusView.translatesAutoresizingMaskIntoConstraints=false
+        statusCover.addSubview(statusView)
+        NSLayoutConstraint.activate([
+            web.leadingAnchor.constraint(equalTo:content.leadingAnchor),
+            web.trailingAnchor.constraint(equalTo:content.trailingAnchor),
+            web.topAnchor.constraint(equalTo:content.topAnchor),
+            web.bottomAnchor.constraint(equalTo:content.bottomAnchor),
+            statusCover.leadingAnchor.constraint(equalTo:content.leadingAnchor),
+            statusCover.trailingAnchor.constraint(equalTo:content.trailingAnchor),
+            statusCover.topAnchor.constraint(equalTo:content.topAnchor),
+            statusCover.bottomAnchor.constraint(equalTo:content.bottomAnchor),
+            statusView.centerXAnchor.constraint(equalTo:content.centerXAnchor),
+            statusView.centerYAnchor.constraint(equalTo:content.centerYAnchor),
+            statusView.widthAnchor.constraint(lessThanOrEqualTo:content.widthAnchor,constant:-80),
+            statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant:620)
+        ])
+        showStatus("正在连接本地服务… / Connecting to the local service…", canRetry: false)
+    }
+    func show(_ destination: String) {
+        // Notification callbacks can arrive off the AppKit main thread.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.show(destination) }; return
+        }
+        let allowed = ["overview", "course", "tasks", "news", "changes", "classroom", "health", "files", "settings"]
+        route = allowed.contains(destination.components(separatedBy: "?")[0]) ? destination : "overview"
+        // An inflight navigation may already carry an earlier fragment. Retain
+        // the latest cold destination until the existing data-ready transition.
+        if !hasLoadedPage { pendingDestination = route }
+        guard window != nil else {return} // Cold notification callbacks retain route until launch.
+        windowClosed = false
+        // Give WebKit a visible, active window before starting navigation.
+        window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        if hasLoadedPage {
+            // A warm reopen preserves the document, scroll position and unsaved
+            // form. Only an explicit refresh reloads local data.
+            if web.url?.fragment != route,
+               let data = try? JSONSerialization.data(withJSONObject: [route]), let json = String(data: data, encoding: .utf8) {
+                web.evaluateJavaScript("location.hash=" + json + "[0]")
+            }
+            recheckService()
+        } else { reconnect() }
+    }
+    @objc func openSettings(_ sender: Any? = nil) { show("settings") }
+    @objc func searchPage(_ sender: Any? = nil) {
+        web.evaluateJavaScript("(document.getElementById('ux-settings-search')||document.getElementById('search'))?.focus()")
+    }
+    @objc func addPersonalTask(_ sender: Any? = nil) {
+        web.evaluateJavaScript("document.querySelector('[data-action=new_task]')?.click()")
+    }
+    @objc func openHelp(_ sender: Any? = nil) {
+        guard !DesktopProfile.demo else {return}
+        localService.connect(allowStart:false) { good,_ in
+            if good { NSWorkspace.shared.open(URL(string:"http://127.0.0.1:\(DesktopProfile.port)/docs/modules")!) }
+        }
+    }
+    @objc func showDiagnostics(_ sender: Any? = nil) {
+        let alert=NSAlert();alert.messageText="本地服务诊断 / Local service diagnostics"
+        alert.informativeText="State: "+localService.diagnostic+"\nLoopback: 127.0.0.1:\(DesktopProfile.port)\nBackground integrations: disabled"
+        alert.runModal()
+    }
+    private func recheckService(refresh:Bool=false) {
+        guard !windowClosed,connectionDeadline == nil,!localService.isChecking else {return}
+        localService.connect(allowStart:false) { [weak self] good,_ in
+            guard let self=self,!self.windowClosed else {return}
+            if !good {self.showConnectionError()}
+            else if self.hasLoadedPage && (refresh || self.serviceNeedsRefresh) {
+                self.serviceNeedsRefresh=false
+                self.web.evaluateJavaScript("refresh();if(typeof advanceReminderClock==='function')advanceReminderClock();notificationStatusRequested=false;if(typeof requestNotificationStatus==='function')requestNotificationStatus()")
+            }
+        }
+    }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        let page=(web?.url?.fragment ?? route).components(separatedBy:"?")[0]
+        if item.action == #selector(searchPage(_:)) { return hasLoadedPage && ["tasks","files","news","changes","course"].contains(page) }
+        if item.action == #selector(addPersonalTask(_:)) { return hasLoadedPage && ["overview","tasks"].contains(page) }
+        return true
+    }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        let menu=NSMenu(); let root=NSMenuItem(); menu.addItem(root);let sub=NSMenu();root.submenu=sub
+        let settingsItem=sub.addItem(withTitle:"设置…",action:#selector(openSettings(_:)),keyEquivalent:",");settingsItem.target=self
+        sub.addItem(NSMenuItem.separator())
+        sub.addItem(withTitle:"退出 CampusKeep",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        let edit=NSMenuItem(title:"编辑",action:nil,keyEquivalent:"");menu.addItem(edit);let em=NSMenu(title:"编辑");edit.submenu=em
+        em.addItem(withTitle:"撤销",action:Selector(("undo:")),keyEquivalent:"z")
+        let redo = em.addItem(withTitle:"重做",action:Selector(("redo:")),keyEquivalent:"z"); redo.keyEquivalentModifierMask = [.command,.shift]
+        em.addItem(NSMenuItem.separator())
+        em.addItem(withTitle:"剪切",action:#selector(NSText.cut(_:)),keyEquivalent:"x")
+        em.addItem(withTitle:"拷贝",action:#selector(NSText.copy(_:)),keyEquivalent:"c")
+        em.addItem(withTitle:"粘贴",action:#selector(NSText.paste(_:)),keyEquivalent:"v")
+        em.addItem(withTitle:"全选",action:#selector(NSText.selectAll(_:)),keyEquivalent:"a")
+        let viewItem=NSMenuItem(title:"显示",action:nil,keyEquivalent:"");menu.addItem(viewItem);let viewMenu=NSMenu(title:"显示");viewItem.submenu=viewMenu
+        let searchItem=viewMenu.addItem(withTitle:"搜索当前页面",action:#selector(searchPage(_:)),keyEquivalent:"f");searchItem.target=self
+        let refreshItem=viewMenu.addItem(withTitle:"刷新本机资料",action:#selector(reconnect(_:)),keyEquivalent:"r");refreshItem.target=self
+        let addItem=viewMenu.addItem(withTitle:"添加个人待办",action:#selector(addPersonalTask(_:)),keyEquivalent:"n");addItem.target=self
+        let windowItem=NSMenuItem(title:"窗口",action:nil,keyEquivalent:"");menu.addItem(windowItem);let windowMenu=NSMenu(title:"窗口");windowItem.submenu=windowMenu
+        windowMenu.addItem(withTitle:"关闭窗口",action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
+        windowMenu.addItem(withTitle:"最小化",action:#selector(NSWindow.performMiniaturize(_:)),keyEquivalent:"m");NSApp.windowsMenu=windowMenu
+        let helpItem=NSMenuItem(title:"帮助",action:nil,keyEquivalent:"");menu.addItem(helpItem);let helpMenu=NSMenu(title:"帮助");helpItem.submenu=helpMenu
+        let guide=helpMenu.addItem(withTitle:"CampusKeep 使用指南",action:#selector(openHelp(_:)),keyEquivalent:"");guide.target=self
+        let diagnostics=helpMenu.addItem(withTitle:"本地服务诊断…",action:#selector(showDiagnostics(_:)),keyEquivalent:"");diagnostics.target=self
+        NSApp.mainMenu=menu
+        createWindow()
+        if !DesktopProfile.demo {let center=UNUserNotificationCenter.current();center.delegate=self}
+        // Opening the workbench does not request notification permission.
+        show(route)
+        wakeObserver=NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didWakeNotification,object:nil,queue:.main) { [weak self] event in self?.workspaceDidWake(event) }
+        serviceTimer=Timer.scheduledTimer(withTimeInterval:30,repeats:true) { [weak self] _ in
+            self?.recheckService()
+        }
+    }
+    func workspaceDidWake(_ notification:Notification) {
+        recheckService(refresh:true)
+    }
+    func applicationDidBecomeActive(_ notification:Notification) {
+        recheckService(refresh:true)
+    }
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool {
+        if !hasVisibleWindows { show(route) }
+        return false // This delegate handles the explicit reopen itself.
+    }
+    func windowWillClose(_ notification: Notification) {
+        if let fragment = web.url?.fragment, ["overview", "course", "tasks", "news", "changes", "files", "settings"].contains(fragment.components(separatedBy: "?")[0]) { route = fragment }
+        windowClosed = true; connectionGeneration += 1; finishConnection(); web.stopLoading()
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        connectionGeneration += 1; finishConnection()
+        serviceTimer?.invalidate()
+        if let observer=wakeObserver {NSWorkspace.shared.notificationCenter.removeObserver(observer)}
+        web.configuration.userContentController.removeScriptMessageHandler(forName:"campuskeepReconnect")
+        for name in ["campuskeepPage","campuskeepNotifications","campuskeepAppearance"] {
+            web.configuration.userContentController.removeScriptMessageHandler(forName:name)
+        }
+        localService.shutdown()
+    }
+    func userContentController(_ controller:WKUserContentController,didReceive message:WKScriptMessage) {
+        let origin=message.frameInfo.securityOrigin
+        if message.name == "campuskeepPage" {
+            guard message.frameInfo.isMainFrame,origin.protocol == "http",origin.host == "127.0.0.1",origin.port == DesktopProfile.port,
+                  let current=web.url,current.host == "127.0.0.1",current.port == DesktopProfile.port,!windowClosed else {return}
+            if message.body as? String == "ready" { presentPageIfReady() }
+            else if message.body as? String == "failed" { showConnectionError() }
+            return
+        }
+        if message.name == "campuskeepAppearance" {
+            guard message.frameInfo.isMainFrame, origin.protocol == "http", origin.host == "127.0.0.1", origin.port == DesktopProfile.port,
+                  let body=message.body as? [String:String], let mode=body["mode"], ["light","dark","system"].contains(mode) else {return}
+            let appearance: NSAppearance? = mode == "system" ? nil : NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
+            NSApp.appearance=appearance
+            return
+        }
+        if message.name == "campuskeepNotifications" {
+            guard message.frameInfo.isMainFrame, origin.protocol == "http", origin.host == "127.0.0.1", origin.port == DesktopProfile.port,
+                  let current = web.url, current.host == "127.0.0.1", current.port == DesktopProfile.port,
+                  let body = message.body as? [String:Any] else { return }
+            handleReminders(body); return
+        }
+        guard message.name=="campuskeepReconnect",message.frameInfo.isMainFrame,
+              origin.protocol=="http",origin.host=="127.0.0.1",origin.port==DesktopProfile.port,
+              message.body as? String=="reconnect",
+              let current=web.url,current.scheme=="http",current.host=="127.0.0.1",current.port==DesktopProfile.port,
+              !windowClosed else {return}
+        reconnect()
+    }
+    private func notificationState(_ value: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.web.evaluateJavaScript("window.campuskeepNotificationStatus && window.campuskeepNotificationStatus('" + value + "')")
+        }
+    }
+    private func handleReminders(_ body: [String:Any]) {
+        guard !DesktopProfile.demo else {notificationState("channel_disabled");return}
+        let action=body["action"] as? String ?? ""
+        if action == "status" {
+            notifications.status { [weak self] permission in
+                self?.web.evaluateJavaScript("window.campuskeepSystemNotificationStatus && window.campuskeepSystemNotificationStatus('"+permission+"')")
+            }
+            return
+        }
+        if action == "settings" {
+            NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.Notifications-Settings.extension")!);return
+        }
+        if action == "disable" {notifications.disable();return}
+        if action == "enable" {
+            notifications.enable { [weak self] in self?.web.evaluateJavaScript("notificationStatusRequested=false;requestNotificationStatus();syncNativeReminders()") };return
+        }
+        if action == "test" {notifications.test();return}
+        guard action == "plans",let rows=body["plans"] as? [[String:Any]],rows.count<=300 else {return}
+        notifications.reconcile(rows.compactMap(NativeNotificationPlan.decode))
+    }
+    func application(_ app:NSApplication,open urls:[URL]) {
+        if let u=urls.first, u.scheme==DesktopProfile.scheme { show((u.host ?? "tasks")+(u.query.map{"?"+$0} ?? "")) }
+    }
+    func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void) {
+        guard let url=action.request.url else {decisionHandler(.cancel);return}
+        if url.scheme=="http" && url.host=="127.0.0.1" && url.port==DesktopProfile.port {decisionHandler(.allow)}
+        else {
+            let manualSource = DesktopProfile.manualSyncRC && action.navigationType == .linkActivated && url.scheme == "https"
+            if manualSource || (!DesktopProfile.offlineRC && ["https","http","x-apple-reminderkit"].contains(url.scheme ?? "")) {NSWorkspace.shared.open(url)}
+            decisionHandler(.cancel)
+        }
+    }
+    func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) {
+        guard !windowClosed else { return }
+        navigationFinished = true
+        recordPresentation("navigation_finished")
+        presentPageIfReady()
+    }
+    private func recordPresentation(_ event:String) {
+        localService.recordLifecycle(event, milliseconds:Int((ProcessInfo.processInfo.systemUptime-launchedAt)*1000))
+    }
+    private func presentPageIfReady() {
+        guard navigationFinished,!windowClosed,!hasLoadedPage else {return}
+        let generation=connectionGeneration
+        web.evaluateJavaScript("window.campuskeepPageReady === true") { [weak self] value,_ in
+            guard let self=self,self.connectionGeneration==generation,!self.windowClosed,!self.hasLoadedPage,value as? Bool == true else {return}
+            self.hasLoadedPage=true;self.finishConnection()
+            if let destination=self.pendingDestination {
+                self.pendingDestination=nil
+                if self.web.url?.fragment != destination,
+                   let data=try? JSONSerialization.data(withJSONObject:[destination]),let json=String(data:data,encoding:.utf8) {
+                    // Hash navigation preserves the document and the product's
+                    // normal route handling; it never reloads/restarts service.
+                    self.web.evaluateJavaScript("location.hash=" + json + "[0]")
+                }
+            }
+            self.statusCover.isHidden=true
+            self.window.contentView?.layoutSubtreeIfNeeded()
+            self.web.needsDisplay=true
+            self.recordPresentation("page_presented")
+        }
+    }
+    func webView(_ webView:WKWebView,decidePolicyFor response:WKNavigationResponse,decisionHandler:@escaping(WKNavigationResponsePolicy)->Void) {
+        if response.isForMainFrame, let http=response.response as? HTTPURLResponse,
+           !(200..<300).contains(http.statusCode) {
+            decisionHandler(.cancel); showConnectionError(); return
+        }
+        decisionHandler(.allow)
+    }
+    private func navigationFailed(_ error: Error) {
+        guard !windowClosed else { return }
+        let failure=error as NSError
+        // Closing the window or replacing a navigation deliberately cancels it.
+        if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+        showConnectionError()
+    }
+    func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) {
+        navigationFailed(error)
+    }
+    func webView(_ webView:WKWebView,didFail navigation:WKNavigation!,withError error:Error) {
+        navigationFailed(error)
+    }
+    func webViewWebContentProcessDidTerminate(_ webView:WKWebView) {
+        // The document may have navigated since the last native menu action.
+        if let fragment=webView.url?.fragment {route=fragment}
+        hasLoadedPage=false;navigationFinished=false
+        if !windowClosed {showConnectionError()}
+    }
+    func userNotificationCenter(_ center:UNUserNotificationCenter,didReceive response:UNNotificationResponse,withCompletionHandler completion:@escaping()->Void) {
+        show(NativeNotificationCoordinator.destination(response.notification.request.content.userInfo));completion()
+    }
+    func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification,withCompletionHandler completion:@escaping(UNNotificationPresentationOptions)->Void) { completion([.banner,.list]) }
+}
+func runDesktop() -> Never {
+    let delegate=DesktopHost();let app=NSApplication.shared;app.delegate=delegate
+    withExtendedLifetime(delegate) { app.run() };exit(0)
+}
+func sendDesktopNotification() -> Never {
+    let raw=FileHandle.standardInput.readDataToEndOfFile()
+    guard let data=(try? JSONSerialization.jsonObject(with:raw)) as? [String:Any] else {emit(["status":"invalid_input"]);exit(2)}
+    let center=UNUserNotificationCenter.current()
+    let settings:UNNotificationSettings?=waitFor { center.getNotificationSettings(completionHandler:$0) }
+    guard settings?.authorizationStatus == .authorized || settings?.authorizationStatus == .provisional else {emit(["status":"notification_permission_required"]);exit(2)}
+    let content=UNMutableNotificationContent();content.title=data["title"] as? String ?? "CampusKeep";content.body=data["body"] as? String ?? ""
+    content.threadIdentifier="canvas-study";content.userInfo=["route":data["route"] as? String ?? "news"]
+    // A fixed identifier replaces a duplicate in Notification Center.
+    let request=UNNotificationRequest(identifier:data["id"] as? String ?? "canvas-study-health",content:content,trigger:UNTimeIntervalNotificationTrigger(timeInterval:1,repeats:false))
+    let ok:Bool?=waitFor { callback in center.add(request) { callback($0 == nil) } }
+    emit(["status":ok == true ? "accepted" : "notification_failed","screen_delivery":"unverified"]);exit(ok == true ? 0 : 3)
+}
+
+func notificationStatus() -> Never {
+    let center=UNUserNotificationCenter.current()
+    let settings:UNNotificationSettings?=waitFor { center.getNotificationSettings(completionHandler:$0) }
+    let delivered:[UNNotification]?=waitFor { center.getDeliveredNotifications(completionHandler:$0) }
+    let pending:[UNNotificationRequest]?=waitFor { center.getPendingNotificationRequests(completionHandler:$0) }
+    let rows=(delivered ?? []).map { ["id":$0.request.identifier,"title":$0.request.content.title,"route":$0.request.content.userInfo["route"] as? String ?? "", "delivered_at":$0.date.description] }
+    emit(["status":"notification_status","authorization":settings?.authorizationStatus.rawValue ?? -1,"alert_setting":settings?.alertSetting.rawValue ?? -1,"delivered":rows,"pending":(pending ?? []).map{$0.identifier},"screen_delivery":"unverified"]);exit(0)
+}

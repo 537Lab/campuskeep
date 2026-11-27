@@ -1,0 +1,14 @@
+{
+  "source": "Astra design ZIP/prototype/legacy; fixed Beta product resources, not prototype mock state",
+  "design_zip_sha256": "cdba6be17fd3c5e4d5ade53657ffac5d8fe0b9286c63fa84faf390c7004daca1",
+  "files": {
+    "ai.js": "1a555b37e2272a9061245fcbc61a2a9a2acab268fbc8ff3fbcbcfac5c8f824be",
+    "index.html": "18303afc6ea7ee5f088fe3b86180d0238f305fe47538010b22b67fdce2393a85",
+    "foundation.js": "fd41634187f2a1bbcdec0a4393beb543b70509472b8a111694676aa4f62e6c9f",
+    "offline.js": "c1a0dd18921443bb99018373b8dc56e7b18ce3787602a6919949f324e6b3681c",
+    "daily-driver.js": "1960caa7747f38dfe6bad87c6e0ec09458dcb55145c0389ce0d6f21dc9e020d3",
+    "app.css": "0c3f95ca8b165ae8f41d41775acebd718ce6d4a58d8e2d75b31a3a445404272a",
+    "app.js": "b8e9227f47272730abfd1abd9c4b3bcb5143a984f8f48255bbab47268bdf4b71",
+    "favicon.svg": "1577febbd771e74d10b6eeb64e554cd59b41d5d649ab2794b9bc274ba7f85d76"
+  }
+}

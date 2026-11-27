@@ -1,0 +1,22 @@
+[
+  {
+    "id": 990201,
+    "title": "【合成测试】公告 A · 跨课程隔离",
+    "message": "<p>合成测试数据（更新轮次）。本段变化用于验证部分失败时旧公告保留、恢复后只产生一次更新。</p>",
+    "posted_at": "2026-10-19T02:00:00Z",
+    "created_at": "2026-10-19T02:00:00Z",
+    "updated_at": "2026-10-20T00:30:00Z",
+    "published": true,
+    "html_url": "https://canvas.cityu.edu.hk/courses/990001/discussion_topics/990201"
+  },
+  {
+    "id": 990202,
+    "title": "【合成测试】公告 B · 聚合检查",
+    "message": "<p>合成测试数据。第二条公告用于确认同一合成课程的公告数量为 2，而不是与真实课程混算。</p>",
+    "posted_at": "2026-10-19T02:10:00Z",
+    "created_at": "2026-10-19T02:10:00Z",
+    "updated_at": "2026-10-19T02:10:00Z",
+    "published": true,
+    "html_url": "https://canvas.cityu.edu.hk/courses/990001/discussion_topics/990202"
+  }
+]

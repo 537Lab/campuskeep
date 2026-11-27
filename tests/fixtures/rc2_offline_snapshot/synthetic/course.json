@@ -1,0 +1,9 @@
+{
+  "id": 990001,
+  "name": "【合成测试】RC2 跨课程隔离课程",
+  "course_code": "TEST1001",
+  "workflow_state": "available",
+  "test_data": true,
+  "term": {"name": "RC2 合成测试"},
+  "enrollments": [{"type": "student", "enrollment_state": "active"}]
+}

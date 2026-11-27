@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""CampusKeep command-line entry point for a source checkout or installed app."""
+from pathlib import Path
+import sys
+
+
+HERE = Path(__file__).resolve().parent
+for candidate in (HERE / "src", HERE.parent):
+    if (candidate / "campuskeep_cli.py").is_file():
+        sys.path.insert(0, str(candidate))
+        break
+
+from campuskeep_cli import main
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

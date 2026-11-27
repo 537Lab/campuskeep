@@ -1,0 +1,15 @@
+{
+  "canvas_url": "https://canvas.example.edu",
+  "data_root": "~/Library/Application Support/CampusKeep/data",
+  "recordings_root": "~/Documents/Class Recordings",
+  "timezone": "local",
+  "token_expiry_guidance": null,
+  "canvas_budget_seconds": 5400,
+  "cloud_adapter": {
+    "type": "disabled"
+  },
+  "mail": {
+    "enabled": false,
+    "query": "newer_than:14d"
+  }
+}

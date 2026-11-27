@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CampusKeep</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="alternate icon" type="image/png" href="/favicon.png">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+  <script src="/command-palette.js" defer></script>
+</head>
+<body>
+  <div class="app-frame">
+    <aside class="sidebar" aria-label="主侧边栏">
+      <div class="brand-row">
+        <a class="brand" href="#overview">
+          <img class="brand-logo" src="/favicon.svg" alt="CampusKeep">
+          <span class="brand-copy">
+            <strong>CampusKeep</strong>
+          </span>
+        </a>
+        <button type="button" id="theme-toggle" class="icon-btn" title="切换浅色 / 深色主题" aria-label="切换浅色 / 深色主题"></button>
+      </div>
+
+      <button type="button" id="cmdk-trigger" class="cmdk-trigger" aria-label="搜索">
+        <span class="cmdk-trigger-left">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span>搜索…</span>
+        </span>
+        <kbd id="cmdk-kbd">⌘K</kbd>
+      </button>
+
+      <nav class="main-nav" aria-label="工作台导航">
+        <a href="#overview" data-page="overview">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+          <span class="nav-label">今天</span>
+          <span class="nav-pill" data-nav-badge="overview" hidden></span>
+        </a>
+        <a href="#tasks" data-page="tasks">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m8.5 12.2 2.5 2.5 4.8-5.2"/></svg>
+          <span class="nav-label">任务</span>
+          <span class="nav-pill" data-nav-badge="tasks" hidden></span>
+        </a>
+        <a href="#news" data-page="news">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          <span class="nav-label">动态</span>
+          <span class="nav-pill" data-nav-badge="news" hidden></span>
+        </a>
+        <a href="#files" data-page="files">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+          <span class="nav-label">资料</span>
+          <span class="nav-pill" data-nav-badge="files" hidden></span>
+        </a>
+      </nav>
+
+      <div class="sidebar-group">
+        <div class="sidebar-label">
+          <span>课程</span>
+          <button type="button" id="manage-courses" class="mini-plus" aria-label="管理课程" title="管理课程">+</button>
+        </div>
+        <input type="search" id="course-search" class="course-filter-input" aria-label="筛选侧栏课程" placeholder="筛选课程…" hidden>
+        <nav id="course-nav" class="course-nav" aria-label="课程列表"></nav>
+      </div>
+
+      <div class="sidebar-foot">
+        <button type="button" id="sync-status" class="sync-card" data-open-sync-modal>
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span class="sync-card-copy">
+            <strong>离线工作区</strong>
+            <small></small>
+          </span>
+        </button>
+        <div class="sidebar-foot-actions">
+          <button type="button" id="sync-open" class="btn btn-soft btn-sm">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            <span>同步</span>
+          </button>
+          <a class="btn btn-ghost btn-sm" href="#settings" data-page="settings">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>设置</span>
+          </a>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main-content" class="canvas-shell">
+      <header class="topbar">
+        <div class="topbar-title-block">
+          <p id="eyebrow" class="eyebrow" hidden></p>
+          <div class="title-line">
+            <h1 id="title" tabindex="-1">今天</h1>
+            <span id="context-badge" class="context-pill" hidden></span>
+          </div>
+          <p id="subtitle" class="subtitle" hidden></p>
+        </div>
+        <div id="header-actions" class="header-actions"></div>
+      </header>
+
+      <div id="banner" class="banner-slot" role="status"></div>
+      <div id="content" class="page-content">
+        <div class="empty-card">正在初始化你的本地学习空间…</div>
+      </div>
+    </main>
+  </div>
+
+  <div id="focus-dock" class="focus-dock" hidden aria-live="polite"></div>
+  <div id="drawer-layer" class="drawer-layer"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <dialog id="modal" class="ck-modal"></dialog>
+  <dialog id="cmdk-dialog" class="cmdk-dialog" aria-label="快速跳转与命令面板"></dialog>
+</body>
+</html>

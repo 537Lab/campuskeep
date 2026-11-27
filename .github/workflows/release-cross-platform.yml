@@ -1,0 +1,92 @@
+name: Release macOS & Windows
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip pyinstaller pypdf typing_extensions
+      - name: Build Windows portable bundle
+        run: python build_windows.py --output dist/windows
+      - name: Smoke test Windows frozen binary
+        shell: pwsh
+        run: |
+          $exe = "dist/windows/pyinstaller-dist/CampusKeep/CampusKeep.exe"
+          $proc = Start-Process -FilePath $exe -ArgumentList @("--demo", "--no-browser", "--port", "18619") -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 20; $i++) {
+              if ($proc.HasExited) { break }
+              try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:18619/api/state" -UseBasicParsing -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) {
+                  $ready = $true
+                  break
+                }
+              } catch {}
+              Start-Sleep -Seconds 1
+            }
+            if (-not $ready) {
+              $errLog = Join-Path $env:LOCALAPPDATA "CampusKeep\launcher-error.log"
+              if (Test-Path $errLog) {
+                Write-Host "=== launcher-error.log ==="
+                Get-Content $errLog -Raw
+              }
+              throw "CampusKeep.exe did not become ready (HasExited=$($proc.HasExited), ExitCode=$($proc.ExitCode))"
+            }
+            $index = Invoke-WebRequest -Uri "http://127.0.0.1:18619/" -UseBasicParsing -TimeoutSec 5
+            if ($index.StatusCode -ne 200) { throw "Unexpected index status $($index.StatusCode)" }
+            $ics = Invoke-WebRequest -Uri "http://127.0.0.1:18619/api/calendar.ics?mode=both" -UseBasicParsing -TimeoutSec 5
+            if ($ics.StatusCode -ne 200) { throw "Unexpected ICS status $($ics.StatusCode)" }
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CampusKeep-Windows-x64
+          path: dist/windows/CampusKeep-Windows-x64.zip
+
+  build-macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build native Swift macOS App
+        run: |
+          python build_native.py --output dist/macos/CampusKeep.app
+          ditto -c -k --sequesterRsrc --keepParent dist/macos/CampusKeep.app dist/macos/CampusKeep-macOS-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CampusKeep-macOS-arm64
+          path: dist/macos/CampusKeep-macOS-arm64.zip
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Attach binaries to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/CampusKeep-Windows-x64/CampusKeep-Windows-x64.zip
+            artifacts/CampusKeep-macOS-arm64/CampusKeep-macOS-arm64.zip

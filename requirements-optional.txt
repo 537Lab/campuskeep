@@ -1,0 +1,4 @@
+# Core sync and local web panel use Python's standard library.
+# PDF text extraction:
+pypdf>=6.0,<7.0
+# Apple Silicon offline ASR is installed separately when enabled.
