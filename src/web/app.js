@@ -2386,7 +2386,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.10.4'}` },
+      contextBadge: { text: `v${appInfo.version || '6.10.5'}` },
       html: `
         <div class="settings-layout">
           <nav class="settings-subnav" aria-label="设置分类">
@@ -2499,7 +2499,7 @@
           ${summary.status === 'ready' && summary.model ? `<span class="meta">${E(summary.model)}</span>` : ''}
         </div>
         <div class="row-actions">
-          ${aiRealOn && !S?.demo_semester ? `<button type="button" class="btn btn-xs ${optsOpen || hasCustomOnce ? 'btn-primary' : 'btn-ghost'}" data-toggle-ai-opts="${E(sourceKey)}" title="本次调用参数">本次选项</button>` : ''}
+          ${aiRealOn && !S?.demo_semester ? `<button type="button" class="btn btn-xs ${optsOpen || hasCustomOnce ? 'btn-soft is-active' : 'btn-ghost'}" data-toggle-ai-opts="${E(sourceKey)}" title="本次调用参数">本次选项</button>` : ''}
           ${aiRealOn && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-ai" data-run-ai="${E(sourceKey)}" data-ai-retry="${summary.status === 'ready' || hasCustomOnce ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>${busy ? '处理中…' : (summary.status === 'ready' && !hasCustomOnce ? '重新生成' : runBtnLabel)}</button>` : ''}
           ${summary.status === 'ready' && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-ghost" data-clear-ai="${E(sourceKey)}">清除</button>` : ''}
         </div>
