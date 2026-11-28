@@ -356,6 +356,7 @@ def _build():
     items[-1]['actionability_status']=actionability(items[-1])
     from study_policy import classify,content_hash
     items[-1]['policy']=classify(items[-1]);items[-1]['content_hash']=content_hash(items[-1])
+  file_catalog=None
   for r in file_objects(objs):
    b=r['body'];kind=r['kind']
    fname=b.get('filename','');suffix=Path(fname).suffix.lower()
@@ -372,12 +373,23 @@ def _build():
      try:
       if suffix=='.pdf':
        from local_files import Catalog,opaque
-       with Catalog(ROOT,canvas_url()).open_verified(opaque(r['scope'],r['id'],version)) as verified:
-        sha=hashlib.sha256(verified.stream.read()).hexdigest();verified.stream.seek(0)
-        if cached.get('index_schema')!=INDEX_SCHEMA or cached.get('source_version')!=version or cached.get('source_sha256')!=sha:
-         pages=pdf_pages(verified.stream)
-         if not verified.unchanged():raise ValueError('pdf_changed_during_index')
-         write(idx,json.dumps({'index_schema':INDEX_SCHEMA,'source_version':version,'source_sha256':sha,'slides':pages},ensure_ascii=False,indent=2))
+       if file_catalog is None:
+        file_catalog=Catalog(ROOT,canvas_url())
+       # 若已有与当前 version 及磁盘 mtime/size 匹配的缓存，快速复用；仅首次或变化时验 sha 并提取文本
+       st=path.stat()
+       fast_hit=(cached.get('index_schema')==INDEX_SCHEMA and cached.get('source_version')==version
+                 and cached.get('source_sha256')
+                 and cached.get('source_size')==st.st_size and cached.get('source_mtime_ns')==st.st_mtime_ns)
+       if not fast_hit:
+        with file_catalog.open_verified(opaque(r['scope'],r['id'],version)) as verified:
+         sha=hashlib.sha256(verified.stream.read()).hexdigest();verified.stream.seek(0)
+         if cached.get('index_schema')!=INDEX_SCHEMA or cached.get('source_version')!=version or cached.get('source_sha256')!=sha:
+          pages=pdf_pages(verified.stream)
+          if not verified.unchanged():raise ValueError('pdf_changed_during_index')
+          write(idx,json.dumps({'index_schema':INDEX_SCHEMA,'source_version':version,'source_sha256':sha,'source_size':st.st_size,'source_mtime_ns':st.st_mtime_ns,'slides':pages},ensure_ascii=False,indent=2))
+         elif cached.get('source_size')!=st.st_size or cached.get('source_mtime_ns')!=st.st_mtime_ns:
+          cached['source_size']=st.st_size;cached['source_mtime_ns']=st.st_mtime_ns
+          write(idx,json.dumps(cached,ensure_ascii=False,indent=2))
       elif cached.get('index_schema')!=INDEX_SCHEMA or cached.get('source_version')!=version:
        write(idx,json.dumps({'index_schema':INDEX_SCHEMA,'source_version':version,'slides':slides(path)},ensure_ascii=False,indent=2))
       cached=load(idx)

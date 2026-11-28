@@ -169,7 +169,7 @@ class DesktopSync:
             self.thread.start()
         return {'ok': True, 'status': 'running'}
 
-    def apply_batches(self, batches, run_id, mode, observations=None, complete=False, provenance=None):
+    def apply_batches(self, batches, run_id, mode, observations=None, complete=False, provenance=None, rebuild_portal=True):
         store = None
         try:
             if observations is not None:
@@ -254,8 +254,9 @@ class DesktopSync:
                 except BaseException:
                     store.db.rollback()
                     raise
-                from study_portal import build
-                build(self.wb.root)
+                if rebuild_portal:
+                    from study_portal import build
+                    build(self.wb.root)
                 self.wb.feed_cache = (None, [])
             return change_counts
         finally:
@@ -397,7 +398,7 @@ class DesktopSync:
                                     'override_assignment_dates':True, 'principal_stable':True,
                                     'principal_id':profile['id']}}
                     change_info = self.apply_batches([batch], run_id, mode, observations=observations,
-                                       complete=True, provenance=provenance)
+                                       complete=True, provenance=provenance, rebuild_portal=False)
                     checkpoint.complete_scope('course_' + str(cid), {'source': 'DESKTOP_LIVE', 'run': run_id}, [])
                     result.update(change_info.get(cid,{}))
                     result.update(status='success', retryable=False, failure_code=None, last_success_at=now(),
@@ -409,6 +410,13 @@ class DesktopSync:
                     result.update(status='failed', failure_code=err_code[:80],
                                   message='这门课程暂时未能保存，上次数据和个人进度已保留。')
                 publish(result['code'] + ' · ' + result['message'])
+            # 全部课程落盘后仅重建一次 Portal 索引，避免 6 门课循环重复全盘扫描
+            if any(results[str(c)]['status'] == 'success' for c in courses):
+                publish('正在刷新本地课程索引…')
+                from study_portal import build
+                with self.wb.lock:
+                    build(self.wb.root)
+                    self.wb.feed_cache = (None, [])
             checkpoint.finish()
             success = [results[str(cid)] for cid in courses if results[str(cid)]['status'] == 'success']
             finished = now()

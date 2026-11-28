@@ -1671,7 +1671,7 @@
     const availFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
     const totalFiles = fileEntries().length;
 
-    const upd = S?.app_update || { current_version: appInfo.version || '6.8.0', policy: 'auto_check', status: 'idle', available: false, install_target: {} };
+    const upd = S?.app_update || { current_version: appInfo.version || '6.8.1', policy: 'auto_check', status: 'idle', available: false, install_target: {} };
     const updBusy = upd.status === 'checking' || upd.status === 'downloading' || upd.status === 'verifying' || upd.status === 'applying';
     const toneMap = courseToneMap();
     const TONE_LABELS = ['雾灰蓝', '鼠尾草青', '丁香紫', '暖茶金', '湖岸青', '森林绿', '靛蓝', '海盐青', '琥珀橘', '柔樱粉', '青柠橄榄', '炭墨灰'];
@@ -2032,7 +2032,7 @@
         <section class="section-card" id="update-section">
           <div class="section-head">
             <h2>软件更新</h2>
-            <span class="pill ${upd.available ? 'is-warn' : 'is-good'}">v${E(upd.current_version || appInfo.version || '6.8.0')}</span>
+            <span class="pill ${upd.available ? 'is-warn' : 'is-good'}">v${E(upd.current_version || appInfo.version || '6.8.1')}</span>
           </div>
 
           <div class="option-grid-3">
@@ -2079,7 +2079,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.8.0'}` },
+      contextBadge: { text: `v${appInfo.version || '6.8.1'}` },
       html: `
         <div class="settings-layout">
           <nav class="settings-subnav" aria-label="设置分类">
