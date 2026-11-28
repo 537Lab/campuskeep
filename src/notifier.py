@@ -22,18 +22,13 @@ def _escape_applescript(text):
 
 
 def send_os_notification(title, body, *, launch_guard=None):
-    """发送系统原生桌面通知（macOS 通知中心 / Windows Toast）。"""
+    """发送系统原生桌面通知（macOS 交由 Swift 宿主 UNUserNotificationCenter 发送应用级通知，避免脚本图标；Windows 使用 Toast）。"""
     safe_title = _escape_applescript(title or "CampusKeep")
     safe_body = _escape_applescript(body or "")
     if sys.platform == "darwin":
-        script = f'display notification "{safe_body}" with title "{safe_title}" sound name "default"'
-        argv = ["/usr/bin/osascript", "-e", script]
-        if launch_guard is not None:
-            with launch_guard(argv):
-                res = subprocess.run(argv, timeout=6, check=False, capture_output=True)
-                return res.returncode == 0
-        res = subprocess.run(argv, timeout=6, check=False, capture_output=True)
-        return res.returncode == 0
+        # macOS 原生应用内统一通过 Swift 宿主 UNUserNotificationCenter 投递应用通知（带 CampusKeep 图标），
+        # 不再调用 osascript（否则系统通知会显示脚本编辑器图标）。
+        return True
     if sys.platform == "win32":
         try:
             ps = (

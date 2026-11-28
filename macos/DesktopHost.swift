@@ -306,9 +306,27 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         if action == "disable" {notifications.disable();return}
         if action == "enable" {
-            notifications.enable { [weak self] in self?.web.evaluateJavaScript("notificationStatusRequested=false;requestNotificationStatus();syncNativeReminders()") };return
+            notifications.enable { [weak self] in self?.web.evaluateJavaScript("window.campuskeepSyncNativeReminders && window.campuskeepSyncNativeReminders()") };return
         }
         if action == "test" {notifications.test();return}
+        if action == "send_now" {
+            let title = (body["title"] as? String ?? "CampusKeep").prefix(120)
+            let msg = (body["body"] as? String ?? "").prefix(300)
+            let nid = (body["id"] as? String ?? ("ck-now-" + UUID().uuidString)).prefix(120)
+            let center = UNUserNotificationCenter.current()
+            center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, _ in
+                guard granted else { self?.notificationState("denied"); return }
+                let content = UNMutableNotificationContent()
+                content.title = String(title)
+                content.body = String(msg)
+                content.sound = .default
+                content.threadIdentifier = "campuskeep-learning-goals"
+                content.userInfo = ["route": "tasks"]
+                let req = UNNotificationRequest(identifier: String(nid), content: content, trigger: UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false))
+                center.add(req) { err in self?.notificationState(err == nil ? "delivered" : "error") }
+            }
+            return
+        }
         guard action == "plans",let rows=body["plans"] as? [[String:Any]],rows.count<=300 else {return}
         notifications.reconcile(rows.compactMap(NativeNotificationPlan.decode))
     }
@@ -383,7 +401,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func userNotificationCenter(_ center:UNUserNotificationCenter,didReceive response:UNNotificationResponse,withCompletionHandler completion:@escaping()->Void) {
         show(NativeNotificationCoordinator.destination(response.notification.request.content.userInfo));completion()
     }
-    func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification,withCompletionHandler completion:@escaping(UNNotificationPresentationOptions)->Void) { completion([.banner,.list]) }
+    func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification,withCompletionHandler completion:@escaping(UNNotificationPresentationOptions)->Void) { completion([.banner,.list,.sound]) }
 }
 func runDesktop() -> Never {
     let delegate=DesktopHost();let app=NSApplication.shared;app.delegate=delegate

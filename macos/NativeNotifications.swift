@@ -102,21 +102,27 @@ final class NativeNotificationCoordinator {
             completion(permission)
         }
     }
-    private var testSent=false
     private let testID="campuskeep-explicit-test"
     func test() {
-        guard capable,!testSent else {return}
-        let revision=preferenceGeneration
-        center.status { permission in
-            guard revision==self.preferenceGeneration else {return}
-            guard permission == "authorized",self.defaults.bool(forKey:self.enabledKey),!self.testSent else {self.state(permission == "authorized" ? "disabled":permission);return}
-            self.testSent=true
-            self.center.add(NativeNotificationPlan(id:self.testID,at:self.clock()+3,
-                title:"CampusKeep 测试通知",body:"这是一条明确的测试通知，不是课程提醒。",route:"tasks")) {good in
-                guard revision==self.preferenceGeneration,self.defaults.bool(forKey:self.enabledKey) else {
-                    self.center.remove([self.testID]);self.center.removeDelivered([self.testID]);return
-                }
+        guard capable else {return}
+        let deliver = { [weak self] in
+            guard let self=self else {return}
+            self.defaults.set(true, forKey: self.enabledKey)
+            let uid = self.testID + "-" + String(Int(self.clock()))
+            self.center.add(NativeNotificationPlan(id:uid,at:self.clock()+1,
+                title:"CampusKeep 应用通知已就绪",body:"到期个人提醒将通过 CampusKeep 原生通知准时提示你。",route:"tasks")) { good in
                 self.state(good ? "test_accepted":"error")
+            }
+        }
+        center.status { permission in
+            if permission == "authorized" {
+                deliver()
+            } else if permission == "not_requested" {
+                self.center.authorize { granted in
+                    if granted { deliver() } else { self.state("denied") }
+                }
+            } else {
+                self.state(permission)
             }
         }
     }

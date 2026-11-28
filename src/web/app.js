@@ -810,6 +810,41 @@
     return value;
   }
 
+  function syncNativeReminders() {
+    const bridge = window.webkit?.messageHandlers?.campuskeepNotifications;
+    if (!bridge || !S || S.demo_semester) return;
+    if (S?.notifications?.enabled === false) {
+      try { bridge.postMessage({ action: 'disable' }); } catch {}
+      return;
+    }
+    const nowSec = Date.now() / 1000;
+    const plans = [];
+    for (const t of tasks()) {
+      if (t.status === 'done' || t.status === 'archived') continue;
+      const due = Number(t.personal_due ?? t.personal_due_override ?? 0);
+      if (!Number.isFinite(due) || due <= nowSec + 5) continue;
+      const code = courseCode(t);
+      const label = code ? `${code} · ${t.title || '作业提醒'}` : (t.title || '学习提醒');
+      plans.push({
+        id: `rc5_personal_${String(t.key || '').replace(/[^A-Za-z0-9_/-]/g, '_')}_${Math.floor(due)}`,
+        at: due,
+        title: 'CampusKeep 个人提醒',
+        body: label + (t.note ? `（${String(t.note).slice(0, 40)}）` : ''),
+        route: 'tasks',
+      });
+      if (plans.length >= 120) break;
+    }
+    try { bridge.postMessage({ action: 'plans', plans }); } catch {}
+  }
+  window.campuskeepSyncNativeReminders = syncNativeReminders;
+  window.campuskeepNotificationStatus = (st) => {
+    if (st === 'denied') {
+      toast('请在系统设置 → 通知中允许 CampusKeep 发送通知');
+    } else if (st === 'test_accepted') {
+      toast('已发送 CampusKeep 应用级通知');
+    }
+  };
+
   function pageDidRender() {
     if (window.campuskeepPageReady) return;
     window.campuskeepPageReady = true;
@@ -824,16 +859,23 @@
         if (!response.ok) throw Error(value?.error || 'state_failed');
         S = value;
         startupRenderFailed = false;
-        // 检查后台刚刚触发的到期个人提醒并同步弹出提示
+        // 检查后台刚刚触发的到期个人提醒并同步弹出提示（macOS 原生 App 内直接走 UNUserNotificationCenter）
         const recNotifs = Array.isArray(S?.notifications?.recent) ? S.notifications.recent : [];
+        const nativeNotifBridge = window.webkit?.messageHandlers?.campuskeepNotifications;
         for (const nf of recNotifs) {
           if (nf?.id && !seenNotifIds.has(nf.id)) {
             seenNotifIds.add(nf.id);
             if (seenNotifIds.size > 1 || (Date.now() / 1000 - Number(nf.at || 0)) < 90) {
+              if (nativeNotifBridge) {
+                try {
+                  nativeNotifBridge.postMessage({ action: 'send_now', id: nf.id, title: 'CampusKeep 提醒', body: nf.body || nf.title || '个人提醒时间已到' });
+                } catch {}
+              }
               toast(nf.body || nf.title || '个人提醒时间已到');
             }
           }
         }
+        syncNativeReminders();
         applyTheme();
         renderAll();
         pageDidRender();
@@ -2344,7 +2386,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.10.1'}` },
+      contextBadge: { text: `v${appInfo.version || '6.10.2'}` },
       html: `
         <div class="settings-layout">
           <nav class="settings-subnav" aria-label="设置分类">
@@ -3932,9 +3974,16 @@
     }
 
     if (el.closest('#test-notify-btn')) {
+      const bridge = window.webkit?.messageHandlers?.campuskeepNotifications;
+      if (bridge) {
+        try {
+          bridge.postMessage({ action: 'test' });
+          return;
+        } catch {}
+      }
       try {
         await api({ action: 'test_notification' });
-        toast('已发送一条系统原生测试通知');
+        toast('已发送测试通知');
       } catch (err) { toast(humanError(err)); }
       return;
     }
@@ -4254,9 +4303,13 @@
     if (t.id === 'pref-notify-on') {
       try {
         await api({ action: 'notification_settings', enabled: t.checked });
+        const bridge = window.webkit?.messageHandlers?.campuskeepNotifications;
+        if (bridge) {
+          try { bridge.postMessage({ action: t.checked ? 'enable' : 'disable' }); } catch {}
+        }
         await confirmLocalMutation();
         await refresh();
-        toast(t.checked ? '已开启到期系统通知' : '已关闭到期系统通知');
+        toast(t.checked ? '已开启 CampusKeep 原生应用通知' : '已关闭到期应用通知');
       } catch (err) { toast(humanError(err)); }
       return;
     }
