@@ -590,7 +590,7 @@
   }
 
   async function localJSON(url, options = {}) {
-    const { timeoutMs = 15000, ...rest } = options;
+    const { timeoutMs = 30000, ...rest } = options;
     const seq = url === '/api/state' ? ++stateRequestSequence : 0;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -1423,7 +1423,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.4.0'}` },
+      contextBadge: { text: `v${appInfo.version || '6.4.2'}` },
       html: `
         <div class="settings-stack">
           <section class="section-card" id="ai-section">
@@ -1567,7 +1567,7 @@
           <section class="section-card">
             <div class="section-head">
               <h2>Canvas 同步</h2>
-              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.1')}</span>
+              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.2')}</span>
             </div>
             ${!S?.demo_semester ? (() => {
               const mode = S?.auto_sync?.mode || 'manual';

@@ -553,14 +553,14 @@ class Organizer:
         view['ai_settings'] = config
         cached = {}
         saved=self.wb.store.setting(CACHE_KEY,{})
-        saved_keys={value.get('key') for value in saved.values() if isinstance(value,dict)}
+        saved_keys={value.get('key') for value in saved.values() if isinstance(value,dict) and value.get('key')}
         for family in ('tasks', 'activities', 'announcements', 'news', 'news_timeline'):
             for row in view.get(family, []):
                 key = row.get('source_key') or row.get('key')
                 # File activity is not an AI assignment/announcement input. Empty
                 # caches need no repeated source/PDF preparation during navigation.
                 supported=bool(re.fullmatch(r'course_[1-9][0-9]*/(?:assignments|announcements)/[1-9][0-9]*',str(key)))
-                if not supported or not saved or key not in saved_keys and None not in saved_keys:
+                if not supported or not saved_keys or key not in saved_keys:
                     row['ai_summary']={'status':'idle' if config['enabled'] and supported else 'disabled'}
                     continue
                 if key not in cached:

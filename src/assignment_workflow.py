@@ -294,9 +294,10 @@ def attachment_requirements(root, attachments, origin, catalog=None):
     catalog=catalog if catalog is not None else Catalog(root,origin);result=[]
     for entry in entries:
         try:
+            index=Path(root)/'assistant_shared'/'slides'/f"{entry['scope']}_{entry['file_id']}_{entry['version'][:12]}.json"
+            if not index.is_file():continue
             with catalog.open_verified(entry['key']) as verified:
                 sha=hashlib.sha256(verified.stream.read()).hexdigest()
-                index=Path(root)/'assistant_shared'/'slides'/f"{entry['scope']}_{entry['file_id']}_{entry['version'][:12]}.json"
                 with anchored_stream(index) as stream:
                     raw=stream.read(5_000_001)
                 if len(raw)>5_000_000:continue

@@ -181,15 +181,31 @@ def exact_course_scope(key,item):
     if 'course_id' in item and str(item['course_id'])!=scope[7:]:return None
     return scope
 
-def checked_path(root,row):
+def checked_path(root,row,verified_dirs=None):
     root=Path(root).absolute();path=Path(row['path'])
-    if not path.is_absolute() or '..' in path.parts or not safe_tree(root) or not safe_tree(path):raise ValueError('local_file_unsafe')
+    if not path.is_absolute() or '..' in path.parts:raise ValueError('local_file_unsafe')
+    if verified_dirs is None:
+        if not safe_tree(root) or not safe_tree(path):raise ValueError('local_file_unsafe')
+    else:
+        if root not in verified_dirs:
+            if not safe_tree(root):raise ValueError('local_file_unsafe')
+            verified_dirs.add(root)
+        # 仅在单次 Catalog._load() 内去重相同父目录的 symlink 检查，每份目标文件仍单独 lstat 核验
+        cur=path.parent
+        to_check=[]
+        while cur!=root and cur not in verified_dirs:
+            to_check.append(cur)
+            if cur.parent==cur:break
+            cur=cur.parent
+        for d in to_check:
+            if not safe_tree(d) if d==to_check[-1] and cur!=root else d.is_symlink():raise ValueError('local_file_unsafe')
+            verified_dirs.add(d)
     try:parts=path.relative_to(root).parts
     except ValueError:raise ValueError('local_file_unsafe') from None
     if len(parts)!=6 or parts[:3]!=('courses',row['scope'],'files') or parts[3]!=row['id'] or parts[4]!=row['version'] or parts[5] in ('','.','..') or not SCOPE.fullmatch(row['scope']) or not ID.fullmatch(row['id']) or not HEX.fullmatch(row['version']):raise ValueError('local_file_unsafe')
     try:info=path.lstat()
     except FileNotFoundError:raise ValueError('local_file_missing') from None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:raise ValueError('local_file_unsafe')
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:raise ValueError('local_file_unsafe')
     return path
 
 def anchored_stream(path):
@@ -242,17 +258,21 @@ class Catalog:
             if not isinstance(scope,str) or not SCOPE.fullmatch(scope) or not ID.fullmatch(fid):continue
             if str(b.get('id'))!=fid:continue
             if r['kind']=='files' or r['kind'] in ('module_file_'+fid,'referenced_file_'+fid):files.setdefault((scope,fid),[]).append(r)
+        downloads_by_identity={}
+        for d in downloads:
+            downloads_by_identity.setdefault((d['scope'],str(d['id']),d['version']),[]).append(d)
+        verified_dirs=set()
         for (scope,fid),rows in sorted(files.items()):
             newest=max(stamp(r['last_seen']) for r in rows);current=[r for r in rows if stamp(r['last_seen'])==newest]
             revisions={version(r['body']) for r in current};r=current[0];b=r['body'];revision=version(b);key=opaque(scope,fid,revision)
-            matching=[d for d in downloads if d['scope']==scope and str(d['id'])==fid and d['version']==revision]
+            matching=downloads_by_identity.get((scope,fid,revision),[])
             state='AMBIGUOUS' if len(revisions)!=1 or len({r['hash'] for r in current})!=1 or len(matching)>1 else 'VERSION_NOT_DOWNLOADED'
             binding=None
             if state!='AMBIGUOUS' and matching:
                 binding=matching[0]
                 if not isinstance(binding.get('hash'),str) or not HEX.fullmatch(binding['hash']):state='AMBIGUOUS'
                 else:
-                    try:checked_path(self.root,binding);state='AVAILABLE'
+                    try:checked_path(self.root,binding,verified_dirs);state='AVAILABLE'
                     except ValueError as e:state='MISSING_LOCAL' if str(e)=='local_file_missing' else 'UNSAFE_PATH'
             entry={'key':key,'scope':scope,'file_id':fid,'version':revision,'course':courses.get(scope[7:],scope) if scope.startswith('course_') else scope,'name':str(b.get('display_name') or b.get('filename') or 'File '+fid),'filename':str(b.get('filename') or ''),'size':b.get('size'),'state':r['state'],'retained':any(x['state'] in ('missing','deleted') for x in current),'last_seen':r['last_seen'],'status':state,'note':NOTES[state],'source':self.origin+'/'+('courses/'+scope[7:] if scope.startswith('course_') else 'groups/'+scope[6:])+'/files/'+fid}
             folder=folders.get((scope,str(b.get('folder_id')))) if newest!=float('-inf') and len({x['hash'] for x in current})==1 else None

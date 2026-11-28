@@ -377,8 +377,17 @@ def configure(wb):
             auto=view.get('auto_sync',{})
             view['application']['network_policy']='automatic_opt_in' if auto.get('mode')!='manual' and not auto.get('connection_required') and not auto.get('paused_reason') else 'manual_only'
             view['legacy_import_status']=legacy.status()
+            # 当 product_experience 已生成精炼 activities 时，对历史海量 news/news_timeline 做有界截断，
+            # 防止数千条旧文件变更记录将 /api/state 膨胀到数十 MB 导致启动与页面渲染超时。
+            if isinstance(view.get('activities'), list):
+                if isinstance(view.get('news'), list) and len(view['news']) > 120:
+                    view['news'] = view['news'][:120]
+                if isinstance(view.get('news_timeline'), list) and len(view['news_timeline']) > 120:
+                    view['news_timeline'] = view['news_timeline'][:120]
             from demo_semester import project as demo_project
-            return demo_project(wb.ai_organizer.project(wb.assignment_intelligence.project(view)), wb.root)
+            # 不在 /api/state 热路径同步阻塞解析全量 PDF（防止有大量本地课件时阻塞 15s+ 触发启动超时）；
+            # PDF 解析与 AI 整理按需在用户点击具体作业/操作时执行。
+            return demo_project(wb.ai_organizer.project(view), wb.root)
     wb.overview = overview
     original_settings = wb.settings_overview
     def settings_overview():
@@ -446,7 +455,10 @@ def configure(wb):
                 result=legacy.undo(body.get('receipt_id'))
                 wb.store.export_tasks()
                 return {'ok':True,'result':{k:result.get(k) for k in ('receipt_id','status','changed','repeated')}}
-        if name == 'requirements_review': return wb.assignment_intelligence.action(body)
+        if name == 'requirements_review':
+            with wb.lock:
+                wb.assignment_intelligence.project(wb.overview())
+            return wb.assignment_intelligence.action(body)
         if name == 'ai_settings': return wb.ai_organizer.save(body)
         if name == 'ai_test': return wb.ai_organizer.test(body)
         if name == 'ai_preview': return wb.ai_organizer.preview(body)
