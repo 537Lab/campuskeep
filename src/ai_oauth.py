@@ -73,8 +73,8 @@ OAUTH_PROVIDERS: dict[str, dict[str, Any]] = {
         "label": "ChatGPT",
         "vendor": "OpenAI",
         "default_base_url": OPENAI_CODEX_BASE_URL,
-        "default_model": "gpt-5.3-codex",
-        "models": ["gpt-5.3-codex", "gpt-5.1-codex-mini", "gpt-5.4", "gpt-5.4-mini"],
+        "default_model": "gpt-6.2-sol",
+        "models": ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"],
         "supports_login": True,
         "supports_import": True,
         "transport": "codex_responses",
@@ -583,8 +583,8 @@ class OAuthManager:
                 "account": str((rec or {}).get("label") or (rec or {}).get("account_hint") or "") if connected else "",
                 "plan": str((rec or {}).get("plan") or "") if connected else "",
                 "source": str((rec or {}).get("source") or "") if connected else "",
-                "default_model": meta["default_model"],
-                "models": list(meta["models"]),
+                "default_model": (rec or {}).get("default_model") or meta["default_model"],
+                "models": list((rec or {}).get("models") or meta["models"]),
                 "supports_login": bool(meta["supports_login"]),
                 "supports_import": bool(meta["supports_import"]),
                 "local_available": bool(local_sources.get(pid, {}).get("available")),
@@ -1208,33 +1208,68 @@ class OAuthManager:
             raise ValueError("ai_invalid_result")
         return text
 
+    def _fetch_openai_models(self, token: str, base_url: str) -> list[str]:
+        headers = self._openai_codex_headers(token)
+        headers["Accept"] = "application/json"
+        try:
+            st, _, raw = _http_request(
+                base_url.rstrip("/") + "/models?client_version=1.0.0",
+                headers=headers,
+                timeout=15.0,
+            )
+            if st == 200:
+                parsed = _parse_json_bytes(raw)
+                rows = parsed.get("models") or parsed.get("data") or []
+                models = [
+                    str(m.get("slug") or m.get("id")).strip()
+                    for m in rows
+                    if isinstance(m, dict) and str(m.get("slug") or m.get("id") or "").strip()
+                ]
+                return [m for m in models if m != "codex-auto-review"][:30]
+        except Exception:
+            pass
+        return []
+
     def test_connection(self, provider: str, model: str = "") -> dict[str, Any]:
         meta = OAUTH_PROVIDERS.get(provider)
         if not meta:
             raise ValueError("ai_invalid_settings")
         token, rec = self._resolve_bearer(provider)
         base_url = str(rec.get("base_url") or meta["default_base_url"]).rstrip("/")
-        use_model = model or meta["default_model"]
+        use_model = model or rec.get("default_model") or meta["default_model"]
 
         if provider == "openai_oauth":
-            # 直接对 Codex Responses 发一条极简 ping，真实验证额度与模型连通性
+            live_models = self._fetch_openai_models(token, base_url)
+            if not live_models:
+                # 令牌可能刚过期，尝试刷新一次再拉模型目录
+                try:
+                    token, rec = self._resolve_bearer(provider, force_refresh=True)
+                    live_models = self._fetch_openai_models(token, base_url)
+                except Exception:
+                    pass
+            if live_models:
+                rec["models"] = live_models
+                rec["default_model"] = live_models[0]
+                self._set_provider_record(provider, rec)
+                if use_model not in live_models:
+                    use_model = live_models[0]
             try:
                 reply = self._call_codex_responses(
                     token, base_url, use_model,
-                    "Reply with exactly: OK", "ping", timeout=25.0,
+                    "Reply with exactly: OK", "ping", timeout=35.0,
                 )
             except ValueError as err:
                 if str(err) == "ai_auth_failed":
                     token, rec = self._resolve_bearer(provider, force_refresh=True)
                     reply = self._call_codex_responses(
                         token, base_url, use_model,
-                        "Reply with exactly: OK", "ping", timeout=25.0,
+                        "Reply with exactly: OK", "ping", timeout=35.0,
                     )
                 else:
                     raise
             if not reply:
                 raise ValueError("ai_connection_failed")
-            return {"models": list(meta["models"]), "model": use_model}
+            return {"models": live_models or list(meta["models"]), "model": use_model}
 
         # 标准 OpenAI 兼容端点验证 /models
         st, _, raw = _http_request(
@@ -1275,6 +1310,16 @@ class OAuthManager:
                 if str(err) == "ai_auth_failed":
                     token, rec = self._resolve_bearer(provider, force_refresh=True)
                     text = self._call_codex_responses(token, base_url, use_model, system_prompt, user_prompt)
+                elif str(err) in ("ai_invalid_request", "ai_model_or_endpoint_unavailable"):
+                    live_models = self._fetch_openai_models(token, base_url)
+                    if live_models and use_model not in live_models:
+                        use_model = live_models[0]
+                        rec["models"] = live_models
+                        rec["default_model"] = use_model
+                        self._set_provider_record(provider, rec)
+                        text = self._call_codex_responses(token, base_url, use_model, system_prompt, user_prompt)
+                    else:
+                        raise
                 else:
                     raise
             try:

@@ -506,6 +506,8 @@ class Organizer:
                                   'message': '离线模拟；未发送网络请求。 / Offline simulation; no network requests.'}
                 elif config['provider'] in OAUTH_PROVIDERS:
                     info = self.oauth.test_connection(config['provider'], config.get('model') or '')
+                    if info.get('model'):
+                        config['model'] = info['model']
                     connection = {'status': 'connected', 'models': info['models'], 'at': now(),
                                   'message': f"已连通（{OAUTH_PROVIDERS[config['provider']]['label']} · {info['model']}）"}
                     config['credential_status'] = 'present'
