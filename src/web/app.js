@@ -424,17 +424,56 @@
 
     scored.sort((a, b) => b.score - a.score || (b.file.status === 'AVAILABLE' ? 1 : 0) - (a.file.status === 'AVAILABLE' ? 1 : 0) || String(a.file.name || '').localeCompare(String(b.file.name || ''), 'zh-Hans-CN', { numeric: true }));
 
-    // 找到该课程最典型的官方作业目录，方便详情抽屉一键直达
+    // 按任务类型精准挑选对应的官方目录：Project 任务只匹配 project 目录，绝不误导向 assignments 文件夹
     const courseFolders = fileFolders().filter((fd) => fd.scope === sc);
-    const assignFolder = courseFolders.find((fd) => /^(assignments?|homework|homework&projects|assignment\s*\d+|projects?)$/i.test(String(fd.name || '').trim()))
-      || courseFolders.find((fd) => /(assign|homework|lab|project)/i.test(String(fd.name || '')));
+    let targetFolder = null;
+    if (isProjectTask) {
+      targetFolder = courseFolders.find((fd) => /^(projects?|project\s*handout|capstone|proposal)$/i.test(String(fd.name || '').trim()))
+        || courseFolders.find((fd) => /(project|capstone)/i.test(String(fd.name || '')) && !/assign/i.test(String(fd.name || '')));
+    } else if (wantsAssignDir) {
+      targetFolder = courseFolders.find((fd) => /^(assignments?|homework|homework&projects|assignment\s*\d+|problem\s*sets?)$/i.test(String(fd.name || '').trim()))
+        || courseFolders.find((fd) => /(assign|homework|lab)/i.test(String(fd.name || '')));
+    }
 
     return {
       files: scored.slice(0, 8).map((x) => x.file),
       topScore: scored[0]?.score || 0,
-      assignmentFolderKey: assignFolder?.key || '',
-      assignmentFolderName: assignFolder?.name || '',
+      assignmentFolderKey: targetFolder?.key || '',
+      assignmentFolderName: targetFolder?.name || '',
     };
+  }
+
+  /**
+   * 通用作业关联公告提取：
+   * 识别作业正文中直接引用的 Canvas discussion_topics / announcements 链接以及反向关联公告，
+   * 让老师把 Project / 作业说明写在公告里时，学生在作业抽屉一眼就能点开阅读并获取公告附件。
+   */
+  function findReferencedAnnouncements(task) {
+    const sc = scopeOf(task);
+    if (!sc || task.kind === 'manual') return [];
+    const text = `${task.work_entry?.original_text || ''} ${task.text || ''}`;
+    const wantedKeys = new Set();
+    const re = /\/courses\/(\d+)\/(?:discussion_topics|announcements)\/(\d+)/gi;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      wantedKeys.add(`course_${m[1]}/announcements/${m[2]}`);
+    }
+    for (const rel of task.related_announcements || []) {
+      if (rel?.key) wantedKeys.add(rel.key);
+    }
+    if (!wantedKeys.size) return [];
+
+    const pool = [...activities(), ...(S?.announcements || [])];
+    const byKey = new Map();
+    for (const item of pool) {
+      if (item?.key && !byKey.has(item.key)) byKey.set(item.key, item);
+    }
+    const out = [];
+    for (const k of wantedKeys) {
+      const hit = byKey.get(k);
+      if (hit) out.push(hit);
+    }
+    return out;
   }
 
   // ==================== 资料智能分类与真实文件夹树 ====================
@@ -823,7 +862,13 @@
     const related = atts.length ? { files: [] } : matchRelatedCourseFiles(t);
     const inlineFiles = atts.length ? atts.slice(0, 3) : (related.topScore >= 6 ? related.files.slice(0, 2) : []);
     const isSel = drawer?.kind === 'task' && drawer.key === t.key;
-    const dueStr = info.dueMs !== null ? fmtDate(info.dueMs) : '无截止日期';
+    const isManual = t.kind === 'manual';
+    const dueStr = info.dueMs !== null ? `${isManual ? '目标' : 'Due'} ${fmtDate(info.dueMs)}` : (isManual ? '无目标时间' : '未设 Due');
+    const lockMs = ts(t.source_lock_at ?? t.lock_at);
+    const unlockMs = ts(t.source_unlock_at ?? t.unlock_at);
+    const availBits = [];
+    if (!isManual && unlockMs !== null && unlockMs > Date.now()) availBits.push(`Available from ${fmtDate(unlockMs)}`);
+    if (!isManual && lockMs !== null && (info.dueMs === null || Math.abs(lockMs - info.dueMs) > 60000)) availBits.push(`Available until ${fmtDate(lockMs)}`);
 
     return `<article class="due-card${info.bucket === 'overdue' ? ' is-overdue' : ''}${isSel ? ' selected' : ''}" data-tone="${tone}">
       <button type="button" class="check-circle${t.status === 'done' ? ' checked' : ''}" data-complete="${E(t.key)}" aria-label="标为已处理 ${E(t.title)}" title="标为已处理"></button>
@@ -836,6 +881,7 @@
         </div>
         <div class="due-meta-line">
           <span>${E(dueStr)}</span>
+          ${availBits.map((b) => `<span>· ${E(b)}</span>`).join('')}
           ${t.note ? `<span>· ${E(t.note.slice(0, 48))}</span>` : ''}
         </div>
         ${inlineFiles.length ? `<div class="attach-row">
@@ -1466,7 +1512,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.4.4'}` },
+      contextBadge: { text: `v${appInfo.version || '6.4.5'}` },
       html: `
         <div class="settings-stack">
           <section class="section-card" id="ai-section">
@@ -1610,7 +1656,7 @@
           <section class="section-card">
             <div class="section-head">
               <h2>Canvas 同步</h2>
-              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.4')}</span>
+              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.5')}</span>
             </div>
             ${!S?.demo_semester ? (() => {
               const mode = S?.auto_sync?.mode || 'manual';
@@ -1732,6 +1778,18 @@
       const tone = toneFor(t);
       const atts = attachmentsFor(t);
       const related = matchRelatedCourseFiles(t);
+      const refNotices = findReferencedAnnouncements(t);
+      const noticeAtts = [];
+      const seenAttKeys = new Set(atts.map((f) => f.key));
+      for (const n of refNotices) {
+        for (const f of attachmentsFor(n)) {
+          if (!seenAttKeys.has(f.key)) {
+            seenAttKeys.add(f.key);
+            noticeAtts.push(f);
+          }
+        }
+      }
+      const combinedAtts = [...atts, ...noticeAtts];
       const isDirty = draftState?.key === t.key && draftState.dirty;
       const gradeRaw = t.canvas_status?.raw;
       const hasGrade = t.canvas_status?.state === 'graded' && t.canvas_status?.grade_visibility === 'visible' && gradeRaw;
@@ -1752,22 +1810,56 @@
         </div>
 
         <div class="drawer-body">
-          <div class="facts-grid">
-            <div class="fact-box">
-              <span>截止时间</span>
-              <strong>${E(info.dueMs !== null ? fmtFullDate(info.dueMs) : '未设截止')}</strong>
-            </div>
-            <div class="fact-box">
-              <span>提交状态</span>
-              <strong>${E(info.pillText)}</strong>
-            </div>
-          </div>
+          ${(() => {
+            const unlockMs = ts(t.source_unlock_at ?? t.unlock_at);
+            const lockMs = ts(t.source_lock_at ?? t.lock_at);
+            const isManual = t.kind === 'manual';
+            return `<div class="facts-grid">
+              <div class="fact-box">
+                <span>${isManual ? '个人目标时间' : 'Due（官方截止）'}</span>
+                <strong>${E(info.dueMs !== null ? fmtFullDate(info.dueMs) : (isManual ? '未设置' : '未设 Due'))}</strong>
+              </div>
+              <div class="fact-box">
+                <span>提交状态</span>
+                <strong>${E(info.pillText)}</strong>
+              </div>
+              ${!isManual && unlockMs !== null ? `<div class="fact-box">
+                <span>Available from（开放提交）</span>
+                <strong>${E(fmtFullDate(unlockMs))}</strong>
+              </div>` : ''}
+              ${!isManual && lockMs !== null ? `<div class="fact-box">
+                <span>Available until（通道关闭）</span>
+                <strong>${E(fmtFullDate(lockMs))}</strong>
+              </div>` : ''}
+            </div>`;
+          })()}
 
           ${renderAiPanelHtml(t, 'task')}
 
-          ${atts.length ? `<div class="section-block">
-            <div class="section-head"><h2>Canvas 正文附件 (${atts.length})</h2></div>
-            <div class="files-list">${atts.map(renderFileRowHtml).join('')}</div>
+          ${refNotices.length ? `<div class="section-block">
+            <div class="section-head"><h2>关联公告 (${refNotices.length})</h2></div>
+            <div class="stack-list">
+              ${refNotices.map((n) => {
+                const nInfo = analyzeNews(n);
+                return `<article class="news-card" data-tone="${tone}">
+                  <button type="button" class="news-card-btn" data-news="${E(n.key)}">
+                    <div class="news-head-line">
+                      <span class="pill ${nInfo.tagCls}">${E(nInfo.tag)}</span>
+                      <span class="news-title">${E(n.title)}</span>
+                    </div>
+                    ${nInfo.digest ? `<div class="news-digest">${E(nInfo.digest)}</div>` : ''}
+                  </button>
+                  <div class="row-actions">
+                    <button type="button" class="btn btn-xs btn-soft" data-news="${E(n.key)}">阅读 →</button>
+                  </div>
+                </article>`;
+              }).join('')}
+            </div>
+          </div>` : ''}
+
+          ${combinedAtts.length ? `<div class="section-block">
+            <div class="section-head"><h2>Canvas 附件 (${combinedAtts.length})</h2></div>
+            <div class="files-list">${combinedAtts.map(renderFileRowHtml).join('')}</div>
           </div>` : ''}
 
           ${related.files.length ? `<div class="section-block">
@@ -1777,8 +1869,10 @@
             </div>
             <div class="files-list">${related.files.map(renderFileRowHtml).join('')}</div>
           </div>` : (related.assignmentFolderKey ? `<div class="row-actions">
-            <button type="button" class="btn btn-sm btn-soft" data-jump-course-folder="${E(scopeOf(t))}" data-jump-folder-key="${E(related.assignmentFolderKey)}">前往课程「${E(related.assignmentFolderName)}」目录查找资料 →</button>
-          </div>` : '')}
+            <button type="button" class="btn btn-sm btn-soft" data-jump-course-folder="${E(scopeOf(t))}" data-jump-folder-key="${E(related.assignmentFolderKey)}">前往课程「${E(related.assignmentFolderName)}」目录 →</button>
+          </div>` : (scopeOf(t) ? `<div class="row-actions">
+            <button type="button" class="btn btn-sm btn-soft" data-jump-course-folder="${E(scopeOf(t))}" data-jump-folder-key="">浏览本课资料目录 →</button>
+          </div>` : ''))}
 
           <div class="section-block">
             <div class="section-head"><h2>作业要求</h2></div>

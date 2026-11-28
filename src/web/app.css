@@ -1137,8 +1137,9 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
 @media (max-width: 900px) {
   .app-frame { grid-template-columns: 1fr; padding: 6px; gap: 8px; }
   .sidebar { position: static; height: auto; }
-  .main-nav { flex-direction: row; flex-wrap: wrap; }
-  .main-nav a { flex: 1; justify-content: center; }
+  .main-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+  .main-nav a { justify-content: center; gap: 6px; padding: 8px 6px; }
+  .main-nav .nav-pill { margin-left: 0; }
   .sidebar-group { display: none; }
   .files-layout { grid-template-columns: 1fr; }
   .folder-pane { display: none; }
