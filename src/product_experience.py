@@ -178,6 +178,20 @@ def action(wb,body):
     name=body.get('action');key=body.get('key')
     with wb.lock:
         if name in ('activity_read','activity_priority'):
+            if name=='activity_read' and isinstance(body.get('keys'), list):
+                if type(body.get('read')) is not bool: raise ValueError('invalid_read_state')
+                req_keys=[k for k in body['keys'] if isinstance(k,str) and k][:500]
+                if not req_keys: return {'ok':True,'updated':0}
+                by_key={r['key']:r for r in wb.overview().get('activities',[]) if r.get('key')}
+                values=wb.store.setting('rc52_activity_reads',{})
+                updated=0
+                for k in req_keys:
+                    cur=by_key.get(k)
+                    if cur is not None:
+                        values[k]={'signature':cur['signature'],'read':body['read']}
+                        updated+=1
+                wb.store.set_setting('rc52_activity_reads',values)
+                return {'ok':True,'updated':updated}
             current=next((r for r in wb.overview().get('activities',[]) if r['key']==key),None)
             if current is None: raise ValueError('activity_not_found')
             if name=='activity_read':

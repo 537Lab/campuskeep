@@ -226,6 +226,23 @@ class DesktopSync:
                 try:
                     for entry, payload in entries:
                         key, head, identity = replay._version(entry, payload, run_id)
+                        # 当线上权威 live 同步观测时间严格晚于历史 replay head，但旧库曾被
+                        # 早期 CLI/外部导入写过导致 state_hash 漂移时，平滑重置该条过期 head，
+                        # 避免所有课程被历史哈希永久锁死在 0/N。
+                        if mode == 'live' and complete:
+                            prev_head = store.db.execute(
+                                'SELECT observed_at, state_hash FROM offline_replay_heads WHERE scope=? AND family=? AND unit=?',
+                                key,
+                            ).fetchone()
+                            if (prev_head is not None
+                                    and replay._instant(head[0]) is not None
+                                    and replay._instant(prev_head[0]) is not None
+                                    and replay._instant(head[0]) > replay._instant(prev_head[0])
+                                    and replay._state_hash(store.db, key) != prev_head[1]):
+                                store.db.execute(
+                                    'DELETE FROM offline_replay_heads WHERE scope=? AND family=? AND unit=?',
+                                    key,
+                                )
                         if replay._apply_version(store, entry, payload, key, head, identity) == 'superseded':
                             raise ValueError('source_observation_superseded')
                     if provenance is not None:
@@ -386,9 +403,11 @@ class DesktopSync:
                     result.update(status='success', retryable=False, failure_code=None, last_success_at=now(),
                                   assignments=len(batch['assignments']), announcements=len(batch['announcements']),
                                   message='作业与公告已完整更新。')
-                except Exception:
+                except Exception as save_err:
                     checkpoint.invalidate('course_' + str(cid))
-                    result.update(status='failed', message='这门课程暂时未能保存，上次数据和个人进度已保留。')
+                    err_code = str(save_err) if isinstance(save_err, ValueError) else type(save_err).__name__
+                    result.update(status='failed', failure_code=err_code[:80],
+                                  message='这门课程暂时未能保存，上次数据和个人进度已保留。')
                 publish(result['code'] + ' · ' + result['message'])
             checkpoint.finish()
             success = [results[str(cid)] for cid in courses if results[str(cid)]['status'] == 'success']

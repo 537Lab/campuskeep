@@ -1,50 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <title>CampusKeep</title>
-  <desc>Minimal obsidian squircle with warm ivory layered study card and amber bookmark corner.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="ck-obsidian" x1="180" y1="64" x2="844" y2="960" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#27272B"/>
-      <stop offset="48%" stop-color="#17171A"/>
-      <stop offset="100%" stop-color="#0C0C0E"/>
-    </linearGradient>
-    <linearGradient id="ck-rim" x1="512" y1="64" x2="512" y2="960" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
-      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
-    </linearGradient>
-    <linearGradient id="ck-card-back" x1="250" y1="220" x2="770" y2="790" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#3F3F46"/>
-      <stop offset="100%" stop-color="#27272A"/>
-    </linearGradient>
-    <linearGradient id="ck-card-front" x1="280" y1="220" x2="740" y2="820" gradientUnits="userSpaceOnUse">
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#ECECEF"/>
+      <stop offset="100%" stop-color="#F1F2F6"/>
     </linearGradient>
-    <linearGradient id="ck-gold" x1="600" y1="230" x2="770" y2="420" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FBBF24"/>
-      <stop offset="100%" stop-color="#D97706"/>
+    <linearGradient id="front" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#27272A"/>
+      <stop offset="55%" stop-color="#141417"/>
+      <stop offset="100%" stop-color="#09090B"/>
     </linearGradient>
+    <linearGradient id="mid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6B6E7B"/>
+      <stop offset="100%" stop-color="#3E404A"/>
+    </linearGradient>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#BCBFCA"/>
+      <stop offset="100%" stop-color="#9498A6"/>
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect x="0" y="0" width="1024" height="1024" rx="228" ry="228"/>
+    </clipPath>
+    <!-- 精确镂空蒙版：让每一层之间的呼吸白缝与书签切口直接透出统一底层瓷白渐变，零色差接缝 -->
+    <mask id="cut-back">
+      <rect width="1024" height="1024" fill="#FFFFFF"/>
+      <rect x="282" y="246" width="210" height="532" rx="92" fill="#000000"/>
+    </mask>
+    <mask id="cut-mid">
+      <rect width="1024" height="1024" fill="#FFFFFF"/>
+      <rect x="404" y="194" width="434" height="636" rx="112" fill="#000000"/>
+    </mask>
+    <mask id="cut-front">
+      <rect width="1024" height="1024" fill="#FFFFFF"/>
+      <path d="M562 204 L682 204 L682 414 C682 426 668 432 659 424 L622 390 L585 424 C576 432 562 426 562 414 Z" fill="#000000"/>
+    </mask>
   </defs>
-
-  <!-- 高级曜石炭黑 macOS Squircle 底板 -->
-  <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#ck-obsidian)"/>
-  <rect x="68" y="68" width="888" height="888" rx="220" fill="none" stroke="url(#ck-rim)" stroke-width="8"/>
-
-  <!-- 后层微斜深石墨学业卡片（层次雕塑感） -->
-  <g transform="rotate(-7 512 530)">
-    <rect x="276" y="246" width="456" height="546" rx="72" fill="url(#ck-card-back)" stroke="rgba(255,255,255,0.10)" stroke-width="6"/>
+  <g clip-path="url(#squircle)">
+    <rect width="1024" height="1024" fill="url(#bg)"/>
+    <rect x="204" y="312" width="144" height="400" rx="72" fill="url(#back)" mask="url(#cut-back)"/>
+    <rect x="304" y="264" width="184" height="496" rx="92" fill="url(#mid)" mask="url(#cut-mid)"/>
+    <rect x="424" y="212" width="396" height="600" rx="102" fill="url(#front)" mask="url(#cut-front)"/>
   </g>
-
-  <!-- 主层象牙白极简学业卡片（右上角精致圆角折角） -->
-  <path d="M352 248 H628 L752 372 V734 C752 773.765 719.765 806 680 806 H352 C312.235 806 280 773.765 280 734 V320 C280 280.235 312.235 248 352 248 Z" fill="url(#ck-card-front)"/>
-
-  <!-- 右上角暖琥珀金书签折角 -->
-  <path d="M628 248 V332 C628 354.091 645.909 372 668 372 H752 Z" fill="url(#ck-gold)"/>
-
-  <!-- 极简几何 K / 知识索引条纹（高识别度、低噪点） -->
-  <circle cx="384" cy="404" r="28" fill="#18181B"/>
-  <rect x="444" y="384" width="144" height="40" rx="20" fill="#18181B"/>
-  <rect x="356" y="492" width="286" height="36" rx="18" fill="#27272A" opacity="0.86"/>
-  <rect x="356" y="572" width="232" height="36" rx="18" fill="#52525B" opacity="0.72"/>
-  <rect x="356" y="652" width="156" height="36" rx="18" fill="#D97706" opacity="0.92"/>
 </svg>

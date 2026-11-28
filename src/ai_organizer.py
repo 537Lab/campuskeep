@@ -22,6 +22,7 @@ from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 from content_organizer import source_text, simulate
 from study_briefs import NoRedirect, parse_model_json
+from ai_oauth import OAUTH_PROVIDERS, OAuthManager
 
 PROMPT_VERSION = 'beta59-pdf-evidence-2'
 SCOPE_KEY = 'rc531_ai_scopes'
@@ -326,6 +327,59 @@ class Organizer:
         self.previews = {}
         self.batch_lock = threading.Lock()
         self.batch_state = {'status': 'idle', 'done': 0, 'total': 0, 'succeeded': 0, 'failed': 0, 'message': ''}
+        self.oauth = OAuthManager(wb.root)
+
+    def _activate_oauth_provider(self, provider):
+        meta = OAUTH_PROVIDERS[provider]
+        with self.wb.lock:
+            saved = self.wb.store.setting(SETTINGS_KEY, {})
+            config = {k: copy.deepcopy(saved.get(k, default)) for k, default in DEFAULTS.items()}
+            config['enabled'] = True
+            config['provider'] = provider
+            config['base_url'] = meta['default_base_url']
+            if not config.get('model') or saved.get('provider') != provider:
+                config['model'] = meta['default_model']
+            config['credential_status'] = 'present'
+            config['connection'] = {'status': 'untested'}
+            config['_credential_service'] = service(config)
+            self.wb.store.set_setting(SETTINGS_KEY, config)
+
+    def oauth_start(self, body):
+        if body.get('consent') is not True:
+            raise ValueError('ai_consent_required')
+        provider = str(body.get('provider') or '')
+        region = str(body.get('region') or 'global')
+        if region not in ('global', 'cn'):
+            region = 'global'
+        res = self.oauth.start_login(
+            provider,
+            region=region,
+            on_complete=lambda p, _rec: self._activate_oauth_provider(p),
+        )
+        return {'ok': True, 'ai_settings': self.snapshot(), 'oauth': res['oauth']}
+
+    def oauth_cancel(self):
+        res = self.oauth.cancel_login()
+        return {'ok': True, 'ai_settings': self.snapshot(), 'oauth': res['oauth']}
+
+    def oauth_import_local(self, body):
+        if body.get('consent') is not True:
+            raise ValueError('ai_consent_required')
+        provider = str(body.get('provider') or '')
+        res = self.oauth.import_local(provider)
+        self._activate_oauth_provider(provider)
+        return {'ok': True, 'ai_settings': self.snapshot(), 'oauth': res['oauth']}
+
+    def oauth_disconnect(self, body):
+        provider = str(body.get('provider') or '')
+        res = self.oauth.disconnect(provider)
+        with self.wb.lock:
+            saved = self.wb.store.setting(SETTINGS_KEY, {})
+            if saved.get('provider') == provider:
+                saved['enabled'] = False
+                saved['connection'] = {'status': 'untested'}
+                self.wb.store.set_setting(SETTINGS_KEY, saved)
+        return {'ok': True, 'ai_settings': self.snapshot(), 'oauth': res['oauth']}
 
     def batch_snapshot(self):
         with self.batch_lock:
@@ -349,13 +403,18 @@ class Organizer:
             if configured_channel() and saved.get('_credential_service') != service(config):
                 # A copied RC setting cannot prove that this channel has a key.
                 # This check reads no Keychain item and never migrates a secret.
-                config['credential_status'] = 'not_checked'
-                config['connection'] = {'status': 'untested'}
+                if config.get('provider') not in OAUTH_PROVIDERS:
+                    config['credential_status'] = 'not_checked'
+                    config['connection'] = {'status': 'untested'}
+            if config.get('provider') in OAUTH_PROVIDERS:
+                pstate = self.oauth.status()['providers'].get(config['provider'], {})
+                config['credential_status'] = 'present' if pstate.get('connected') else 'missing'
             return config
 
     def save(self, body):
+        allowed_providers = ('compatible', 'mock', *OAUTH_PROVIDERS.keys())
         if (set(body) - {'action', 'enabled', 'provider', 'summary_mode', 'enable_summary', 'enable_translate', 'base_url', 'model', 'api_key'}
-                or type(body.get('enabled')) is not bool or body.get('provider', 'compatible') not in ('compatible', 'mock')):
+                or type(body.get('enabled')) is not bool or body.get('provider', 'compatible') not in allowed_providers):
             raise ValueError('ai_invalid_settings')
         config = self.snapshot()
         provider = body.get('provider') or 'compatible'
@@ -368,14 +427,20 @@ class Organizer:
             raise ValueError('ai_invalid_settings')
         if body['enabled'] and not enable_summary and not enable_translate:
             enable_summary = True
-        submitted_url = body.get('base_url') or (DEFAULTS['base_url'] if provider == 'mock' else '')
+        if provider in OAUTH_PROVIDERS:
+            submitted_url = OAUTH_PROVIDERS[provider]['default_base_url']
+        else:
+            submitted_url = body.get('base_url') or (DEFAULTS['base_url'] if provider == 'mock' else '')
         try:
             base_url = endpoint(submitted_url)
         except ValueError:
             if body['enabled']:
                 raise
             base_url = config['base_url']
-        model = body.get('model') or ('offline-extractive' if provider == 'mock' else '')
+        if provider in OAUTH_PROVIDERS:
+            model = body.get('model') or OAUTH_PROVIDERS[provider]['default_model']
+        else:
+            model = body.get('model') or ('offline-extractive' if provider == 'mock' else '')
         config.update(
             enabled=body['enabled'],
             provider=provider,
@@ -439,6 +504,11 @@ class Organizer:
                 if config['provider'] == 'mock':
                     connection = {'status': 'simulation', 'models': ['offline-extractive'], 'at': now(),
                                   'message': '离线模拟；未发送网络请求。 / Offline simulation; no network requests.'}
+                elif config['provider'] in OAUTH_PROVIDERS:
+                    info = self.oauth.test_connection(config['provider'], config.get('model') or '')
+                    connection = {'status': 'connected', 'models': info['models'], 'at': now(),
+                                  'message': f"已连通（{OAUTH_PROVIDERS[config['provider']]['label']} · {info['model']}）"}
+                    config['credential_status'] = 'present'
                 else:
                     raw = request_json(config, '/models', self.secret(config))
                     if not isinstance(raw, dict) or not isinstance(raw.get('data'), list):
@@ -464,7 +534,9 @@ class Organizer:
         safe = {'ai_auth_failed', 'ai_rate_limited', 'ai_connection_failed', 'ai_timeout', 'ai_response_too_large',
                 'ai_key_unavailable', 'ai_invalid_models', 'ai_invalid_result', 'ai_unsupported_evidence',
                 'ai_refused', 'ai_output_truncated', 'ai_invalid_request', 'ai_model_or_endpoint_unavailable',
-                'ai_service_unavailable', 'ai_model_unavailable'}
+                'ai_service_unavailable', 'ai_model_unavailable', 'ai_oauth_not_connected', 'ai_oauth_failed',
+                'ai_oauth_timeout', 'ai_oauth_denied', 'ai_oauth_cancelled', 'ai_oauth_local_not_found',
+                'ai_oauth_already_running'}
         return str(error) if type(error) is ValueError and str(error) in safe else 'ai_generation_failed'
 
     def prepare(self, key, pdfs):
@@ -587,17 +659,23 @@ class Organizer:
                         'Fill the requested summary/requirement sections concisely.'
                         if en_sum else 'Leave summary/requirement sections other than "translation" as empty arrays [].'
                     )
-                    payload = {'model': config['model'], 'messages': [
-                        {'role': 'system', 'content': SYSTEM + '\n' + mode_hint},
-                        {'role': 'user', 'content': json.dumps({'source': item['source'], 'kind': item['kind'],
-                                                              'evidence': item['evidence'],
-                                                              'documents': result['documents'],
-                                                              'sections': list(SECTIONS[item['kind']]),
-                                                              'requested_sections': active_sections}, ensure_ascii=False)}]}
-                    token_field = 'max_completion_tokens' if re.match(r'^(?:o[134](?:-|$)|gpt-[56](?:[.-]|$))', config['model']) else 'max_tokens'
-                    payload[token_field] = 6000 if token_field == 'max_completion_tokens' else 4000
-                    raw = request_json(config, '/chat/completions', self.secret(config), payload)
-                    organized = validate(parse_completion(raw), item)
+                    system_prompt = SYSTEM + '\n' + mode_hint
+                    user_prompt = json.dumps({'source': item['source'], 'kind': item['kind'],
+                                              'evidence': item['evidence'],
+                                              'documents': result['documents'],
+                                              'sections': list(SECTIONS[item['kind']]),
+                                              'requested_sections': active_sections}, ensure_ascii=False)
+                    if config['provider'] in OAUTH_PROVIDERS:
+                        parsed_obj = self.oauth.complete_json(config['provider'], config['model'], system_prompt, user_prompt)
+                        organized = validate(parsed_obj, item)
+                    else:
+                        payload = {'model': config['model'], 'messages': [
+                            {'role': 'system', 'content': system_prompt},
+                            {'role': 'user', 'content': user_prompt}]}
+                        token_field = 'max_completion_tokens' if re.match(r'^(?:o[134](?:-|$)|gpt-[56](?:[.-]|$))', config['model']) else 'max_tokens'
+                        payload[token_field] = 6000 if token_field == 'max_completion_tokens' else 4000
+                        raw = request_json(config, '/chat/completions', self.secret(config), payload)
+                        organized = validate(parse_completion(raw), item)
                 result.update(status='ready', result=organized)
                 if 'edited_text' in cached:
                     result['edited_text'] = cached['edited_text']
@@ -623,7 +701,7 @@ class Organizer:
         if scope not in ('announcements', 'all'):
             raise ValueError('ai_invalid_settings')
         config = self.snapshot()
-        if not config['enabled'] or config.get('provider') != 'compatible':
+        if not config['enabled'] or config.get('provider') == 'mock':
             raise ValueError('ai_disabled')
         if not config.get('model'):
             raise ValueError('ai_invalid_model')
@@ -684,7 +762,7 @@ class Organizer:
 
     def project(self, view):
         config = self.snapshot()
-        view['ai_settings'] = dict(config, batch=self.batch_snapshot())
+        view['ai_settings'] = dict(config, batch=self.batch_snapshot(), oauth=self.oauth.status())
         cached = {}
         saved=self.wb.store.setting(CACHE_KEY,{})
         saved_keys={value.get('key') for value in saved.values() if isinstance(value,dict) and value.get('key')}

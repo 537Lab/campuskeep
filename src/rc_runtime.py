@@ -745,6 +745,10 @@ def configure(wb):
         if name == 'ai_edit': return wb.ai_organizer.edit(body)
         if name == 'ai_summarize': return wb.ai_organizer.summarize(body)
         if name == 'ai_summarize_batch': return wb.ai_organizer.summarize_batch(scope=body.get('scope', 'announcements'), consent=body.get('consent') is True)
+        if name == 'ai_oauth_start': return wb.ai_organizer.oauth_start(body)
+        if name == 'ai_oauth_cancel': return wb.ai_organizer.oauth_cancel()
+        if name == 'ai_oauth_import_local': return wb.ai_organizer.oauth_import_local(body)
+        if name == 'ai_oauth_disconnect': return wb.ai_organizer.oauth_disconnect(body)
         if name == 'task_home_priority':
             with wb.lock:
                 if body.get('value') not in ('auto','high','normal','hidden') or not any(t['key']==body.get('key') for t in wb.overview().get('tasks', [])): raise ValueError('invalid_priority')
@@ -782,10 +786,12 @@ def configure(wb):
                 if not isinstance(raw_tones, dict) or len(raw_tones) > 80:
                     raise ValueError('invalid_preferences')
                 cleaned_tones = {}
+                valid_idx = {str(i) for i in range(12)}
                 for k, v in raw_tones.items():
-                    if not isinstance(k, str) or not 1 <= len(k) <= 64 or str(v) not in {'0', '1', '2', '3', '4', '5', '6', '7'}:
+                    sv = str(v).strip()
+                    if not isinstance(k, str) or not 1 <= len(k) <= 64 or (sv not in valid_idx and not re.fullmatch(r'#[0-9a-fA-F]{6}', sv)):
                         raise ValueError('invalid_preferences')
-                    cleaned_tones[k] = str(v)
+                    cleaned_tones[k] = sv.lower() if sv.startswith('#') else sv
                 values['course_tones'] = cleaned_tones
             with wb.lock:
                 prev = wb.store.setting('rc4_preferences', {})

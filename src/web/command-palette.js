@@ -1,6 +1,6 @@
 'use strict';
-/* CampusKeep 6.4 · 全局快速搜索面板 (⌘K / Ctrl+K)
- * 严守零内联样式，直接定位课件、待交作业、动态与快捷动作。 */
+/* CampusKeep 6.8 · 全局快速检索 (⌘K / Ctrl+K)
+ * 聚焦真实学习痛点：秒搜课件 PDF 直开、准确查看作业提交状态与截止倒计时、直达公告与课程。 */
 (function () {
   let activeIndex = 0;
   let currentItems = [];
@@ -27,85 +27,166 @@
     return m ? m[1] : text;
   }
 
+  function courseLabel(c) {
+    const code = cleanCode(c.course_code || c.code || c.course || '');
+    const rawName = String(c.course_name || c.name || '').replace(/^\d{4,6}([A-Za-z]{2,6}\d{3,5}[A-Za-z]?)\s*[-·:：]?\s*/, '').trim();
+    if (code && rawName && rawName.toLowerCase().startsWith(code.toLowerCase())) return rawName;
+    return code && rawName ? `${code} · ${rawName}` : (rawName || code || '课程');
+  }
+
+  function taskMeta(t) {
+    const info = typeof window.CK?.classifyTask === 'function' ? window.CK.classifyTask(t) : null;
+    const course = cleanCode(t.course || '个人');
+    if (info) {
+      const dueStr = info.dueMs && typeof window.CK?.fmtDate === 'function' ? ` · ${window.CK.fmtDate(info.dueMs)}` : '';
+      return `${course} · ${info.pillText}${info.isSubmitted ? '' : dueStr}`;
+    }
+    const raw = t.canvas_status?.raw || {};
+    const st = (t.canvas_status?.state && t.canvas_status.state !== 'unknown')
+      ? t.canvas_status.state
+      : String(raw.workflow_state || '').toLowerCase();
+    const submitted = ['submitted', 'graded', 'excused'].includes(st) || Boolean(raw.submitted_at) || (typeof raw.attempt === 'number' && raw.attempt > 0);
+    return `${course} · ${t.kind === 'manual' ? '个人' : (submitted ? '已提交' : '待交')}`;
+  }
+
   function collectCommands(queryText) {
     const q = String(queryText || '').trim().toLowerCase();
     const state = window.CK?.state?.();
-    const items = [];
 
-    const actions = [
-      { id: 'act:due', group: '页面', title: '待交作业', meta: '即将截止与漏交清单', kbd: '1', run: () => { location.hash = 'due'; } },
-      { id: 'act:files', group: '页面', title: '本地资料库', meta: '按课程文件夹与分类快速打开课件', kbd: '2', run: () => { location.hash = 'files'; } },
-      { id: 'act:news', group: '页面', title: '课程动态', meta: '关键信息提炼与 AI 中文总结', kbd: '3', run: () => { location.hash = 'news'; } },
-      { id: 'act:settings', group: '页面', title: '设置（AI 总结 / 本地目录 / 云盘导出）', meta: '配置翻译模型与离线档案', kbd: '4', run: () => { location.hash = 'settings'; } },
-      { id: 'act:open-dir', group: '快捷动作', title: '打开本地课程文件夹', meta: '在系统文件管理器中查看全部已同步课件', kbd: 'F', run: () => window.CK.openCoursesFolder() },
-      { id: 'act:new-task', group: '快捷动作', title: '新建个人待办', meta: '仅保存在本机', kbd: 'N', run: () => window.CK.openNewTask() },
-      { id: 'act:ics', group: '快捷动作', title: '导出日历 (.ics)', meta: '导入 Apple 日历 / Google Calendar / Outlook', kbd: 'I', run: () => window.CK.downloadCalendar('both') },
-      { id: 'act:theme', group: '快捷动作', title: document.documentElement.dataset.theme === 'dark' ? '切换浅色外观' : '切换深色外观', meta: '即时切换并保存', kbd: 'T', run: () => window.CK.toggleTheme() },
+    const quickActions = [
+      { id: 'act:new-task', group: '快捷操作', title: '新建个人待办', meta: '', kbd: 'N', run: () => window.CK.openNewTask() },
+      { id: 'act:ics', group: '快捷操作', title: '导出日历 (.ics)', meta: '', kbd: 'I', run: () => window.CK.downloadCalendar('both') },
+      { id: 'act:theme', group: '快捷操作', title: document.documentElement.dataset.theme === 'dark' ? '切换浅色外观' : '切换纯炭黑深色', meta: '', kbd: 'T', run: () => window.CK.toggleTheme() },
+      { id: 'act:settings', group: '快捷操作', title: '打开设置', meta: '', kbd: '4', run: () => { location.hash = 'settings'; } },
     ];
-    for (const a of actions) items.push(a);
 
-    if (state) {
-      for (const c of state.courses || []) {
+    if (!state) return quickActions;
+
+    // 空输入：直接给学生最常用的「即将截止待交作业 + 课程直达 + 快捷操作」
+    if (!q) {
+      const out = [];
+      const pendingTasks = (state.tasks || [])
+        .map((t) => ({ t, info: window.CK?.classifyTask?.(t) }))
+        .filter((x) => x.info && (x.info.bucket === 'upcoming' || x.info.bucket === 'overdue'))
+        .sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity))
+        .slice(0, 5);
+      for (const { t } of pendingTasks) {
+        out.push({
+          id: 'task:' + t.key,
+          group: '近期作业',
+          title: t.title || '未命名作业',
+          meta: taskMeta(t),
+          kbd: '打开',
+          run: () => window.CK.openTask(t.key),
+        });
+      }
+      for (const c of (state.courses || []).slice(0, 8)) {
         const sc = c.scope || '';
-        const code = cleanCode(c.course_code || c.code || sc);
-        items.push({
+        out.push({
           id: 'course:' + sc,
           group: '课程',
-          title: `${code} · ${c.course_name || c.name || code}`,
+          title: courseLabel(c),
           meta: c.term?.name || '',
           kbd: '进入',
           run: () => { location.hash = 'course?id=' + encodeURIComponent(sc); },
         });
       }
+      return [...out, ...quickActions];
+    }
 
-      for (const t of state.tasks || []) {
-        const st = t.canvas_status?.state || '';
-        const label = t.kind === 'manual' ? '个人' : (['submitted', 'graded', 'excused'].includes(st) ? '已提交' : '未提交');
-        items.push({
-          id: 'task:' + t.key,
-          group: '作业',
-          title: t.title || '未命名作业',
-          meta: `${cleanCode(t.course || '个人')} · ${label}`,
-          kbd: '打开',
-          run: () => window.CK.openTask(t.key),
-        });
-      }
+    const terms = q.split(/\s+/).filter(Boolean);
+    const match = (hay) => terms.every((w) => hay.includes(w));
+    const hits = [];
 
-      const seenFiles = new Set();
-      for (const f of (state.local_files?.entries || [])) {
-        if (!f.key || seenFiles.has(f.key)) continue;
-        seenFiles.add(f.key);
-        const name = f.name || f.filename || '课件';
-        const meta = `${cleanCode(f.course || '')}${f.folder_path ? ' · ' + f.folder_path : ''} · ${f.status === 'AVAILABLE' ? '本机' : '未下载'}`;
-        if (!q && seenFiles.size > 40) continue;
-        items.push({
-          id: 'file:' + f.key,
-          group: '课件',
-          title: name,
-          meta,
-          kbd: f.status === 'AVAILABLE' ? '打开' : '获取',
-          run: () => window.CK.openFile(f.key),
-        });
-      }
-
-      for (const n of (state.activities || state.news || []).slice(0, 40)) {
-        items.push({
-          id: 'news:' + n.key,
-          group: '动态',
-          title: n.title || '课程动态',
-          meta: `${cleanCode(n.course || '')} · ${n.read ? '已读' : '未读'}`,
-          kbd: '阅读',
-          run: () => window.CK.openNews(n.key),
+    // 1. 课程
+    for (const c of state.courses || []) {
+      const sc = c.scope || '';
+      const title = courseLabel(c);
+      const hay = `${title} ${c.course_code || ''} ${c.code || ''}`.toLowerCase();
+      if (match(hay)) {
+        hits.push({
+          id: 'course:' + sc,
+          group: '课程',
+          title,
+          meta: c.term?.name || '',
+          kbd: '进入',
+          score: 100,
+          run: () => { location.hash = 'course?id=' + encodeURIComponent(sc); },
         });
       }
     }
 
-    if (!q) return items.slice(0, 16);
-    const terms = q.split(/\s+/).filter(Boolean);
-    return items.filter((item) => {
-      const hay = `${item.group} ${item.title} ${item.meta}`.toLowerCase();
-      return terms.every((w) => hay.includes(w));
-    }).slice(0, 24);
+    // 2. 课件（优先匹配本地已就绪的 PDF / 讲义，直接回车秒开）
+    const seenFiles = new Set();
+    let fileCount = 0;
+    for (const f of (state.local_files?.entries || [])) {
+      if (!f.key || seenFiles.has(f.key)) continue;
+      seenFiles.add(f.key);
+      const name = f.name || f.filename || '课件';
+      const code = cleanCode(f.course || '');
+      const hay = `${name} ${code} ${f.folder_path || ''}`.toLowerCase();
+      if (!match(hay)) continue;
+      const avail = f.status === 'AVAILABLE';
+      const isDoc = /\.(pdf|pptx?|docx?|md|txt|ipynb)$/i.test(name);
+      hits.push({
+        id: 'file:' + f.key,
+        group: '课件',
+        title: name,
+        meta: `${code}${f.folder_path && f.folder_path !== '课程文件' ? ' · ' + f.folder_path : ''} · ${avail ? '本机' : '未下载'}`,
+        kbd: avail ? '直开' : '获取',
+        score: (avail ? 70 : 40) + (isDoc ? 12 : 0),
+        run: () => window.CK.openFile(f.key),
+      });
+      if (++fileCount >= 14) break;
+    }
+
+    // 3. 作业（待交排在已提交前面，提交状态 100% 准确）
+    const taskHits = [];
+    for (const t of state.tasks || []) {
+      const info = window.CK?.classifyTask?.(t);
+      const meta = taskMeta(t);
+      const hay = `${t.title || ''} ${meta}`.toLowerCase();
+      if (!match(hay)) continue;
+      const isPending = info && (info.bucket === 'upcoming' || info.bucket === 'overdue');
+      taskHits.push({
+        id: 'task:' + t.key,
+        group: '作业',
+        title: t.title || '未命名作业',
+        meta,
+        kbd: '打开',
+        score: isPending ? 90 : 55,
+        run: () => window.CK.openTask(t.key),
+      });
+    }
+    taskHits.sort((a, b) => b.score - a.score);
+    hits.push(...taskHits.slice(0, 10));
+
+    // 4. 课程公告与动态（支持搜正文关键词）
+    let newsCount = 0;
+    for (const n of (state.activities || state.news || [])) {
+      const code = cleanCode(n.course || '');
+      const hay = `${n.title || ''} ${code} ${String(n.text || '').slice(0, 300)}`.toLowerCase();
+      if (!match(hay)) continue;
+      hits.push({
+        id: 'news:' + n.key,
+        group: '动态',
+        title: n.title || '课程动态',
+        meta: `${code} · ${n.read ? '已读' : '未读'}`,
+        kbd: '阅读',
+        score: n.read ? 30 : 50,
+        run: () => window.CK.openNews(n.key),
+      });
+      if (++newsCount >= 6) break;
+    }
+
+    // 5. 快捷操作
+    for (const a of quickActions) {
+      if (match(`${a.group} ${a.title}`.toLowerCase())) hits.push({ ...a, score: 20 });
+    }
+
+    // 按分组保留整洁顺序：课程 → 作业 → 课件 → 动态 → 快捷操作
+    const order = { '课程': 0, '作业': 1, '课件': 2, '动态': 3, '快捷操作': 4 };
+    return hits.sort((a, b) => (order[a.group] ?? 9) - (order[b.group] ?? 9) || (b.score || 0) - (a.score || 0)).slice(0, 26);
   }
 
   function renderPaletteList(dialog) {
@@ -157,7 +238,7 @@
       <div class="cmdk-box">
         <div class="cmdk-search-row">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          <input id="cmdk-input" type="search" placeholder="搜索课件文件名、作业、课程或动态…" autocomplete="off" spellcheck="false">
+          <input id="cmdk-input" type="search" placeholder="直达课件 PDF、作业、公告或课程…" autocomplete="off" spellcheck="false">
           <kbd class="cmdk-esc">ESC</kbd>
         </div>
         <div id="cmdk-list" class="cmdk-list" role="listbox"></div>

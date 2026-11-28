@@ -17,6 +17,7 @@
   let fileCategory = 'all'; // 'all' | 'lectures' | 'assignments' | 'exams'
   let fileFolderKey = '';
   let fileOnlyAvail = false;
+  let expandedFolders = new Set(); // 默认折叠所有子目录
 
   // 动态页状态
   let newsFilter = 'key'; // 'key' | 'all' | 'unread'
@@ -30,6 +31,7 @@
   let aiSelectedPdfs = new Map(); // key -> Set(file_key)
   let aiTestBusy = false;
   let aiSaveBusy = false;
+  let aiAuthTab = ''; // '' (auto) | 'oauth' | 'apikey'
   let cloudSaveBusy = false;
   let cloudDetectedFolders = null; // null | Array<{provider,label,folder,exists}>
   let cloudDetectBusy = false;
@@ -110,6 +112,13 @@
     ai_timeout: 'AI 响应超时，请重试',
     ai_model_unavailable: '所选模型不在该服务可用列表中',
     ai_unsupported_evidence: '模型输出未严格引用原文，请重试',
+    ai_oauth_not_connected: '请先登录或导入对应的 AI 账号',
+    ai_oauth_failed: 'AI 账号授权未完成，请重试或检查网络代理',
+    ai_oauth_timeout: '等待浏览器授权超时，请重试',
+    ai_oauth_denied: '授权已取消或被拒绝',
+    ai_oauth_cancelled: '已取消授权',
+    ai_oauth_local_not_found: '未在本机检测到可用的该厂商 OAuth 登录会话',
+    ai_oauth_already_running: '正在等待浏览器授权，请完成登录或点击取消',
     cloud_sync_disabled: '请先启用本地云盘目录或 rclone 上传',
     cloud_folder_unavailable: '指定的本地云盘文件夹不存在',
     cloud_remote_missing: '请填写 rclone 远端目标（例如 cityu:CityU-Study-Library）',
@@ -234,13 +243,30 @@
     courses().forEach((c, idx) => {
       const sc = scopeOf(c);
       const picked = custom[sc];
-      map.set(sc, picked !== undefined && /^[0-7]$/.test(String(picked)) ? String(picked) : String(idx % 6));
+      const sv = picked !== undefined ? String(picked).trim() : '';
+      const valid = /^(?:[0-9]|1[01])$/.test(sv) || /^#[0-9a-f]{6}$/i.test(sv);
+      map.set(sc, valid ? (sv.startsWith('#') ? sv.toLowerCase() : sv) : String(idx % 6));
     });
     return map;
   }
 
   function toneFor(item) {
     return courseToneMap().get(scopeOf(item)) || '4';
+  }
+
+  function applyCustomVisualProps(rootEl = document) {
+    const isDark = document.documentElement.dataset.theme === 'dark';
+    rootEl.querySelectorAll('[data-tone^="#"]').forEach((node) => {
+      const hex = node.getAttribute('data-tone');
+      if (hex && /^#[0-9a-f]{6}$/i.test(hex)) {
+        node.style.setProperty('--tone-color', hex);
+        node.style.setProperty('--tone-soft', hex + (isDark ? '24' : '1a'));
+      }
+    });
+    rootEl.querySelectorAll('[data-progress-pct]').forEach((node) => {
+      const pct = Math.max(0, Math.min(100, Number(node.getAttribute('data-progress-pct') || 0)));
+      node.style.width = `${pct}%`;
+    });
   }
 
   function courseCode(item) {
@@ -547,23 +573,42 @@
     roots.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
     roots.forEach(calc);
 
-    // 展平顶层 "course files" 无意义外壳，直接展示其子目录
+    // 展平顶层 "course files" 无意义外壳，并保留父子关系以支持折叠目录树
     const flat = [];
-    function walk(node, depth) {
+    function walk(node, depth, parentKey) {
       if (node.totalCount === 0) return;
       const isShell = depth === 0 && /^(course files|课程文件)$/i.test(String(node.name || '').trim()) && node.children.length > 0;
       if (isShell) {
         if (node.directCount > 0) {
-          flat.push({ key: node.key, name: '根目录文件', depth: 0, count: node.directCount, scope: node.scope, leafOnly: true });
+          flat.push({ key: node.key, name: '根目录文件', depth: 0, count: node.directCount, scope: node.scope, parentKey: '', hasChildren: false, leafOnly: true });
         }
-        node.children.forEach((ch) => walk(ch, 0));
+        node.children.forEach((ch) => walk(ch, 0, ''));
         return;
       }
-      flat.push({ key: node.key, name: node.name || '未命名文件夹', depth: Math.min(depth, 3), count: node.totalCount, scope: node.scope });
-      node.children.forEach((ch) => walk(ch, depth + 1));
+      const visibleChildren = (node.children || []).filter((ch) => ch.totalCount > 0);
+      flat.push({
+        key: node.key,
+        name: node.name || '未命名文件夹',
+        depth: Math.min(depth, 3),
+        count: node.totalCount,
+        scope: node.scope,
+        parentKey: parentKey || '',
+        hasChildren: visibleChildren.length > 0,
+      });
+      visibleChildren.forEach((ch) => walk(ch, depth + 1, node.key));
     }
-    roots.forEach((r) => walk(r, 0));
+    roots.forEach((r) => walk(r, 0, ''));
     return { flat, byKey };
+  }
+
+  function expandAncestorsFor(folderKey, byKey) {
+    let cur = folderKey ? byKey.get(folderKey) : null;
+    const seen = new Set();
+    while (cur && cur.parent_key && !seen.has(cur.parent_key)) {
+      seen.add(cur.parent_key);
+      expandedFolders.add(cur.parent_key);
+      cur = byKey.get(cur.parent_key);
+    }
   }
 
   function descendantFolderKeys(rootKey, byKey) {
@@ -683,8 +728,10 @@
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     localThemeOverride = next;
     applyTheme(next);
+    renderAll();
     try {
       await api({ action: 'workspace_preferences', theme: next });
+      await confirmLocalMutation();
       await refresh();
     } catch {
       // 离线/预览兜底
@@ -762,6 +809,8 @@
   function scheduleSyncPoll() {
     const qcStatus = S?.cloud_sync?.quick_connect?.status;
     const upStatus = S?.app_update?.status;
+    const aiOauthStatus = S?.ai_settings?.oauth?.flow?.status;
+    const aiBatchStatus = S?.ai_settings?.batch?.status;
     const busy = S?.desktop_sync?.status === 'running'
       || S?.file_sync?.status === 'running'
       || S?.file_download?.status === 'running'
@@ -769,6 +818,9 @@
       || qcStatus === 'installing'
       || qcStatus === 'authorizing'
       || qcStatus === 'verifying'
+      || aiOauthStatus === 'authorizing'
+      || aiOauthStatus === 'device_code'
+      || aiBatchStatus === 'running'
       || upStatus === 'checking'
       || upStatus === 'downloading'
       || upStatus === 'verifying'
@@ -966,13 +1018,10 @@
     const avail = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
     const total = fileEntries().length;
     return `<div class="notice-banner is-plan" id="onboarding-sync-bar">
-      <div>
-        <strong>开启本地课件自动同步？</strong>
-        <span class="meta"> 已有 ${avail}/${total} 份本地课件（已存在文件不会重复下载）；云盘上传可在设置中按需开启。</span>
-      </div>
+      <span>开启新课件自动下载到本地（${avail}/${total} 已就绪）</span>
       <div class="row-actions">
-        <button type="button" class="btn btn-xs btn-primary" id="onboard-enable-auto-dl">开启自动本地下载</button>
-        <button type="button" class="btn btn-xs btn-soft" data-go="settings">配置云盘</button>
+        <button type="button" class="btn btn-xs btn-primary" id="onboard-enable-auto-dl">开启</button>
+        <button type="button" class="btn btn-xs btn-soft" data-go="settings?tab=cloud">云盘同步</button>
         <button type="button" class="btn btn-xs btn-ghost" id="onboard-dismiss">暂不</button>
       </div>
     </div>`;
@@ -1370,15 +1419,33 @@
               </button>
               ${(() => {
                 if (scope) {
-                  return tree.flat.slice(0, 120).map((fdItem) => `
-                    <button type="button" class="folder-item depth-${fdItem.depth}${fileFolderKey === fdItem.key ? ' active' : ''}" data-file-folder="${E(fdItem.key)}" title="${E(fdItem.name)}">
-                      <span class="folder-item-label">
-                        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
-                        <span>${E(fdItem.name)}</span>
-                      </span>
-                      <small>${fdItem.count}</small>
-                    </button>
-                  `).join('');
+                  if (fileFolderKey) expandAncestorsFor(fileFolderKey, tree.byKey);
+                  const byFlatKey = new Map(tree.flat.map((it) => [it.key, it]));
+                  const isVisible = (it) => {
+                    let pk = it.parentKey;
+                    const seen = new Set();
+                    while (pk && !seen.has(pk)) {
+                      seen.add(pk);
+                      if (!expandedFolders.has(pk)) return false;
+                      pk = byFlatKey.get(pk)?.parentKey || '';
+                    }
+                    return true;
+                  };
+                  return tree.flat.filter(isVisible).slice(0, 120).map((fdItem) => {
+                    const isOpen = expandedFolders.has(fdItem.key);
+                    return `<div class="folder-tree-row depth-${fdItem.depth}">
+                      ${fdItem.hasChildren
+                        ? `<button type="button" class="folder-twist" data-toggle-folder="${E(fdItem.key)}" aria-label="${isOpen ? '收起' : '展开'}">${isOpen ? '▾' : '▸'}</button>`
+                        : '<span class="folder-twist-spacer"></span>'}
+                      <button type="button" class="folder-item${fileFolderKey === fdItem.key ? ' active' : ''}" data-file-folder="${E(fdItem.key)}" title="${E(fdItem.name)}">
+                        <span class="folder-item-label">
+                          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                          <span>${E(fdItem.name)}</span>
+                        </span>
+                        <small>${fdItem.count}</small>
+                      </button>
+                    </div>`;
+                  }).join('');
                 }
                 return courses().map((c) => {
                   const sc = scopeOf(c);
@@ -1415,7 +1482,7 @@
     return {
       title: '资料',
       contextBadge: { text: `${availCount}/${entries.length} 本机就绪` },
-      actionsHtml: `<button type="button" class="btn btn-soft" id="open-courses-folder-btn">打开本地文件夹</button><button type="button" class="btn btn-soft" id="refresh-files-catalog">更新目录</button>`,
+      actionsHtml: `<button type="button" class="btn btn-soft" id="refresh-files-catalog">更新目录</button>`,
       html: `
         <div class="toolbar-wrap">
           <div class="toolbar">
@@ -1475,10 +1542,10 @@
 
     const ai = S?.ai_settings || {};
     const aiBatch = ai.batch || {};
-    const aiReady = Boolean(ai.enabled && ai.provider === 'compatible' && !S?.demo_semester);
+    const aiReady = Boolean(ai.enabled && ai.provider !== 'mock' && !S?.demo_semester);
     return {
       title: '动态',
-      actionsHtml: `${aiReady ? `<button type="button" class="btn btn-soft" id="ai-batch-run-btn" data-ai-batch-scope="announcements" ${aiBatch.status === 'running' ? 'disabled' : ''}>${aiBatch.status === 'running' ? E(aiBatch.message || '批量总结中…') : '一键总结全部通知'}</button>` : ''}${unreadList.length ? `<button type="button" class="btn btn-soft" id="read-all-news">全部已读 (${unreadList.length})</button>` : ''}<a href="#settings?tab=ai" class="btn btn-soft">AI 总结设置</a>`,
+      actionsHtml: `${aiReady ? `<button type="button" class="btn btn-soft" id="ai-batch-run-btn" data-ai-batch-scope="announcements" ${aiBatch.status === 'running' ? 'disabled' : ''}>${aiBatch.status === 'running' ? E(aiBatch.message || '批量总结中…') : '批量总结'}</button>` : ''}${unreadList.length ? `<button type="button" class="btn btn-soft" id="read-all-news">全部标为已读 (${unreadList.length})</button>` : ''}<a href="#settings?tab=ai" class="btn btn-soft">AI 设置</a>`,
       html: `
         <div class="toolbar-wrap">
           <div class="segmented" role="tablist">
@@ -1538,7 +1605,7 @@
     return {
       title: courseFullTitle(c),
       contextBadge: { text: courseCode(c) },
-      actionsHtml: `<button type="button" class="btn btn-soft" id="open-courses-folder-btn">本地文件夹</button><button type="button" class="btn btn-primary" data-new-task="${E(sc)}">+ 待办</button>`,
+      actionsHtml: `<button type="button" class="btn btn-primary" data-new-task="${E(sc)}">+ 待办</button>`,
       html: `
         <div class="segmented">
           <a href="#course?id=${E(encodeURIComponent(sc))}&tab=due" class="${subTab === 'due' ? 'selected' : ''}">作业 <small>${cPending.length}/${cTasks.length}</small></a>
@@ -1586,6 +1653,11 @@
     const isLegacyMock = rawAi.provider === 'mock';
     const ai = isLegacyMock ? { ...rawAi, enabled: false, provider: 'compatible', model: '' } : rawAi;
     const aiBatch = rawAi.batch || {};
+    const oauthState = rawAi.oauth || { providers: {}, flow: { status: 'idle' } };
+    const oauthProviders = oauthState.providers || {};
+    const oauthFlow = oauthState.flow || { status: 'idle' };
+    const isOauthProvider = Boolean(oauthProviders[ai.provider]);
+    const activeAuthTab = aiAuthTab || (isOauthProvider || Object.values(oauthProviders).some((x) => x.connected || x.local_available) ? 'oauth' : 'apikey');
     const conn = isLegacyMock ? { status: 'untested' } : (ai.connection || {});
     const enSum = ai.enable_summary !== false;
     const enTr = ai.enable_translate !== false;
@@ -1599,10 +1671,10 @@
     const availFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
     const totalFiles = fileEntries().length;
 
-    const upd = S?.app_update || { current_version: appInfo.version || '6.7.0', policy: 'auto_check', status: 'idle', available: false, install_target: {} };
+    const upd = S?.app_update || { current_version: appInfo.version || '6.8.0', policy: 'auto_check', status: 'idle', available: false, install_target: {} };
     const updBusy = upd.status === 'checking' || upd.status === 'downloading' || upd.status === 'verifying' || upd.status === 'applying';
     const toneMap = courseToneMap();
-    const TONE_LABELS = ['雾灰蓝', '鼠尾草青', '丁香紫', '暖茶金', '湖岸青', '森林绿', '柔樱粉', '炭墨灰'];
+    const TONE_LABELS = ['雾灰蓝', '鼠尾草青', '丁香紫', '暖茶金', '湖岸青', '森林绿', '靛蓝', '海盐青', '琥珀橘', '柔樱粉', '青柠橄榄', '炭墨灰'];
 
     const navItems = [
       { id: 'sync', label: 'Canvas 与同步' },
@@ -1621,33 +1693,31 @@
       paneHtml = `
         <section class="section-card">
           <div class="section-head">
-            <h2>Canvas 自动同步与上传策略</h2>
+            <h2>Canvas 自动同步</h2>
             <span class="pill is-good">${availFiles}/${totalFiles} 本机已缓存</span>
           </div>
           ${!S?.demo_semester ? `
-            <div class="chip-strip">
-              <button type="button" class="filter-chip${isPer(120) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="120">${isPer(120) ? '✓ ' : ''}打开 + 每 2 小时定时（推荐）</button>
-              <button type="button" class="filter-chip${isPer(60) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="60">${isPer(60) ? '✓ ' : ''}打开 + 每 60 分钟定时</button>
-              <button type="button" class="filter-chip${isPer(30) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="30">${isPer(30) ? '✓ ' : ''}打开 + 每 30 分钟定时</button>
-              <button type="button" class="filter-chip${isPer(240) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="240">${isPer(240) ? '✓ ' : ''}打开 + 每 4 小时定时</button>
-              <button type="button" class="filter-chip${mode === 'launch' ? ' selected' : ''}" data-set-auto-sync="launch" data-sync-interval="120">${mode === 'launch' ? '✓ ' : ''}仅每次打开自动同步</button>
-              <button type="button" class="filter-chip${mode === 'manual' ? ' selected' : ''}" data-set-auto-sync="manual" data-sync-interval="120">${mode === 'manual' ? '✓ ' : ''}仅手动同步</button>
+            <div class="option-grid-3">
+              <button type="button" class="option-card${isPer(120) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="120"><span>打开 + 每 2 小时</span>${isPer(120) ? '<span>✓</span>' : ''}</button>
+              <button type="button" class="option-card${isPer(60) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="60"><span>打开 + 每 60 分钟</span>${isPer(60) ? '<span>✓</span>' : ''}</button>
+              <button type="button" class="option-card${isPer(30) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="30"><span>打开 + 每 30 分钟</span>${isPer(30) ? '<span>✓</span>' : ''}</button>
+              <button type="button" class="option-card${isPer(240) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="240"><span>打开 + 每 4 小时</span>${isPer(240) ? '<span>✓</span>' : ''}</button>
+              <button type="button" class="option-card${mode === 'launch' ? ' selected' : ''}" data-set-auto-sync="launch" data-sync-interval="120"><span>仅打开时同步</span>${mode === 'launch' ? '<span>✓</span>' : ''}</button>
+              <button type="button" class="option-card${mode === 'manual' ? ' selected' : ''}" data-set-auto-sync="manual" data-sync-interval="120"><span>仅手动</span>${mode === 'manual' ? '<span>✓</span>' : ''}</button>
             </div>
-            <p class="meta">触发同步后将依次执行：拉取作业与公告 → 更新官方课件目录 → 自动增量下载缺失课件 → 若已配置云盘则自动上传。升级版本后自动继承。</p>
-          ` : '<p class="meta">演示模式下不联网同步。</p>'}
+          ` : '<p class="meta">演示模式</p>'}
           <div class="row-actions">
             <label class="filter-chip${autoDl ? ' selected' : ''}">
               <input type="checkbox" id="pref-auto-dl" ${autoDl ? 'checked' : ''} hidden>
-              ${autoDl ? '✓ ' : ''}同步后自动增量下载缺失课件到本地（已有文件不重复下载）
+              ${autoDl ? '✓ ' : ''}自动下载新课件到本地
             </label>
           </div>
           <div class="row-actions">
-            <button type="button" class="btn btn-primary" id="quick-full-sync-btn" ${S?.demo_semester ? 'disabled' : ''}>立即同步最新</button>
+            <button type="button" class="btn btn-primary" id="quick-full-sync-btn" ${S?.demo_semester ? 'disabled' : ''}>立即同步</button>
             <button type="button" class="btn btn-soft" data-open-course-manager>管理课程</button>
-            <button type="button" class="btn btn-soft" id="open-canvas-setup">配置 Canvas 凭据</button>
+            <button type="button" class="btn btn-soft" id="open-canvas-setup">Canvas 凭据</button>
             <button type="button" class="btn btn-soft" id="trigger-manual-sync-modal">同步中心</button>
-            <button type="button" class="btn btn-soft" id="open-courses-folder-btn">打开本地目录</button>
-            <button type="button" class="btn btn-soft" data-download-ics="both">导出 .ics 日历</button>
+            <button type="button" class="btn btn-soft" data-download-ics="both">导出 .ics</button>
           </div>
         </section>
       `;
@@ -1656,107 +1726,113 @@
       const qcBusy = qc.status === 'installing' || qc.status === 'authorizing' || qc.status === 'verifying';
       const cloudEnabled = cCfg.type === 'folder' || cCfg.type === 'rclone';
       const activeDesc = cCfg.type === 'rclone'
-        ? `已开启云盘直传：${cCfg.remote || '远端云盘'}`
-        : (cCfg.type === 'folder' ? `已开启本地云盘镜像：${cCfg.folder || ''}` : '');
+        ? (cCfg.remote || '远端云盘')
+        : (cCfg.type === 'folder' ? (cCfg.folder || '') : '');
       const pStats = cs.progress?.stats;
       const cloudProgText = (cs.status === 'running' && pStats && pStats.totalTransfers > 0)
-        ? `正在增量上传：已传 ${pStats.transfers || 0} / ${pStats.totalTransfers} 个文件（${Math.min(99, Math.round((Number(pStats.transfers || 0) / Number(pStats.totalTransfers)) * 100))}%）`
+        ? `上传中 ${pStats.transfers || 0}/${pStats.totalTransfers} (${Math.min(99, Math.round((Number(pStats.transfers || 0) / Number(pStats.totalTransfers)) * 100))}%)`
         : '';
       if (!S?.demo_semester && cloudDetectedFolders === null && !cloudDetectBusy) {
         setTimeout(() => { loadDetectedCloudFolders(false); }, 0);
       }
       const list = Array.isArray(cloudDetectedFolders) ? cloudDetectedFolders : [];
       const curFolder = cCfg.type === 'folder' ? (cCfg.folder || '') : '';
+      const cloudCards = [
+        { id: 'google_drive', name: 'Google Drive', tags: 'ChatGPT · Claude · Gemini · NotebookLM · Grok' },
+        { id: 'onedrive', name: 'OneDrive', tags: 'ChatGPT · Claude · Copilot' },
+        { id: 'dropbox', name: 'Dropbox', tags: 'ChatGPT · Perplexity · Notion' },
+        { id: 'box', name: 'Box', tags: 'ChatGPT · Claude · Perplexity' },
+      ];
       paneHtml = `
         <section class="section-card" id="cloud-section">
           <div class="section-head">
-            <h2>云盘自动上传（对接外部 AI 连接器）</h2>
+            <h2>云盘同步</h2>
             <span class="pill ${cloudEnabled ? 'is-good' : ''}">${cloudEnabled ? '已启用' : '仅本地'}</span>
           </div>
 
           ${!S?.demo_semester ? `
-            <div class="settings-stack" id="cloud-quick-detect-box">
-              ${cloudEnabled ? `
-                <div class="notice-banner is-plan">
-                  <span>${E(activeDesc)}${cCfg.auto_upload !== false ? ' · 每次同步自动增量上传' : ''}</span>
-                  <button type="button" class="btn btn-xs btn-soft" id="cloud-disable-btn" ${cloudSaveBusy ? 'disabled' : ''}>关闭云盘同步</button>
-                </div>
-              ` : ''}
-
-              <strong>方式一：有云盘账号即可一键授权直传（无需装桌面客户端、零命令行、一次授权永久自动同步）</strong>
-              <div class="row-actions">
-                <button type="button" class="btn btn-primary" data-quick-oauth="google_drive" ${qcBusy || cloudSaveBusy ? 'disabled' : ''}>⚡ Google Drive（推荐 · 通吃几乎全部 AI）</button>
-                <button type="button" class="btn btn-soft" data-quick-oauth="onedrive" ${qcBusy || cloudSaveBusy ? 'disabled' : ''}>⚡ OneDrive（ChatGPT / Claude / Copilot）</button>
-                <button type="button" class="btn btn-soft" data-quick-oauth="dropbox" ${qcBusy || cloudSaveBusy ? 'disabled' : ''}>⚡ Dropbox（ChatGPT / Perplexity / Notion）</button>
-                <button type="button" class="btn btn-soft" data-quick-oauth="box" ${qcBusy || cloudSaveBusy ? 'disabled' : ''}>⚡ Box（ChatGPT / Claude / Perplexity）</button>
-              </div>
-              <p class="meta">仅申请管理新建的 <code>CampusKeep</code> 文件夹权限，不碰云盘原有私人文件，也不占电脑双倍空间。支持随时一键关闭。</p>
-
-              ${qcBusy || qc.status === 'failed' || qc.status === 'success' ? `
-                <div class="notice-banner${qc.status === 'failed' ? ' is-warn' : ' is-plan'}">
-                  <span>${E(qc.message || '')}</span>
-                  ${qc.auth_url ? `<button type="button" class="btn btn-xs btn-soft" data-copy-auth-url="${E(qc.auth_url)}">复制授权链接</button>` : ''}
-                  ${qcBusy ? '<button type="button" class="btn btn-xs btn-soft" id="cloud-quick-cancel-btn">取消授权</button>' : ''}
-                </div>
-              ` : ''}
-
-              ${list.length ? `
+            ${cloudEnabled ? `
+              <div class="notice-banner is-plan">
+                <span>${E(activeDesc)}${cloudProgText ? ' · ' + E(cloudProgText) : (cs.last_result?.at ? ' · ' + fmtDate(cs.last_result.at) : '')}</span>
                 <div class="row-actions">
-                  <strong>方式二：已检测到本机支持 AI 连接器的桌面云盘</strong>
-                  <button type="button" class="btn btn-xs btn-soft" id="cloud-rescan-btn" ${cloudDetectBusy ? 'disabled' : ''}>${cloudDetectBusy ? '扫描中…' : '重新扫描'}</button>
+                  <button type="button" id="cloud-sync-run-btn" class="btn btn-xs btn-soft" ${cs.status === 'running' ? 'disabled' : ''}>${cs.status === 'running' ? '同步中…' : '立即同步'}</button>
+                  <button type="button" class="btn btn-xs btn-soft" id="cloud-disable-btn" ${cloudSaveBusy ? 'disabled' : ''}>关闭</button>
+                </div>
+              </div>
+            ` : ''}
+
+            <div class="provider-card-grid">
+              ${cloudCards.map((cc) => {
+                const isActive = cCfg.type === 'rclone' && String(cCfg.remote || '').toLowerCase().includes(cc.id === 'google_drive' ? 'drive' : cc.id);
+                return `<button type="button" class="provider-card is-clickable${isActive ? ' is-active' : ''}" data-quick-oauth="${cc.id}" ${qcBusy || cloudSaveBusy ? 'disabled' : ''}>
+                  <span class="provider-card-copy">
+                    <strong>${E(cc.name)}</strong>
+                    <small>${E(cc.tags)}</small>
+                  </span>
+                  <span class="pill">${isActive ? '已连' : '授权'}</span>
+                </button>`;
+              }).join('')}
+            </div>
+
+            ${qcBusy || qc.status === 'failed' || qc.status === 'success' ? `
+              <div class="notice-banner${qc.status === 'failed' ? ' is-warn' : ' is-plan'}">
+                <span>${E(qc.message || '')}</span>
+                <div class="row-actions">
+                  ${qc.auth_url ? `<button type="button" class="btn btn-xs btn-soft" data-copy-auth-url="${E(qc.auth_url)}">复制链接</button>` : ''}
+                  ${qcBusy ? '<button type="button" class="btn btn-xs btn-soft" id="cloud-quick-cancel-btn">取消</button>' : ''}
+                </div>
+              </div>
+            ` : ''}
+
+            ${list.length ? `
+              <div class="settings-stack">
+                <div class="section-head">
+                  <span class="meta">本机桌面云盘</span>
+                  <button type="button" class="btn btn-xs btn-ghost" id="cloud-rescan-btn" ${cloudDetectBusy ? 'disabled' : ''}>${cloudDetectBusy ? '扫描中…' : '重新扫描'}</button>
                 </div>
                 <div class="chip-strip">
                   ${list.map((item) => {
                     const active = curFolder && curFolder === item.folder;
-                    return `<button type="button" class="filter-chip${active ? ' selected' : ''}" data-quick-cloud-folder="${E(item.folder)}" data-quick-cloud-label="${E(item.label)}" ${cloudSaveBusy ? 'disabled' : ''}>${active ? '✓ 已启用：' : '⚡ 一键启用 '}${E(item.label)}</button>`;
+                    return `<button type="button" class="filter-chip${active ? ' selected' : ''}" data-quick-cloud-folder="${E(item.folder)}" data-quick-cloud-label="${E(item.label)}" ${cloudSaveBusy ? 'disabled' : ''}>${active ? '✓ ' : ''}${E(item.label)}</button>`;
                   }).join('')}
                 </div>
-              ` : ''}
-            </div>
+              </div>
+            ` : ''}
           ` : ''}
 
-          ${cloudProgText || cs.message || cs.last_result?.status ? `<div class="meta">${E(cloudProgText || cs.message || `上次状态：${cs.last_result.status}${cs.last_result.at ? ' · ' + fmtFullDate(cs.last_result.at) : ''}`)}</div>` : ''}
-
-          <div class="row-actions">
-            <button type="button" id="cloud-sync-run-btn" class="btn btn-soft" ${cCfg.type === 'disabled' || cs.status === 'running' || S?.demo_semester ? 'disabled' : ''}>${cs.status === 'running' ? '正在上传…' : '立即增量同步到云盘'}</button>
-            ${cCfg.type !== 'disabled' && !S?.demo_semester ? `<button type="button" id="cloud-disable-btn-secondary" class="btn btn-soft" ${cloudSaveBusy ? 'disabled' : ''}>关闭云盘同步</button>` : ''}
-          </div>
-
           <details class="settings-stack">
-            <summary class="meta">高级云盘设置（手动指定目录 / 自定义 rclone）</summary>
+            <summary class="meta">高级云盘配置</summary>
             <form id="cloud-settings-form" class="settings-stack">
               <div class="form-grid-2">
                 <div class="field-group">
-                  <label for="cloud-type">云盘上传方式</label>
+                  <label for="cloud-type">同步方式</label>
                   <select id="cloud-type" name="type" class="field-input">
-                    <option value="disabled"${cCfg.type === 'disabled' ? ' selected' : ''}>仅保存在本机（关闭云盘同步）</option>
-                    <option value="folder"${cCfg.type === 'folder' ? ' selected' : ''}>镜像到本地云盘目录（Google Drive / OneDrive / Dropbox）</option>
-                    <option value="rclone"${cCfg.type === 'rclone' ? ' selected' : ''}>通过 rclone 直传远端云盘</option>
+                    <option value="disabled"${cCfg.type === 'disabled' ? ' selected' : ''}>仅本地</option>
+                    <option value="folder"${cCfg.type === 'folder' ? ' selected' : ''}>本地云盘目录</option>
+                    <option value="rclone"${cCfg.type === 'rclone' ? ' selected' : ''}>rclone 远端</option>
                   </select>
                 </div>
                 <div class="field-group">
-                  <label for="cloud-remote">rclone 远端目标（rclone 模式）</label>
-                  <input id="cloud-remote" name="remote" class="field-input" value="${E(cCfg.remote || '')}" placeholder="例如 campuskeep_gdrive:CampusKeep">
+                  <label for="cloud-remote">rclone 远端目标</label>
+                  <input id="cloud-remote" name="remote" class="field-input" value="${E(cCfg.remote || '')}" placeholder="remote:CampusKeep">
                 </div>
               </div>
               <div class="form-grid-2">
                 <div class="field-group">
-                  <label for="cloud-folder">本地云盘目录路径（文件夹模式）</label>
-                  <input id="cloud-folder" name="folder" class="field-input" value="${E(cCfg.folder || '')}" placeholder="例如 ~/Library/CloudStorage/GoogleDrive-xxx/My Drive/CampusKeep">
+                  <label for="cloud-folder">本地云盘路径</label>
+                  <input id="cloud-folder" name="folder" class="field-input" value="${E(cCfg.folder || '')}" placeholder="~/Library/CloudStorage/.../CampusKeep">
                 </div>
                 <div class="field-group">
-                  <label for="cloud-rclone-bin">rclone 路径（留空自动查找）</label>
-                  <input id="cloud-rclone-bin" name="rclone_bin" class="field-input" value="${E(cCfg.rclone_bin || '')}" placeholder="/opt/homebrew/bin/rclone">
+                  <label for="cloud-rclone-bin">rclone 路径</label>
+                  <input id="cloud-rclone-bin" name="rclone_bin" class="field-input" value="${E(cCfg.rclone_bin || '')}" placeholder="留空自动查找">
                 </div>
               </div>
               <div class="row-actions">
                 <label class="filter-chip${autoUpload ? ' selected' : ''}">
                   <input type="checkbox" name="auto_upload" ${cCfg.auto_upload !== false ? 'checked' : ''} hidden>
-                  ${cCfg.auto_upload !== false ? '✓ ' : ''}每次同步完成后自动上传到云盘
+                  ${cCfg.auto_upload !== false ? '✓ ' : ''}同步后自动上传
                 </label>
-              </div>
-              <div class="row-actions">
-                <button type="submit" class="btn btn-primary" ${cloudSaveBusy ? 'disabled' : ''}>保存高级云盘设置</button>
+                <button type="submit" class="btn btn-primary" ${cloudSaveBusy ? 'disabled' : ''}>保存</button>
               </div>
             </form>
           </details>
@@ -1764,95 +1840,153 @@
 
         <section class="section-card" id="ai-connectors-section">
           <div class="section-head">
-            <h2>接入外部 AI 助手（覆盖全部主流连接器）</h2>
-            <span class="meta">云端连接器 · 本地桌面 AI</span>
+            <h2>外部 AI 连接器</h2>
           </div>
-          <p class="meta"><strong>云端 AI 连接器</strong>（连接上方云盘后即可通读整门课，只需首次授权一次）：</p>
-          <div class="row-actions">
-            <a class="btn btn-sm btn-soft" href="https://chatgpt.com/settings/plugins-settings" target="_blank" rel="noopener noreferrer">ChatGPT 连接器 ↗</a>
-            <a class="btn btn-sm btn-soft" href="https://claude.ai/settings/connectors" target="_blank" rel="noopener noreferrer">Claude 连接器 ↗</a>
-            <a class="btn btn-sm btn-soft" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer">Gemini（Google Workspace）↗</a>
-            <a class="btn btn-sm btn-soft" href="https://notebooklm.google.com/" target="_blank" rel="noopener noreferrer">NotebookLM ↗</a>
-            <a class="btn btn-sm btn-soft" href="https://www.perplexity.ai/settings/connectors" target="_blank" rel="noopener noreferrer">Perplexity 连接器 ↗</a>
-            <a class="btn btn-sm btn-soft" href="https://grok.com/" target="_blank" rel="noopener noreferrer">Grok（Google Drive）↗</a>
-            <a class="btn btn-sm btn-soft" href="https://www.notion.so/" target="_blank" rel="noopener noreferrer">Notion AI ↗</a>
+          <div class="connector-grid">
+            <a class="connector-tile" href="https://chatgpt.com/settings/plugins-settings" target="_blank" rel="noopener noreferrer"><strong>ChatGPT</strong><span>↗</span></a>
+            <a class="connector-tile" href="https://claude.ai/settings/connectors" target="_blank" rel="noopener noreferrer"><strong>Claude</strong><span>↗</span></a>
+            <a class="connector-tile" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer"><strong>Gemini</strong><span>↗</span></a>
+            <a class="connector-tile" href="https://notebooklm.google.com/" target="_blank" rel="noopener noreferrer"><strong>NotebookLM</strong><span>↗</span></a>
+            <a class="connector-tile" href="https://www.perplexity.ai/settings/connectors" target="_blank" rel="noopener noreferrer"><strong>Perplexity</strong><span>↗</span></a>
+            <a class="connector-tile" href="https://grok.com/" target="_blank" rel="noopener noreferrer"><strong>Grok</strong><span>↗</span></a>
+            <a class="connector-tile" href="https://www.notion.so/" target="_blank" rel="noopener noreferrer"><strong>Notion AI</strong><span>↗</span></a>
           </div>
-          <p class="meta"><strong>本地桌面 AI</strong>（无需云盘，直接将本地课程目录导入或拖入 WorkBuddy / Claude Desktop / Cursor / Obsidian）：</p>
           <div class="row-actions">
-            <button type="button" class="btn btn-sm btn-soft" id="open-courses-folder-for-ai-btn">打开本地课程目录（供 WorkBuddy 等本地 AI 读取）</button>
-            <button type="button" class="btn btn-sm btn-primary" id="copy-ai-study-prompt-btn">复制「读整门课」开场提示词</button>
+            <button type="button" class="btn btn-sm btn-soft" id="open-courses-folder-for-ai-btn">本地课程目录</button>
+            <button type="button" class="btn btn-sm btn-primary" id="copy-ai-study-prompt-btn">复制开场提示词</button>
           </div>
         </section>
       `;
     } else if (tab === 'ai') {
+      const oauthOrder = ['openai_oauth', 'openrouter_oauth', 'xai_oauth', 'minimax_oauth', 'qwen_oauth'];
+      const oauthBusy = oauthFlow.status === 'authorizing' || oauthFlow.status === 'device_code';
+      const activeOauthMeta = isOauthProvider ? (oauthProviders[ai.provider] || {}) : null;
+      const modelChips = isOauthProvider
+        ? (activeOauthMeta?.models || [])
+        : (conn.models || []).slice(0, 8);
+
       paneHtml = `
         <section class="section-card" id="ai-section">
           <div class="section-head">
-            <h2>软件内 AI 总结与翻译（可选）</h2>
+            <h2>内置 AI 总结与翻译</h2>
             <span class="pill ${ai.enabled ? 'is-good' : ''}">${ai.enabled ? (conn.status === 'connected' ? '已连通' : '已启用') : '未启用'}</span>
           </div>
-          <p class="meta">填入任意 OpenAI 兼容大模型 API（或本地 Ollama）即可在软件内直接总结/翻译单条或批量 Canvas 公告与作业。若平时主要通过云盘连接 ChatGPT / Claude / Gemini / WorkBuddy，本页可保持关闭。</p>
+
+          <div class="segmented" role="tablist">
+            <button type="button" class="${activeAuthTab === 'oauth' ? 'selected' : ''}" data-ai-auth-tab="oauth">账号登录 (OAuth)</button>
+            <button type="button" class="${activeAuthTab === 'apikey' ? 'selected' : ''}" data-ai-auth-tab="apikey">API Key / 本地模型</button>
+          </div>
+
+          ${activeAuthTab === 'oauth' ? `
+            <div class="provider-card-grid">
+              ${oauthOrder.map((pid) => {
+                const info = oauthProviders[pid] || { id: pid, label: pid, connected: false, supports_login: true };
+                const active = ai.enabled && ai.provider === pid;
+                const sub = info.connected
+                  ? [info.account || info.vendor, info.plan].filter(Boolean).join(' · ')
+                  : (info.local_available ? `检测到 ${info.local_label}` : info.vendor || '');
+                return `<div class="provider-card${active ? ' is-active' : ''}">
+                  <div class="provider-card-copy">
+                    <strong>${E(info.label)}</strong>
+                    <small>${E(sub || 'OAuth')}</small>
+                  </div>
+                  <div class="provider-card-actions">
+                    ${info.connected ? `
+                      ${active ? '<span class="pill is-good">使用中</span>' : `<button type="button" class="btn btn-xs btn-primary" data-ai-oauth-use="${pid}">启用</button>`}
+                      <button type="button" class="btn btn-xs btn-ghost" data-ai-oauth-disconnect="${pid}">断开</button>
+                    ` : `
+                      ${info.local_available ? `<button type="button" class="btn btn-xs btn-primary" data-ai-oauth-import="${pid}" ${oauthBusy || S?.demo_semester ? 'disabled' : ''}>导入本机</button>` : ''}
+                      ${info.supports_login ? `<button type="button" class="btn btn-xs ${info.local_available ? 'btn-soft' : 'btn-primary'}" data-ai-oauth-login="${pid}" ${oauthBusy || S?.demo_semester ? 'disabled' : ''}>登录</button>` : ''}
+                    `}
+                  </div>
+                </div>`;
+              }).join('')}
+            </div>
+
+            ${oauthBusy || oauthFlow.status === 'failed' || oauthFlow.status === 'success' ? `
+              <div class="notice-banner${oauthFlow.status === 'failed' ? ' is-warn' : ' is-plan'}">
+                <div class="row-actions">
+                  <span>${E(humanError(oauthFlow.message || ''))}</span>
+                  ${oauthFlow.user_code ? `<span class="oauth-code-pill">${E(oauthFlow.user_code)}</span>` : ''}
+                </div>
+                <div class="row-actions">
+                  ${oauthFlow.user_code ? `<button type="button" class="btn btn-xs btn-soft" data-copy-text="${E(oauthFlow.user_code)}">复制验证码</button>` : ''}
+                  ${oauthFlow.auth_url ? `<button type="button" class="btn btn-xs btn-soft" data-copy-auth-url="${E(oauthFlow.auth_url)}">复制链接</button>` : ''}
+                  ${oauthBusy ? '<button type="button" class="btn btn-xs btn-soft" id="ai-oauth-cancel-btn">取消</button>' : ''}
+                </div>
+              </div>
+            ` : ''}
+          ` : ''}
 
           <form id="ai-settings-form" class="settings-stack">
-            <div class="chip-strip">
-              <label class="filter-chip${ai.enabled ? ' selected' : ''}">
-                <input type="checkbox" name="enabled" ${ai.enabled ? 'checked' : ''}> 启用软件内 AI 总结与翻译
-              </label>
-              <button type="button" class="btn btn-xs btn-soft" data-ai-preset="openai">OpenAI</button>
-              <button type="button" class="btn btn-xs btn-soft" data-ai-preset="deepseek">DeepSeek</button>
-              <button type="button" class="btn btn-xs btn-soft" data-ai-preset="gemini">Gemini</button>
-              <button type="button" class="btn btn-xs btn-soft" data-ai-preset="openrouter">OpenRouter</button>
-              <button type="button" class="btn btn-xs btn-soft" data-ai-preset="ollama">本地 Ollama（免 Key）</button>
-            </div>
-
-            <div class="field-group">
-              <label>1. 生成内容（翻译与总结可分开自选，也可一键全开）</label>
-              <input type="hidden" name="content_mode" value="${E(contentMode)}">
+            <input type="hidden" name="provider" value="${E(activeAuthTab === 'oauth' && isOauthProvider ? ai.provider : 'compatible')}">
+            ${activeAuthTab === 'apikey' ? `
               <div class="chip-strip">
-                <button type="button" class="filter-chip${contentMode === 'both' ? ' selected' : ''}" data-ai-content-mode="both">${contentMode === 'both' ? '✓ ' : ''}一键总结 + 翻译（推荐）</button>
-                <button type="button" class="filter-chip${contentMode === 'summary' ? ' selected' : ''}" data-ai-content-mode="summary">${contentMode === 'summary' ? '✓ ' : ''}仅要点总结</button>
-                <button type="button" class="filter-chip${contentMode === 'translate' ? ' selected' : ''}" data-ai-content-mode="translate">${contentMode === 'translate' ? '✓ ' : ''}仅全文中文翻译</button>
+                <label class="filter-chip${ai.enabled ? ' selected' : ''}">
+                  <input type="checkbox" name="enabled" ${ai.enabled ? 'checked' : ''}> 启用
+                </label>
+                <button type="button" class="btn btn-xs btn-soft" data-ai-preset="openai">OpenAI</button>
+                <button type="button" class="btn btn-xs btn-soft" data-ai-preset="deepseek">DeepSeek</button>
+                <button type="button" class="btn btn-xs btn-soft" data-ai-preset="gemini">Gemini</button>
+                <button type="button" class="btn btn-xs btn-soft" data-ai-preset="openrouter">OpenRouter</button>
+                <button type="button" class="btn btn-xs btn-soft" data-ai-preset="ollama">Ollama</button>
               </div>
-            </div>
-
-            <div class="field-group">
-              <label>2. 触发方式（按需选择，避免误耗 API 额度）</label>
-              <input type="hidden" name="summary_mode" value="${E(summaryMode)}">
-              <div class="chip-strip">
-                <button type="button" class="filter-chip${summaryMode === 'manual_single' ? ' selected' : ''}" data-ai-summary-mode="manual_single">${summaryMode === 'manual_single' ? '✓ ' : ''}仅手动点击单条时执行（推荐）</button>
-                <button type="button" class="filter-chip${summaryMode === 'manual_batch' ? ' selected' : ''}" data-ai-summary-mode="manual_batch">${summaryMode === 'manual_batch' ? '✓ ' : ''}支持手动一键批量处理通知</button>
-                <button type="button" class="filter-chip${summaryMode === 'auto_announcements' ? ' selected' : ''}" data-ai-summary-mode="auto_announcements">${summaryMode === 'auto_announcements' ? '✓ ' : ''}同步后自动处理新课程公告</button>
-                <button type="button" class="filter-chip${summaryMode === 'auto_all' ? ' selected' : ''}" data-ai-summary-mode="auto_all">${summaryMode === 'auto_all' ? '✓ ' : ''}同步后自动处理新公告与新作业</button>
-              </div>
-            </div>
-
-            <div class="form-grid-2">
-              <div class="field-group">
-                <label for="ai-base-url">API Base URL</label>
-                <input id="ai-base-url" name="base_url" class="field-input" value="${E(ai.base_url || 'https://api.openai.com/v1')}" placeholder="https://api.openai.com/v1">
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="ai-base-url">API Base URL</label>
+                  <input id="ai-base-url" name="base_url" class="field-input" value="${E(isOauthProvider ? 'https://api.openai.com/v1' : (ai.base_url || 'https://api.openai.com/v1'))}" placeholder="https://api.openai.com/v1">
+                </div>
+                <div class="field-group">
+                  <label for="ai-model">模型</label>
+                  <input id="ai-model" name="model" class="field-input" value="${E(isOauthProvider ? '' : (ai.model || ''))}" placeholder="gpt-4o-mini / deepseek-chat">
+                </div>
               </div>
               <div class="field-group">
-                <label for="ai-model">模型名称</label>
-                <input id="ai-model" name="model" class="field-input" value="${E(ai.model || '')}" placeholder="例如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash">
+                <label for="ai-api-key">API Key</label>
+                <input id="ai-api-key" name="api_key" type="password" autocomplete="off" class="field-input" placeholder="${ai.credential_status === 'present' && !isOauthProvider ? '已保存，留空沿用' : 'sk-...'}">
               </div>
-            </div>
+            ` : `
+              <input type="hidden" name="enabled" value="${ai.enabled ? 'true' : 'false'}">
+              <input type="hidden" name="base_url" value="${E(ai.base_url || '')}">
+              <input type="hidden" name="api_key" value="">
+              <div class="field-group">
+                <label for="ai-model">当前模型</label>
+                <input id="ai-model" name="model" class="field-input" value="${E(ai.model || activeOauthMeta?.default_model || '')}" placeholder="模型名称">
+              </div>
+            `}
 
-            <div class="field-group">
-              <label for="ai-api-key">API Key（加密写入系统钥匙串；本地 Ollama 可留空）</label>
-              <input id="ai-api-key" name="api_key" type="password" autocomplete="off" class="field-input" placeholder="${ai.credential_status === 'present' ? '已保存，留空则沿用现有密钥' : 'sk-...（本地 Ollama 无需填写）'}">
-            </div>
-
-            ${conn.models?.length ? `<div class="chip-strip">
-              ${conn.models.slice(0, 8).map((m) => `<button type="button" class="filter-chip${ai.model === m ? ' selected' : ''}" data-pick-ai-model="${E(m)}">${E(m)}</button>`).join('')}
+            ${modelChips.length ? `<div class="chip-strip">
+              ${modelChips.map((m) => `<button type="button" class="filter-chip${ai.model === m ? ' selected' : ''}" data-pick-ai-model="${E(m)}">${E(m)}</button>`).join('')}
             </div>` : ''}
 
-            ${conn.message ? `<div class="meta">${E(conn.message)}</div>` : ''}
+            <div class="field-group">
+              <label>输出内容</label>
+              <input type="hidden" name="content_mode" value="${E(contentMode)}">
+              <div class="option-grid-3">
+                <button type="button" class="option-card${contentMode === 'both' ? ' selected' : ''}" data-ai-content-mode="both"><span>总结 + 翻译</span>${contentMode === 'both' ? '<span>✓</span>' : ''}</button>
+                <button type="button" class="option-card${contentMode === 'summary' ? ' selected' : ''}" data-ai-content-mode="summary"><span>仅总结</span>${contentMode === 'summary' ? '<span>✓</span>' : ''}</button>
+                <button type="button" class="option-card${contentMode === 'translate' ? ' selected' : ''}" data-ai-content-mode="translate"><span>仅翻译</span>${contentMode === 'translate' ? '<span>✓</span>' : ''}</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label>触发方式</label>
+              <input type="hidden" name="summary_mode" value="${E(summaryMode)}">
+              <div class="option-grid-2">
+                <button type="button" class="option-card${summaryMode === 'manual_single' ? ' selected' : ''}" data-ai-summary-mode="manual_single"><span>手动单条</span>${summaryMode === 'manual_single' ? '<span>✓</span>' : ''}</button>
+                <button type="button" class="option-card${summaryMode === 'manual_batch' ? ' selected' : ''}" data-ai-summary-mode="manual_batch"><span>手动批量</span>${summaryMode === 'manual_batch' ? '<span>✓</span>' : ''}</button>
+                <button type="button" class="option-card${summaryMode === 'auto_announcements' ? ' selected' : ''}" data-ai-summary-mode="auto_announcements"><span>自动总结新公告</span>${summaryMode === 'auto_announcements' ? '<span>✓</span>' : ''}</button>
+                <button type="button" class="option-card${summaryMode === 'auto_all' ? ' selected' : ''}" data-ai-summary-mode="auto_all"><span>自动总结公告与作业</span>${summaryMode === 'auto_all' ? '<span>✓</span>' : ''}</button>
+              </div>
+            </div>
+
+            ${conn.message ? `<div class="meta">${E(humanError(conn.message))}</div>` : ''}
             ${aiBatch.message ? `<div class="meta">${E(aiBatch.message)}</div>` : ''}
 
             <div class="row-actions">
-              <button type="submit" class="btn btn-primary" ${aiSaveBusy ? 'disabled' : ''}>${aiSaveBusy ? '保存中…' : '保存 AI 设置'}</button>
+              <button type="submit" class="btn btn-primary" ${aiSaveBusy ? 'disabled' : ''}>${aiSaveBusy ? '保存中…' : '保存设置'}</button>
               <button type="button" id="ai-test-btn" class="btn btn-soft" ${aiTestBusy || S?.demo_semester ? 'disabled' : ''}>${aiTestBusy ? '测试中…' : '测试连接'}</button>
-              <button type="button" id="ai-batch-run-btn" data-ai-batch-scope="announcements" class="btn btn-soft" ${!ai.enabled || aiBatch.status === 'running' || S?.demo_semester ? 'disabled' : ''}>${aiBatch.status === 'running' ? E(aiBatch.message || '批量处理中…') : '立即批量处理未总结通知'}</button>
+              <button type="button" id="ai-batch-run-btn" data-ai-batch-scope="announcements" class="btn btn-soft" ${!ai.enabled || aiBatch.status === 'running' || S?.demo_semester ? 'disabled' : ''}>${aiBatch.status === 'running' ? E(aiBatch.message || '批量处理中…') : '批量总结未读通知'}</button>
             </div>
           </form>
         </section>
@@ -1870,20 +2004,24 @@
 
         <section class="section-card">
           <div class="section-head">
-            <h2>课程主题色（自由自选，升级自动继承）</h2>
-            <span class="meta">默认使用低饱和平静色板，避免红色告警焦虑感</span>
+            <h2>课程主题色</h2>
           </div>
           <div class="settings-stack">
             ${courses().length ? courses().map((c) => {
               const sc = scopeOf(c);
               const curTone = toneMap.get(sc) || '0';
+              const isCustomHex = curTone.startsWith('#');
               return `<div class="tone-picker-row">
                 <span><strong>${E(courseCode(c))}</strong> <span class="meta">${E(courseFullTitle(c))}</span></span>
                 <div class="tone-dots">
                   ${TONE_LABELS.map((lbl, idx) => `<button type="button" class="tone-dot-btn${curTone === String(idx) ? ' selected' : ''}" data-tone="${idx}" data-set-course-tone="${idx}" data-tone-scope="${E(sc)}" title="${E(lbl)}" aria-label="${E(lbl)}"></button>`).join('')}
+                  <label class="tone-custom-wrap${isCustomHex ? ' selected' : ''}" ${isCustomHex ? `data-tone="${E(curTone)}"` : ''} title="自定义颜色">
+                    +
+                    <input type="color" value="${E(isCustomHex ? curTone : '#3b82f6')}" data-custom-course-tone="${E(sc)}" aria-label="自定义课程颜色">
+                  </label>
                 </div>
               </div>`;
-            }).join('') : '<p class="meta">绑定课程后可在这里为每门课自定义主题色。</p>'}
+            }).join('') : '<p class="meta">暂无课程</p>'}
           </div>
         </section>
       `;
@@ -1893,24 +2031,24 @@
       paneHtml = `
         <section class="section-card" id="update-section">
           <div class="section-head">
-            <h2>软件更新（不强制，由你自主决定）</h2>
-            <span class="pill ${upd.available ? 'is-warn' : 'is-good'}">当前 v${E(upd.current_version || appInfo.version || '6.7.0')}</span>
+            <h2>软件更新</h2>
+            <span class="pill ${upd.available ? 'is-warn' : 'is-good'}">v${E(upd.current_version || appInfo.version || '6.8.0')}</span>
           </div>
 
-          <div class="chip-strip">
-            <button type="button" class="filter-chip${pol === 'auto_check' ? ' selected' : ''}" data-set-update-policy="auto_check">${pol === 'auto_check' ? '✓ ' : ''}打开时自动检测并提醒（推荐）</button>
-            <button type="button" class="filter-chip${pol === 'auto_install' ? ' selected' : ''}" data-set-update-policy="auto_install">${pol === 'auto_install' ? '✓ ' : ''}自动下载新版本（就绪后提示重启）</button>
-            <button type="button" class="filter-chip${pol === 'manual' ? ' selected' : ''}" data-set-update-policy="manual">${pol === 'manual' ? '✓ ' : ''}纯手动点击检查（绝不自动联网）</button>
+          <div class="option-grid-3">
+            <button type="button" class="option-card${pol === 'auto_check' ? ' selected' : ''}" data-set-update-policy="auto_check"><span>自动检测提醒</span>${pol === 'auto_check' ? '<span>✓</span>' : ''}</button>
+            <button type="button" class="option-card${pol === 'auto_install' ? ' selected' : ''}" data-set-update-policy="auto_install"><span>自动下载新版本</span>${pol === 'auto_install' ? '<span>✓</span>' : ''}</button>
+            <button type="button" class="option-card${pol === 'manual' ? ' selected' : ''}" data-set-update-policy="manual"><span>仅手动检查</span>${pol === 'manual' ? '<span>✓</span>' : ''}</button>
           </div>
 
-          ${upd.message ? `<div class="meta">${E(upd.message)}</div>` : '<div class="meta">所有配置、Canvas 凭据、同步频率与云盘授权在更新后 100% 自动继承。</div>'}
-          ${(upd.status === 'downloading' || upd.status === 'verifying') ? `<div class="update-progress-track"><div class="update-progress-fill" style="width:${Number(upd.progress_percent || 0)}%"></div></div>` : ''}
+          ${upd.message ? `<div class="meta">${E(upd.message)}</div>` : ''}
+          ${(upd.status === 'downloading' || upd.status === 'verifying') ? `<div class="update-progress-track"><div class="update-progress-fill" data-progress-pct="${Number(upd.progress_percent || 0)}"></div></div>` : ''}
 
           <div class="row-actions">
-            <button type="button" class="btn btn-soft" id="check-update-btn" ${updBusy || S?.demo_semester ? 'disabled' : ''}>${upd.status === 'checking' ? '正在检查…' : '立即检查新版本'}</button>
-            ${upd.status === 'ready' ? `<button type="button" class="btn btn-primary" id="apply-update-btn">立即重启完成更新 (v${E(upd.latest_version || '')})</button>` : ''}
-            ${upd.available && upd.status !== 'ready' && canInplace ? `<button type="button" class="btn btn-primary" id="install-update-btn" ${updBusy ? 'disabled' : ''}>⚡ 一键下载并更新到 v${E(upd.latest_version || '')}</button>` : ''}
-            <a class="btn btn-soft" href="${E(upd.release_url || 'https://github.com/537Lab/campuskeep/releases/latest')}" target="_blank" rel="noopener noreferrer">查看发行说明 ↗</a>
+            <button type="button" class="btn btn-soft" id="check-update-btn" ${updBusy || S?.demo_semester ? 'disabled' : ''}>${upd.status === 'checking' ? '检查中…' : '检查更新'}</button>
+            ${upd.status === 'ready' ? `<button type="button" class="btn btn-primary" id="apply-update-btn">重启更新 (v${E(upd.latest_version || '')})</button>` : ''}
+            ${upd.available && upd.status !== 'ready' && canInplace ? `<button type="button" class="btn btn-primary" id="install-update-btn" ${updBusy ? 'disabled' : ''}>更新到 v${E(upd.latest_version || '')}</button>` : ''}
+            <a class="btn btn-soft" href="${E(upd.release_url || 'https://github.com/537Lab/campuskeep/releases/latest')}" target="_blank" rel="noopener noreferrer">发行说明 ↗</a>
           </div>
         </section>
 
@@ -1941,7 +2079,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.7.0'}` },
+      contextBadge: { text: `v${appInfo.version || '6.8.0'}` },
       html: `
         <div class="settings-layout">
           <nav class="settings-subnav" aria-label="设置分类">
@@ -1968,7 +2106,7 @@
     const sectionLabels = kind === 'task'
       ? [['translation', '全文中文译文'], ['summary', '中文摘要'], ['deliverables', '需提交内容'], ['constraints', '限制与格式'], ['steps', '执行步骤'], ['submission', '提交方式']]
       : [['translation', '全文中文译文'], ['summary', '中文核心摘要'], ['actions', '需要做的事'], ['dates', '关键日期'], ['materials', '关联材料']];
-    const aiRealOn = Boolean(aiCfg.enabled && aiCfg.provider === 'compatible');
+    const aiRealOn = Boolean(aiCfg.enabled && aiCfg.provider !== 'mock');
     const enSum = aiCfg.enable_summary !== false;
     const enTr = aiCfg.enable_translate !== false;
     const runBtnLabel = (enSum && enTr) ? '一键总结 + 翻译' : (enTr ? '一键中文翻译' : '一键要点总结');
@@ -2220,6 +2358,7 @@
         </div>
       </div>`;
     }
+    applyCustomVisualProps(layer);
   }
 
   function renderAll() {
@@ -2275,13 +2414,23 @@
     }
 
     renderDrawer();
+    applyCustomVisualProps(document);
   }
 
   // ==================== 弹窗与交互动作 ====================
-  function showModalHtml(html) {
+  function showModalHtml(title, bodyHtml, headRightHtml = '') {
     const m = $('#modal');
     if (!m) return null;
-    m.innerHTML = html;
+    m.innerHTML = `<div class="modal-shell">
+      <div class="modal-head">
+        <h2>${E(title)}</h2>
+        <div class="modal-head-right">
+          ${headRightHtml}
+          <button type="button" class="modal-close-btn" data-close-modal aria-label="关闭">×</button>
+        </div>
+      </div>
+      ${bodyHtml}
+    </div>`;
     if (!m.open) m.showModal();
     return m;
   }
@@ -2292,8 +2441,7 @@
   }
 
   function openNewTaskModal(defaultScope = '') {
-    showModalHtml(`
-      <h2>新建待办</h2>
+    showModalHtml('新建待办', `
       <form id="new-task-form" class="settings-stack">
         <div class="field-group">
           <label for="new-task-title">标题</label>
@@ -2319,7 +2467,6 @@
         </div>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary">创建</button>
-          <button type="button" class="btn btn-soft" data-close-modal>取消</button>
         </div>
       </form>
     `);
@@ -2328,11 +2475,7 @@
   function openCourseManagerModal() {
     const catalog = S?.desktop_sync?.course_catalog || [];
     const selectedIds = new Set(S?.desktop_sync?.course_scope || courses().map((c) => Number(c.course_id)).filter(Boolean));
-    showModalHtml(`
-      <div class="section-head">
-        <h2>管理课程</h2>
-        ${S?.demo_semester ? '' : '<button type="button" class="btn btn-xs btn-soft" id="discover-courses-btn">发现课程</button>'}
-      </div>
+    showModalHtml('管理课程', `
       <form id="course-select-form" class="settings-stack">
         <div class="stack-list">
           ${(catalog.length ? catalog : courses()).map((c) => {
@@ -2343,10 +2486,9 @@
         </div>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary" ${(catalog.length || courses().length) ? '' : 'disabled'}>保存</button>
-          <button type="button" class="btn btn-soft" data-close-modal>关闭</button>
         </div>
       </form>
-    `);
+    `, S?.demo_semester ? '' : '<button type="button" class="btn btn-xs btn-soft" id="discover-courses-btn">发现课程</button>');
   }
 
   function normalizeCanvasOrigin(raw) {
@@ -2386,25 +2528,22 @@
     const originLocked = Boolean(ds.available && currentOrigin);
     const normOrigin = normalizeCanvasOrigin(currentOrigin);
     const jumpUrl = normOrigin ? `${normOrigin}/profile/settings` : '';
-    showModalHtml(`
-      <h2>配置 Canvas 连接（约 30 秒）</h2>
+    showModalHtml('Canvas 连接', `
       <form id="canvas-setup-form" class="settings-stack">
         <div class="field-group">
-          <label for="canvas-origin-input">1. 学校 Canvas 网址（直接粘贴任意一页课程链接也可自动识别）</label>
-          <input id="canvas-origin-input" class="field-input" name="origin" type="text" required placeholder="例如 https://canvas.university.edu" value="${E(currentOrigin)}" ${originLocked ? 'readonly' : ''}>
+          <label for="canvas-origin-input">学校 Canvas 域名</label>
+          <input id="canvas-origin-input" class="field-input" name="origin" type="text" required placeholder="https://canvas.university.edu" value="${E(currentOrigin)}" ${originLocked ? 'readonly' : ''}>
         </div>
         <div class="row-actions">
-          <a id="canvas-token-jump-link" class="btn btn-sm btn-soft${jumpUrl ? '' : ' is-disabled'}" href="${E(jumpUrl || '#')}" target="_blank" rel="noopener noreferrer">一键打开学校 Canvas Token 申请页 ↗</a>
+          <a id="canvas-token-jump-link" class="btn btn-sm btn-soft${jumpUrl ? '' : ' is-disabled'}" href="${E(jumpUrl || '#')}" target="_blank" rel="noopener noreferrer">打开学校 Token 页面 ↗</a>
         </div>
-        <p class="meta">2. 在打开的学校页面登录后滑到底部 <strong>Approved Integrations / 已批准的集成</strong> → 点 <strong>+ New Access Token</strong> → 用途填 <code>CampusKeep</code>，过期时间留空 → 复制生成的密钥粘贴到下方（仅保存在本机系统钥匙串）。</p>
         <div class="field-group">
-          <label for="canvas-token-input">3. 粘贴 Canvas Access Token</label>
-          <input id="canvas-token-input" class="field-input" name="token" type="password" autocomplete="off" placeholder="留空表示保留现存或复用本机凭据">
+          <label for="canvas-token-input">Access Token</label>
+          <input id="canvas-token-input" class="field-input" name="token" type="password" autocomplete="off" placeholder="留空沿用现存凭据">
         </div>
         <div class="row-actions">
-          <button type="submit" class="btn btn-primary">保存并拉取课程</button>
+          <button type="submit" class="btn btn-primary">保存并同步</button>
           <button type="button" class="btn btn-soft" id="reuse-canvas-btn">复用本机凭据</button>
-          <button type="button" class="btn btn-soft" data-close-modal>关闭</button>
         </div>
       </form>
     `);
@@ -2439,11 +2578,12 @@
         `}
       </div>
       ${isDemo ? '' : `
-        <div class="row-actions">
-          <button type="button" class="btn btn-primary" id="sync-run-live" ${isRunning ? 'disabled' : ''}>${ds.status === 'running' ? '同步作业中…' : '同步作业与动态'}</button>
-          <button type="button" class="btn btn-soft" id="sync-run-files" ${isRunning ? 'disabled' : ''}>${fs.status === 'running' ? '更新目录中…' : '更新课件目录'}</button>
-          <button type="button" class="btn btn-soft" id="sync-batch-download-all" ${isRunning ? 'disabled' : ''}>批量下载缺失课件</button>
+        <div class="modal-btn-grid">
+          <button type="button" class="btn btn-primary" id="sync-run-live" ${isRunning ? 'disabled' : ''}>${ds.status === 'running' ? '同步中…' : '同步作业与动态'}</button>
+          <button type="button" class="btn btn-soft" id="sync-run-files" ${isRunning ? 'disabled' : ''}>${fs.status === 'running' ? '更新中…' : '更新课件目录'}</button>
+          <button type="button" class="btn btn-soft" id="sync-batch-download-all" ${isRunning ? 'disabled' : ''}>下载缺失课件</button>
         </div>
+        <hr class="modal-divider">
         <div class="row-actions">
           <button type="button" class="btn btn-sm btn-soft" data-open-course-manager>管理课程</button>
           <button type="button" class="btn btn-sm btn-soft" id="open-canvas-setup">配置凭据</button>
@@ -2451,7 +2591,6 @@
           ${conn.access?.status === 'authorization_required' ? '<button type="button" class="btn btn-sm btn-soft" id="authorize-canvas-btn">授权钥匙串</button>' : ''}
         </div>
       `}
-      <div class="row-actions"><button type="button" class="btn btn-soft" data-close-modal>关闭</button></div>
     `;
   }
 
@@ -2461,14 +2600,13 @@
   }
 
   function openSyncModal() {
-    showModalHtml(`<h2>同步中心</h2><div id="sync-modal-body" class="settings-stack">${syncModalBodyHtml()}</div>`);
+    showModalHtml('同步中心', `<div id="sync-modal-body" class="settings-stack">${syncModalBodyHtml()}</div>`);
   }
 
   function openDownloadConsentModal(fileKey) {
     const f = fileEntries().find((x) => x.key === fileKey);
     if (!f) { toast('找不到该文件记录'); return; }
-    showModalHtml(`
-      <h2>获取课件原件</h2>
+    showModalHtml('获取课件原件', `
       <p><strong>${E(f.name || f.filename)}</strong></p>
       <p class="meta">${E(courseCode(f))} · ${fmtSize(f.size)}</p>
       <form id="download-consent-form" data-key="${E(fileKey)}" class="settings-stack">
@@ -2476,7 +2614,6 @@
         <div class="row-actions">
           <button type="submit" class="btn btn-primary">获取</button>
           ${safeLink(f.source, 'Canvas 原页')}
-          <button type="button" class="btn btn-soft" data-close-modal>取消</button>
         </div>
       </form>
     `);
@@ -2484,8 +2621,7 @@
 
   function guardDirtyAndRun(fn) {
     if (draftState?.dirty) {
-      showModalHtml(`
-        <h2>放弃未保存的笔记？</h2>
+      showModalHtml('放弃未保存的笔记？', `
         <div class="row-actions">
           <button type="button" class="btn btn-danger" id="discard-draft-confirm">放弃</button>
           <button type="button" class="btn btn-primary" data-close-modal>留下</button>
@@ -2605,6 +2741,7 @@
       const theme = setThemeBtn.dataset.setTheme;
       localThemeOverride = theme;
       applyTheme(theme);
+      renderAll();
       try {
         await api({ action: 'workspace_preferences', theme });
         await confirmLocalMutation();
@@ -2623,6 +2760,8 @@
     }
 
     if (el.closest('[data-close-modal]')) { closeModal(); return; }
+    const modalEl = $('#modal');
+    if (modalEl?.open && el === modalEl) { closeModal(); return; }
 
     if (el.closest('[data-close-drawer]') || el.id === 'drawer-layer') {
       guardDirtyAndRun(() => { drawer = null; draftState = null; renderDrawer(); });
@@ -2676,10 +2815,14 @@
       return;
     }
 
-    if (el.closest('#read-all-news')) {
-      const keys = activities().filter((n) => !n.read).map((n) => n.key);
+    const readAllBtn = el.closest('#read-all-news');
+    if (readAllBtn) {
+      const scopedList = activities().filter((n) => (!newsCourseFilter || scopeOf(n) === newsCourseFilter) && !n.read);
+      const keys = scopedList.map((n) => n.key);
+      if (!keys.length) return;
+      readAllBtn.disabled = true;
       try {
-        await Promise.all(keys.map((k) => api({ action: 'activity_read', key: k, read: true })));
+        await api({ action: 'activity_read', keys, read: true });
         await confirmLocalMutation();
         await refresh();
         toast(`已标 ${keys.length} 条动态为已读`);
@@ -2775,6 +2918,17 @@
       fileCategory = fCatBtn.dataset.fileCat;
       if (fileCategory !== 'all') fileFolderKey = '';
       renderAll();
+      return;
+    }
+    const toggleFolderBtn = el.closest('[data-toggle-folder]');
+    if (toggleFolderBtn) {
+      e.stopPropagation();
+      const fk = toggleFolderBtn.dataset.toggleFolder;
+      if (fk) {
+        if (expandedFolders.has(fk)) expandedFolders.delete(fk);
+        else expandedFolders.add(fk);
+        renderAll();
+      }
       return;
     }
     const fFolderBtn = el.closest('[data-file-folder]');
@@ -2900,6 +3054,87 @@
       return;
     }
 
+    const aiAuthTabBtn = el.closest('[data-ai-auth-tab]');
+    if (aiAuthTabBtn) {
+      aiAuthTab = aiAuthTabBtn.dataset.aiAuthTab || 'oauth';
+      renderAll();
+      return;
+    }
+
+    const aiOauthLoginBtn = el.closest('[data-ai-oauth-login]');
+    if (aiOauthLoginBtn) {
+      const provider = aiOauthLoginBtn.dataset.aiOauthLogin;
+      try {
+        await api({ action: 'ai_oauth_start', provider, consent: true });
+        await refresh();
+        toast('请在浏览器中完成账号授权');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    const aiOauthImportBtn = el.closest('[data-ai-oauth-import]');
+    if (aiOauthImportBtn) {
+      const provider = aiOauthImportBtn.dataset.aiOauthImport;
+      try {
+        await api({ action: 'ai_oauth_import_local', provider, consent: true });
+        await confirmLocalMutation();
+        await refresh();
+        toast('已导入本机账号并启用');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    const aiOauthUseBtn = el.closest('[data-ai-oauth-use]');
+    if (aiOauthUseBtn) {
+      const provider = aiOauthUseBtn.dataset.aiOauthUse;
+      const meta = S?.ai_settings?.oauth?.providers?.[provider] || {};
+      try {
+        await api({
+          action: 'ai_settings',
+          enabled: true,
+          provider,
+          model: meta.default_model || '',
+          summary_mode: S?.ai_settings?.summary_mode || 'manual_single',
+          enable_summary: S?.ai_settings?.enable_summary !== false,
+          enable_translate: S?.ai_settings?.enable_translate !== false,
+        });
+        await confirmLocalMutation();
+        await refresh();
+        toast(`已切换至 ${meta.label || provider}`);
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    const aiOauthDiscBtn = el.closest('[data-ai-oauth-disconnect]');
+    if (aiOauthDiscBtn) {
+      const provider = aiOauthDiscBtn.dataset.aiOauthDisconnect;
+      try {
+        await api({ action: 'ai_oauth_disconnect', provider });
+        await confirmLocalMutation();
+        await refresh();
+        toast('已断开账号连接');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    if (el.closest('#ai-oauth-cancel-btn')) {
+      try {
+        await api({ action: 'ai_oauth_cancel' });
+        await refresh();
+        toast('已取消授权');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    const copyTextBtn = el.closest('[data-copy-text]');
+    if (copyTextBtn) {
+      try {
+        await navigator.clipboard.writeText(copyTextBtn.dataset.copyText || '');
+        toast('已复制');
+      } catch { toast('复制失败'); }
+      return;
+    }
+
     const aiContentBtn = el.closest('[data-ai-content-mode]');
     if (aiContentBtn) {
       const form = $('#ai-settings-form');
@@ -2909,7 +3144,9 @@
         form.querySelectorAll('[data-ai-content-mode]').forEach((b) => {
           const on = b.dataset.aiContentMode === mode;
           b.classList.toggle('selected', on);
-          b.textContent = (on ? '✓ ' : '') + b.textContent.replace(/^✓\s*/, '');
+          const spans = b.querySelectorAll('span');
+          if (spans.length > 1) spans[1].remove();
+          if (on) b.insertAdjacentHTML('beforeend', '<span>✓</span>');
         });
       }
       return;
@@ -2924,7 +3161,9 @@
         form.querySelectorAll('[data-ai-summary-mode]').forEach((b) => {
           const on = b.dataset.aiSummaryMode === mode;
           b.classList.toggle('selected', on);
-          b.textContent = (on ? '✓ ' : '') + b.textContent.replace(/^✓\s*/, '');
+          const spans = b.querySelectorAll('span');
+          if (spans.length > 1) spans[1].remove();
+          if (on) b.insertAdjacentHTML('beforeend', '<span>✓</span>');
         });
       }
       return;
@@ -3300,6 +3539,19 @@
       } catch (err) { toast(humanError(err)); }
       return;
     }
+    if (t.dataset.customCourseTone) {
+      const sc = t.dataset.customCourseTone;
+      const hex = String(t.value || '').trim().toLowerCase();
+      if (sc && /^#[0-9a-f]{6}$/.test(hex)) {
+        try {
+          await api({ action: 'workspace_preferences', course_tones: { [sc]: hex } });
+          await confirmLocalMutation();
+          await refresh();
+          toast('课程主题色已更新');
+        } catch (err) { toast(humanError(err)); }
+      }
+      return;
+    }
     if (t.dataset.aiPdfKey) {
       const sk = t.dataset.aiPdfKey;
       const set = aiSelectedPdfs.get(sk) || new Set();
@@ -3409,18 +3661,22 @@
       renderAll();
       try {
         const cm = f.elements.content_mode?.value || 'both';
+        const prov = f.elements.provider?.value || 'compatible';
+        const enabledVal = f.elements.enabled?.type === 'checkbox'
+          ? f.elements.enabled.checked
+          : (f.elements.enabled?.value === 'true');
         const body = {
           action: 'ai_settings',
-          enabled: f.elements.enabled.checked,
-          provider: 'compatible',
+          enabled: enabledVal,
+          provider: prov,
           summary_mode: f.elements.summary_mode?.value || 'manual_single',
           enable_summary: cm === 'both' || cm === 'summary',
           enable_translate: cm === 'both' || cm === 'translate',
-          base_url: f.elements.base_url.value.trim(),
-          model: f.elements.model.value.trim(),
+          base_url: (f.elements.base_url?.value || '').trim(),
+          model: (f.elements.model?.value || '').trim(),
         };
-        const apiKey = f.elements.api_key.value.trim();
-        if (apiKey) body.api_key = apiKey;
+        const apiKey = (f.elements.api_key?.value || '').trim();
+        if (apiKey && prov === 'compatible') body.api_key = apiKey;
         await api(body);
         await confirmLocalMutation();
         await refresh();
@@ -3486,6 +3742,8 @@
   window.CK = {
     state: () => S,
     isWindowsPlatform,
+    classifyTask,
+    fmtDate,
     openNewTask: openNewTaskModal,
     openTask,
     openNews,
