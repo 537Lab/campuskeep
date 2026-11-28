@@ -185,6 +185,13 @@ assert snap['config']['type'] == 'rclone'
 assert snap['config']['remote'] == 'gdrive:Study'
 assert snap['config']['auto_upload'] is True
 
+# 8. 验证 detect_cloud_folders 纯只读云盘探测动作正常返回安全路径结构
+detected = wb.action({'action': 'detect_cloud_folders'})
+assert detected['ok'] is True and isinstance(detected.get('folders'), list), detected
+for item in detected['folders']:
+    assert item.get('provider') in ('google_drive', 'onedrive', 'icloud', 'dropbox')
+    assert item.get('folder', '').endswith('CampusKeep')
+
 print('NEW_USER_E2E_ALL_PASS')
 """ % (str(REPO / "src"),)
         if sys.platform == "win32":

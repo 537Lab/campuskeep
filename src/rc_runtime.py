@@ -65,6 +65,94 @@ def _cloud_write_allowed(target_path):
         return False
 
 
+def detect_cloud_folders():
+    """纯只读探测本机常见云盘挂载目录（Google Drive / OneDrive / iCloud / Dropbox），返回可一键启用的安全目标路径。"""
+    home = Path.home()
+    raw_candidates = []  # (provider, base_label, mount_root)
+
+    if sys.platform == "darwin":
+        cloud_storage = home / "Library" / "CloudStorage"
+        try:
+            if cloud_storage.is_dir():
+                for entry in sorted(cloud_storage.iterdir(), key=lambda p: p.name.lower()):
+                    if not entry.is_dir() or entry.is_symlink():
+                        continue
+                    lower = entry.name.lower()
+                    if lower.startswith("googledrive"):
+                        picked = None
+                        for sub_name in ("My Drive", "我的云端硬盘", "我的雲端硬碟"):
+                            sub = entry / sub_name
+                            if sub.is_dir() and not sub.is_symlink():
+                                picked = sub
+                                break
+                        raw_candidates.append(("google_drive", "Google Drive（我的云端硬盘）", picked or entry))
+                    elif lower.startswith("onedrive"):
+                        raw_candidates.append(("onedrive", "OneDrive", entry))
+                    elif lower.startswith("dropbox"):
+                        raw_candidates.append(("dropbox", "Dropbox", entry))
+        except OSError:
+            pass
+        icloud = home / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
+        if icloud.is_dir() and not icloud.is_symlink():
+            raw_candidates.append(("icloud", "iCloud Drive", icloud))
+    elif sys.platform == "win32":
+        for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":
+            drive_root = Path(f"{letter}:\\")
+            try:
+                if not drive_root.exists():
+                    continue
+                for sub_name in ("My Drive", "我的云端硬盘", "我的雲端硬碟"):
+                    sub = drive_root / sub_name
+                    if sub.is_dir():
+                        raw_candidates.append(("google_drive", f"Google Drive ({letter}:)", sub))
+                        break
+            except OSError:
+                continue
+        for env_key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+            val = os.environ.get(env_key)
+            if val:
+                p = Path(val)
+                if p.is_dir():
+                    raw_candidates.append(("onedrive", "OneDrive", p))
+
+    # 通用兜底目录（macOS / Windows / Linux 均适用）
+    for folder_name, provider, label in (
+        ("Google Drive", "google_drive", "Google Drive"),
+        ("OneDrive", "onedrive", "OneDrive"),
+        ("Dropbox", "dropbox", "Dropbox"),
+    ):
+        cand = home / folder_name
+        try:
+            if cand.is_dir() and not cand.is_symlink():
+                raw_candidates.append((provider, label, cand))
+        except OSError:
+            pass
+
+    results = []
+    seen = set()
+    label_counts = {}
+    for provider, base_label, mount_root in raw_candidates:
+        target = mount_root / "CampusKeep"
+        try:
+            safe_target = _safe_cloud_folder(str(target))
+        except (ValueError, OSError):
+            continue
+        key = str(safe_target)
+        if key in seen:
+            continue
+        seen.add(key)
+        count = label_counts.get(base_label, 0) + 1
+        label_counts[base_label] = count
+        display_label = base_label if count == 1 else f"{base_label} #{count}"
+        results.append({
+            "provider": provider,
+            "label": display_label,
+            "folder": key,
+            "exists": safe_target.is_dir(),
+        })
+    return results
+
+
 @contextmanager
 def legacy_source_read(root):
     """Admit only recognized old stores for an explicit, read-only preview.
@@ -662,6 +750,8 @@ def configure(wb):
             return {'ok': True, 'cloud_sync': cloud_snapshot()}
         if name == 'cloud_sync_run':
             return start_cloud_sync(body)
+        if name == 'detect_cloud_folders':
+            return {'ok': True, 'folders': detect_cloud_folders()}
         if name == 'sync_files':
             if download.state().get('status') == 'running': raise ValueError('sync_already_running')
             return files.start(body)

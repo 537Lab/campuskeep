@@ -31,6 +31,8 @@
   let aiTestBusy = false;
   let aiSaveBusy = false;
   let cloudSaveBusy = false;
+  let cloudDetectedFolders = null; // null | Array<{provider,label,folder,exists}>
+  let cloudDetectBusy = false;
 
   // 学期档案状态
   let archivePreviewData = null;
@@ -1525,7 +1527,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.4.9'}` },
+      contextBadge: { text: `v${appInfo.version || '6.5.0'}` },
       html: `
         <div class="settings-stack">
           <section class="section-card" id="ai-section">
@@ -1598,6 +1600,31 @@
               <button type="button" class="btn btn-sm btn-soft" id="open-courses-folder-btn">打开本地课程文件夹</button>
             </div>
 
+            ${!S?.demo_semester ? (() => {
+              if (cloudDetectedFolders === null && !cloudDetectBusy) {
+                setTimeout(() => { loadDetectedCloudFolders(false); }, 0);
+              }
+              const list = Array.isArray(cloudDetectedFolders) ? cloudDetectedFolders : [];
+              const curFolder = cCfg.type === 'folder' ? (cCfg.folder || '') : '';
+              return `<div class="settings-stack" id="cloud-quick-detect-box">
+                <div class="row-actions">
+                  <strong>一键自动配置本机云盘（推荐，零命令行）</strong>
+                  <button type="button" class="btn btn-xs btn-soft" id="cloud-rescan-btn" ${cloudDetectBusy ? 'disabled' : ''}>${cloudDetectBusy ? '扫描中…' : '重新扫描本机云盘'}</button>
+                </div>
+                ${list.length ? `
+                  <div class="chip-strip">
+                    ${list.map((item) => {
+                      const active = curFolder && curFolder === item.folder;
+                      return `<button type="button" class="filter-chip${active ? ' selected' : ''}" data-quick-cloud-folder="${E(item.folder)}" data-quick-cloud-label="${E(item.label)}" ${cloudSaveBusy ? 'disabled' : ''}>${active ? '✓ 已启用：' : '⚡ 一键启用 '}${E(item.label)}</button>`;
+                    }).join('')}
+                  </div>
+                  <p class="meta">点击上方任一已识别云盘，将自动把课程文件持续镜像到该云盘下的 CampusKeep 文件夹（支持接入 ChatGPT / Gemini / NotebookLM）。</p>
+                ` : `
+                  <p class="meta">${cloudDetectBusy ? '正在扫描本机已安装的 Google Drive / OneDrive / iCloud Drive…' : '暂未检测到桌面版云盘客户端。推荐先安装 <a href="https://www.google.com/drive/download/" target="_blank" rel="noopener noreferrer">Google Drive 桌面版 ↗</a>（免费）并登录，再点「重新扫描本机云盘」即可一键启用，或在下方手动填写目录 / rclone。'}</p>
+                `}
+              </div>`;
+            })() : ''}
+
             <form id="cloud-settings-form" class="settings-stack">
               <div class="form-grid-2">
                 <div class="field-group">
@@ -1610,14 +1637,14 @@
                 </div>
                 <div class="field-group">
                   <label for="cloud-remote">rclone 远端目标（rclone 模式）</label>
-                  <input id="cloud-remote" name="remote" class="field-input" value="${E(cCfg.remote || '')}" placeholder="例如 cityu:CityU-Study-Library">
+                  <input id="cloud-remote" name="remote" class="field-input" value="${E(cCfg.remote || '')}" placeholder="例如 gdrive:CampusKeep-Library">
                 </div>
               </div>
 
               <div class="form-grid-2">
                 <div class="field-group">
                   <label for="cloud-folder">本地云盘目录路径（文件夹模式）</label>
-                  <input id="cloud-folder" name="folder" class="field-input" value="${E(cCfg.folder || '')}" placeholder="例如 ~/Library/CloudStorage/GoogleDrive-xxx/My Drive">
+                  <input id="cloud-folder" name="folder" class="field-input" value="${E(cCfg.folder || '')}" placeholder="例如 ~/Library/CloudStorage/GoogleDrive-xxx/My Drive/CampusKeep">
                 </div>
                 <div class="field-group">
                   <label for="cloud-rclone-bin">rclone 路径（留空自动查找）</label>
@@ -1639,6 +1666,21 @@
                 <button type="button" id="cloud-sync-run-btn" class="btn btn-soft" ${cCfg.type === 'disabled' || cs.status === 'running' || S?.demo_semester ? 'disabled' : ''}>${cs.status === 'running' ? '正在上传…' : '立即同步到云盘'}</button>
               </div>
             </form>
+          </section>
+
+          <section class="section-card" id="ai-connectors-section">
+            <div class="section-head">
+              <h2>接入外部 AI 助手（一键直达）</h2>
+              <span class="meta">ChatGPT · Gemini · NotebookLM · WorkBuddy</span>
+            </div>
+            <p class="meta">同步到云盘或本地后，点下方按钮直接跳到对应 AI 的连接器授权页（只需首次确认一次授权），或直接复制开场提示词让 AI 通读整门课。</p>
+            <div class="row-actions">
+              <a class="btn btn-sm btn-soft" href="https://chatgpt.com/settings/plugins-settings" target="_blank" rel="noopener noreferrer">打开 ChatGPT 云盘连接器 ↗</a>
+              <a class="btn btn-sm btn-soft" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer">打开 Gemini 关联应用（Google Workspace）↗</a>
+              <a class="btn btn-sm btn-soft" href="https://notebooklm.google.com/" target="_blank" rel="noopener noreferrer">打开 NotebookLM ↗</a>
+              <button type="button" class="btn btn-sm btn-soft" id="open-courses-folder-for-ai-btn">打开本地目录（供 WorkBuddy 读取）</button>
+              <button type="button" class="btn btn-sm btn-primary" id="copy-ai-study-prompt-btn">复制「读整门课」提示词</button>
+            </div>
           </section>
 
           <section class="section-card" id="archive-section">
@@ -1676,7 +1718,7 @@
           <section class="section-card">
             <div class="section-head">
               <h2>Canvas 自动同步与上传策略</h2>
-              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.9')}</span>
+              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.5.0')}</span>
             </div>
             ${!S?.demo_semester ? (() => {
               const mode = S?.auto_sync?.mode || 'manual';
@@ -2076,23 +2118,60 @@
     `);
   }
 
+  function normalizeCanvasOrigin(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    try {
+      const candidate = /^https?:\/\//i.test(s) ? s : `https://${s}`;
+      const u = new URL(candidate);
+      if (u.protocol !== 'https:' || !u.hostname || !u.hostname.includes('.')) return '';
+      return `${u.protocol}//${u.host}`;
+    } catch {
+      return '';
+    }
+  }
+
+  async function loadDetectedCloudFolders(showToast) {
+    if (cloudDetectBusy || S?.demo_semester) return;
+    cloudDetectBusy = true;
+    renderAll();
+    try {
+      const res = await api({ action: 'detect_cloud_folders' });
+      cloudDetectedFolders = Array.isArray(res?.folders) ? res.folders : [];
+      if (showToast) {
+        toast(cloudDetectedFolders.length ? `已自动识别 ${cloudDetectedFolders.length} 个本机云盘目录` : '暂未检测到桌面版云盘客户端');
+      }
+    } catch {
+      cloudDetectedFolders = [];
+    } finally {
+      cloudDetectBusy = false;
+      renderAll();
+    }
+  }
+
   function openCanvasSetupModal() {
     const ds = S?.desktop_sync || {};
     const currentOrigin = ds.origin && !ds.origin.includes('.invalid') ? ds.origin : '';
     const originLocked = Boolean(ds.available && currentOrigin);
+    const normOrigin = normalizeCanvasOrigin(currentOrigin);
+    const jumpUrl = normOrigin ? `${normOrigin}/profile/settings` : '';
     showModalHtml(`
-      <h2>配置 Canvas 连接</h2>
+      <h2>配置 Canvas 连接（约 30 秒）</h2>
       <form id="canvas-setup-form" class="settings-stack">
         <div class="field-group">
-          <label for="canvas-origin-input">Canvas 域名</label>
-          <input id="canvas-origin-input" class="field-input" name="origin" type="url" required placeholder="https://canvas.example.edu" value="${E(currentOrigin)}" ${originLocked ? 'readonly' : ''}>
+          <label for="canvas-origin-input">1. 学校 Canvas 网址（直接粘贴任意一页课程链接也可自动识别）</label>
+          <input id="canvas-origin-input" class="field-input" name="origin" type="text" required placeholder="例如 https://canvas.university.edu" value="${E(currentOrigin)}" ${originLocked ? 'readonly' : ''}>
         </div>
+        <div class="row-actions">
+          <a id="canvas-token-jump-link" class="btn btn-sm btn-soft${jumpUrl ? '' : ' is-disabled'}" href="${E(jumpUrl || '#')}" target="_blank" rel="noopener noreferrer">一键打开学校 Canvas Token 申请页 ↗</a>
+        </div>
+        <p class="meta">2. 在打开的学校页面登录后滑到底部 <strong>Approved Integrations / 已批准的集成</strong> → 点 <strong>+ New Access Token</strong> → 用途填 <code>CampusKeep</code>，过期时间留空 → 复制生成的密钥粘贴到下方（仅保存在本机系统钥匙串）。</p>
         <div class="field-group">
-          <label for="canvas-token-input">Access Token</label>
+          <label for="canvas-token-input">3. 粘贴 Canvas Access Token</label>
           <input id="canvas-token-input" class="field-input" name="token" type="password" autocomplete="off" placeholder="留空表示保留现存或复用本机凭据">
         </div>
         <div class="row-actions">
-          <button type="submit" class="btn btn-primary">保存</button>
+          <button type="submit" class="btn btn-primary">保存并拉取课程</button>
           <button type="button" class="btn btn-soft" id="reuse-canvas-btn">复用本机凭据</button>
           <button type="button" class="btn btn-soft" data-close-modal>关闭</button>
         </div>
@@ -2614,12 +2693,82 @@
       return;
     }
 
+    if (el.closest('#cloud-rescan-btn')) {
+      await loadDetectedCloudFolders(true);
+      return;
+    }
+
+    const quickCloudBtn = el.closest('[data-quick-cloud-folder]');
+    if (quickCloudBtn) {
+      const folder = quickCloudBtn.dataset.quickCloudFolder;
+      const label = quickCloudBtn.dataset.quickCloudLabel || '本机云盘';
+      if (!folder || cloudSaveBusy) return;
+      cloudSaveBusy = true;
+      renderAll();
+      try {
+        await api({
+          action: 'cloud_sync_settings',
+          type: 'folder',
+          folder,
+          auto_upload: true,
+        });
+        await confirmLocalMutation();
+        await refresh();
+        if (!S?.demo_semester && (S?.desktop_sync?.course_scope || []).length) {
+          await api({ action: 'cloud_sync_run', consent: true }).catch(() => {});
+          await refresh();
+          toast(`已一键启用 ${label} 自动同步，并开始镜像课件`);
+        } else {
+          toast(`已一键启用 ${label} 自动同步（拉取课程后将自动镜像）`);
+        }
+      } catch (err) {
+        toast(humanError(err));
+      } finally {
+        cloudSaveBusy = false;
+        renderAll();
+      }
+      return;
+    }
+
+    const tokenJump = el.closest('#canvas-token-jump-link');
+    if (tokenJump) {
+      const inp = $('#canvas-origin-input');
+      const norm = normalizeCanvasOrigin(inp?.value || '');
+      if (!norm) {
+        e.preventDefault();
+        toast('请先填写学校 Canvas 网址（例如 https://canvas.university.edu）');
+      } else {
+        tokenJump.href = `${norm}/profile/settings`;
+      }
+      return;
+    }
+
     if (el.closest('#cloud-sync-run-btn')) {
       try {
         await api({ action: 'cloud_sync_run', consent: true });
         await refresh();
         toast('已启动云盘同步');
       } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    if (el.closest('#open-courses-folder-for-ai-btn')) {
+      await openCoursesFolder();
+      return;
+    }
+
+    if (el.closest('#copy-ai-study-prompt-btn')) {
+      const cCfg = S?.cloud_sync?.config || {};
+      const folderHint = cCfg.type === 'rclone' && cCfg.remote
+        ? cCfg.remote.split(':').pop()
+        : 'CampusKeep';
+      const promptText = `请先在我的云盘（或本地目录）中打开 "${folderHint}" 文件夹，先阅读 assistant_shared/GPT_START_HERE.md 与 assistant_shared/FILE_INDEX.md 了解本学期全部课程和文件位置。然后帮我梳理本门课的核心知识脉络、历次作业考点和近期截止任务，回答时请标注对应的原始课件文件名与页码。`;
+      try {
+        await navigator.clipboard.writeText(promptText);
+        toast('已复制「读整门课」提示词，直接粘贴给 ChatGPT / Gemini / WorkBuddy 即可');
+      } catch {
+        toast('复制失败，请手动查看使用教程中的提示词');
+      }
       return;
     }
 
@@ -2836,7 +2985,8 @@
 
     if (f.id === 'canvas-setup-form') {
       e.preventDefault();
-      const origin = f.elements.origin.value.trim();
+      const rawOrigin = f.elements.origin.value.trim();
+      const origin = normalizeCanvasOrigin(rawOrigin) || rawOrigin;
       const token = f.elements.token.value.trim();
       try {
         if (origin && !f.elements.origin.readOnly) {
@@ -2912,6 +3062,18 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && drawer && !$('#modal')?.open && !$('#cmdk-dialog')?.open) {
       guardDirtyAndRun(() => { drawer = null; draftState = null; renderDrawer(); });
+    }
+  });
+
+  document.addEventListener('input', (e) => {
+    const inp = e.target;
+    if (inp && inp.id === 'canvas-origin-input') {
+      const link = $('#canvas-token-jump-link');
+      if (link) {
+        const norm = normalizeCanvasOrigin(inp.value);
+        link.href = norm ? `${norm}/profile/settings` : '#';
+        link.classList.toggle('is-disabled', !norm);
+      }
     }
   });
 

@@ -14,7 +14,7 @@ FORBIDDEN_PARTS={'app','data','raw','courses','recordings','private','secrets','
                  'content_briefs','school_mail','__pycache__','backups','metadata-only',
                  'classroom_packets','assistant_shared','summaries','notifications_pending',
                  'ui_validation_data','.venv','.pytest_cache','.aws','dist','build'}
-PUBLIC_ROOT_FILES={'campuskeep','.gitignore','LICENSE','NOTICE.md','README.md','SECURITY.md',
+PUBLIC_ROOT_FILES={'campuskeep','.gitignore','LICENSE','NOTICE.md','README.md','README.en.md','SECURITY.md',
                    'CANVAS_SYNC_SPEC.md','DATA_INVARIANTS.md','IDENTIFIER_REGISTRY.md',
                    'PROJECT_EXECUTION_CONTRACT.md','PUBLIC_RELEASE_CHECKLIST.md',
                    'install.py','build_native.py','build_windows.py','config.example.json',
