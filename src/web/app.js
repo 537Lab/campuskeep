@@ -2386,7 +2386,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.10.3'}` },
+      contextBadge: { text: `v${appInfo.version || '6.10.4'}` },
       html: `
         <div class="settings-layout">
           <nav class="settings-subnav" aria-label="设置分类">
@@ -2828,7 +2828,7 @@
 
         ${totalCount === 0 ? `
           <div class="tt-empty-hint">
-            <span>暂未检测到 Canvas 课程表日程，可导入学校教务 .ics 课表或手动添加每周上课时间。</span>
+            <span>导入学校教务 .ics 课表，或手动添加每周上课时间</span>
             <div class="row-actions">
               <button type="button" class="btn btn-xs btn-primary" id="tt-import-ics-inline">导入 .ics 课表</button>
               <button type="button" class="btn btn-xs btn-soft" id="tt-add-inline">手动添加</button>
