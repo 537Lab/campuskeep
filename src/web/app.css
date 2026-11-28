@@ -546,8 +546,7 @@ a { color: inherit; text-decoration: none; }
 .stat-tile:hover { background: var(--ck-subtle-bg); border-color: var(--ck-line-strong); }
 .stat-tile span { font-size: 13px; font-weight: 600; color: var(--ck-muted); }
 .stat-tile strong { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; }
-.stat-tile.is-danger { border-color: var(--ck-danger-border); background: var(--ck-danger-soft); }
-.stat-tile.is-danger strong, .stat-tile.is-danger span { color: var(--ck-danger); }
+.stat-tile.is-danger strong { color: var(--ck-danger); }
 .stat-tile.is-primary strong { color: var(--ck-primary); }
 .stat-tile.is-good strong { color: var(--ck-emerald); }
 

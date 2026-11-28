@@ -175,7 +175,17 @@
   }
 
   // ==================== 数据访问与课程代码清洗 ====================
-  const courses = () => S?.courses || [];
+  const courses = () => {
+    const raw = S?.courses || [];
+    if (S?.demo_semester) return raw;
+    const selected = S?.desktop_sync?.course_scope;
+    if (Array.isArray(selected) && selected.length) {
+      const allowed = new Set(selected.map((id) => `course_${id}`));
+      const matched = raw.filter((c) => allowed.has(scopeOf(c)));
+      if (matched.length) return matched;
+    }
+    return raw;
+  };
   const tasks = () => S?.tasks || [];
   const activities = () => S?.activities || S?.news || S?.news_timeline || [];
   const fileEntries = () => S?.local_files?.entries || [];
@@ -351,11 +361,13 @@
       'assignment', 'assignments', 'optional', 'additional', 'document', 'documents',
       'file', 'files', 'format', 'summary', 'submission', 'submit', 'upload', 'report',
       'program', 'code', 'video', 'demo', 'zip', 'pdf', 'markdown', 'repo', 'your',
-      'with', 'from', 'that', 'this', 'into', 'click', 'late', 'phase', 'part', 'for', 'and', 'the',
+      'with', 'from', 'that', 'this', 'into', 'click', 'late', 'phase', 'part', 'for', 'and', 'the', 'course',
     ]);
     const words = (titleLow.match(/[a-z]{4,}|[\u4e00-\u9fa5]{2,}/g) || []).filter((w) => !stop.has(w));
-    const wantsAssignDir = /(assign|homework|hw|project|phase|lab|problem\s*set|tutorial|quiz|report|作业|实验)/i.test(titleLow);
+    const isProjectTask = /\b(project|proposal|presentation|capstone)\b|项目|大作业/i.test(titleLow);
+    const wantsAssignDir = !isProjectTask && /(assign|homework|hw|phase|lab|problem\s*set|tutorial|quiz|作业|实验)/i.test(titleLow);
     const docExtRe = /\.(pdf|docx?|pptx?|md|txt|ipynb|zip|xlsx?|csv)$/i;
+    const taskNums = new Set(numTags.map((x) => `${x.kind}:${x.num}`));
 
     const scored = [];
     for (const f of pool) {
@@ -364,12 +376,24 @@
       const combined = `${pathLow} ${nameLow}`;
       let score = 0;
 
-      // 1. 强编号匹配（支持 lab4 / lab 4 / lab_4 等变体）
+      // 1. 强编号匹配（支持 lab4 / lab 4 / lab_4 等变体），同时防止跨编号串号（如 Project 串到 Assignment1）
       for (const tg of numTags) {
         const re = new RegExp(`(?:^|[^a-z0-9])${tg.kind}[\\s_\\-]*0?${tg.num}(?:$|[^0-9])`, 'i');
         if (re.test(combined)) score += 10;
         else if (tg.kind === 'phase' && new RegExp(`(?:^|[^a-z0-9])p${tg.num}(?:$|[^0-9])`, 'i').test(nameLow)) score += 6;
       }
+      // 跨编号惩罚：文件明确属于另一个编号的 assignment/lab/hw/tutorial 时拒绝误匹配
+      const fileNumRe = /\b(assignment|assign|lab|tutorial|tut|homework|hw|problem\s*set|ps|quiz)\s*[\-_]?\s*(\d{1,2})\b/gi;
+      let fm;
+      let mismatchNum = false;
+      while ((fm = fileNumRe.exec(combined)) !== null) {
+        const fk = fm[1].replace(/\s+/g, '');
+        const fn = fm[2];
+        if (!taskNums.has(`${fk}:${fn}`)) {
+          mismatchNum = true;
+        }
+      }
+      if (mismatchNum && score < 10) continue;
 
       // 2. 专有关键词匹配
       for (const w of words) {
@@ -377,8 +401,13 @@
         else if (pathLow.includes(w)) score += 4;
       }
 
-      // 3. 官方作业目录加权（老师专门建了 assignment / Assignment1 / Homework&Projects 目录）
-      const inAssignFolder = /(?:^|\/|\s)(assignments?|homework|hw\d*|homework&projects|projects?|problem\s*sets?)(?:$|\/|\s|\d)/i.test(pathLow);
+      // 3. 项目类任务优先匹配 project/proposal/handout 目录或文件名
+      if (isProjectTask && /(project|proposal|presentation|capstone|handout)/i.test(combined)) {
+        score += 7;
+      }
+
+      // 4. 官方作业目录加权（仅限非项目类或编号兼容）
+      const inAssignFolder = /(?:^|\/|\s)(assignments?|homework|hw\d*|homework&projects|problem\s*sets?)(?:$|\/|\s|\d)/i.test(pathLow);
       if (wantsAssignDir && inAssignFolder) {
         score += 4;
         if (docExtRe.test(nameLow)) score += 2;
@@ -388,7 +417,7 @@
       if (/\.(png|jpe?g|gif|bmp|npy|pkl|pyc)$/i.test(nameLow)) score -= 6;
       if (docExtRe.test(nameLow) && score > 0) score += 1;
 
-      if (score >= 5) {
+      if (score >= 6) {
         scored.push({ file: f, score });
       }
     }
@@ -1437,7 +1466,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.4.3'}` },
+      contextBadge: { text: `v${appInfo.version || '6.4.4'}` },
       html: `
         <div class="settings-stack">
           <section class="section-card" id="ai-section">
@@ -1581,7 +1610,7 @@
           <section class="section-card">
             <div class="section-head">
               <h2>Canvas 同步</h2>
-              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.3')}</span>
+              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.4')}</span>
             </div>
             ${!S?.demo_semester ? (() => {
               const mode = S?.auto_sync?.mode || 'manual';
