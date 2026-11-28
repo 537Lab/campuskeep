@@ -150,6 +150,66 @@ def detect_cloud_folders():
     return results
 
 
+def detect_active_cloud_provider(cfg, private_root=None):
+    """只读识别当前启用的云盘厂商（绝不读取或暴露任何凭据 token）。"""
+    ctype = (cfg or {}).get("type")
+    if ctype == "folder":
+        fp = str(cfg.get("folder") or "").lower()
+        if "googledrive" in fp or "google drive" in fp:
+            return "google_drive"
+        if "onedrive" in fp:
+            return "onedrive"
+        if "dropbox" in fp:
+            return "dropbox"
+        if "box" in fp:
+            return "box"
+        return ""
+    if ctype != "rclone":
+        return ""
+    remote_full = str(cfg.get("remote") or "").strip()
+    remote_name = remote_full.split(":", 1)[0].strip() if ":" in remote_full else ""
+    if not remote_name:
+        return ""
+    type_map = {"drive": "google_drive", "onedrive": "onedrive", "dropbox": "dropbox", "box": "box"}
+    candidates = []
+    if cfg.get("rclone_config"):
+        candidates.append(Path(str(cfg["rclone_config"])).expanduser())
+    if private_root is not None:
+        candidates.append(Path(private_root) / "private" / "rclone.conf")
+    try:
+        from settings import user_home
+        home = user_home()
+    except Exception:
+        home = Path.home()
+    candidates.append(home / ".config" / "rclone" / "rclone.conf")
+    section_header = f"[{remote_name}]"
+    for conf_path in candidates:
+        try:
+            if not conf_path.is_file():
+                continue
+            in_sec = False
+            for raw_line in conf_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith(("#", ";")):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    in_sec = (line == section_header)
+                    continue
+                if in_sec and line.lower().startswith("type") and "=" in line:
+                    k, v = line.split("=", 1)
+                    if k.strip().lower() == "type":
+                        mapped = type_map.get(v.strip().lower())
+                        if mapped:
+                            return mapped
+        except OSError:
+            continue
+    low = remote_full.lower()
+    for hint, pid in (("gdrive", "google_drive"), ("drive", "google_drive"), ("onedrive", "onedrive"), ("dropbox", "dropbox"), ("box", "box")):
+        if hint in low:
+            return pid
+    return ""
+
+
 @contextmanager
 def legacy_source_read(root):
     """Admit only recognized old stores for an explicit, read-only preview.
@@ -217,6 +277,13 @@ def check_launch(executable, argv):
         import settings
         exports_root = (Path(settings.base_dir()) / "exports").resolve()
         if target.parent != exports_root or target.is_symlink() or not target.is_dir():
+            raise PermissionError("rc_file_open_disabled")
+        return
+    if getattr(_launch, "calendar_export_mode", False):
+        target = Path(verified).resolve()
+        import settings
+        exports_root = (Path(settings.base_dir()) / "exports").resolve()
+        if target.parent != exports_root or target.suffix.lower() != ".ics" or target.is_symlink() or not target.is_file():
             raise PermissionError("rc_file_open_disabled")
         return
     if getattr(_launch, "courses_root_mode", False):
@@ -291,6 +358,31 @@ def dispatch_archive_reveal(target):
     finally:
         _launch.capability = None
         _launch.archive_mode = False
+
+
+def dispatch_calendar_reveal(target):
+    """仅允许揭示 exports 目录内刚导出的 .ics 日历文件。"""
+    from platform_compat import is_reparse_or_symlink, open_path_native, verify_safe_tree_windows
+    resolved = Path(target).resolve()
+    if resolved.suffix.lower() != ".ics" or is_reparse_or_symlink(resolved) or not resolved.is_file():
+        return False
+    if sys.platform == "win32":
+        verify_safe_tree_windows(resolved)
+        return bool(open_path_native(resolved, reveal=True))
+    if sys.platform != "darwin":
+        return bool(open_path_native(resolved, reveal=True))
+    argv = ["/usr/bin/open", "-R", str(resolved)]
+    _launch.capability = (tuple(argv), resolved)
+    _launch.calendar_export_mode = True
+    try:
+        check_launch(argv[0], argv)
+        result = subprocess.run(argv, timeout=10, check=False, capture_output=True)
+        return result.returncode == 0
+    except (OSError, PermissionError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        _launch.capability = None
+        _launch.calendar_export_mode = False
 
 BLOCKED_OPEN_SUFFIXES = frozenset({
     ".app", ".command", ".pkg", ".mpkg", ".dmg", ".exe", ".msi", ".bat", ".cmd",
@@ -501,7 +593,7 @@ def configure(wb):
             safe_cfg['type'] = 'disabled'
         if 'auto_upload' not in safe_cfg:
             safe_cfg['auto_upload'] = safe_cfg['type'] in ('folder', 'rclone')
-        return dict(cloud_runtime, config=safe_cfg, last_result=last_result, progress=progress, quick_connect=quick_connect.snapshot())
+        return dict(cloud_runtime, config=safe_cfg, active_provider=detect_active_cloud_provider(safe_cfg, private_root=wb.root.parent), last_result=last_result, progress=progress, quick_connect=quick_connect.snapshot())
 
     def start_cloud_sync(body):
         if body.get('consent') is not True:
@@ -685,8 +777,30 @@ def configure(wb):
                                 'activity_read','activity_priority','favorite_file','task_home_priority',
                                 'workspace_preferences','open_local_file','reveal_local_file','open_courses_folder',
                                 'preview_local_file','preview_item','read_text','reminders_preferences',
-                                'read_changes','semester_archive_preview','semester_archive_export','reveal_archive_export'}:
+                                'read_changes','semester_archive_preview','semester_archive_export','reveal_archive_export',
+                                'export_calendar_ics'}:
             raise ValueError('demo_external_capability_disabled')
+        if name == 'export_calendar_ics':
+            import settings
+            from calendar_export import export_ics_bytes
+            mode = str(body.get('mode') or 'both')
+            payload = export_ics_bytes(wb.overview(), mode=mode)
+            base_root = wb.root.parent if wb.root.name == 'data' else Path(settings.base_dir())
+            export_dir = base_root / 'exports'
+            export_dir.mkdir(parents=True, exist_ok=True)
+            out_path = export_dir / 'CampusKeep-日历.ics'
+            out_path.write_bytes(payload)
+            revealed = False
+            try:
+                revealed = bool(dispatch_calendar_reveal(out_path))
+            except Exception:
+                revealed = False
+            return {
+                'ok': True,
+                'path': str(out_path),
+                'display_path': 'exports/CampusKeep-日历.ics',
+                'revealed': revealed,
+            }
         if name == 'open_courses_folder':
             if set(body) != {'action'}:
                 raise ValueError('local_file_invalid_action')

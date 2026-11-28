@@ -148,9 +148,23 @@
     const el = $('#toast');
     if (!el) return;
     el.textContent = text;
+    // 确保 Toast 永远位于 Top Layer 最顶层，绝不被打开的 <dialog>::backdrop 模糊遮罩遮挡
+    if (typeof el.showPopover === 'function') {
+      try { el.hidePopover(); } catch {}
+      try { el.showPopover(); } catch {}
+    } else {
+      const openDialog = $('#modal')?.open ? $('#modal') : ($('#cmdk-dialog')?.open ? $('#cmdk-dialog') : null);
+      if (openDialog && el.parentElement !== openDialog) openDialog.appendChild(el);
+      else if (!openDialog && el.parentElement !== document.body) document.body.appendChild(el);
+    }
     el.classList.add('is-visible');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.classList.remove('is-visible'); }, 3600);
+    toastTimer = setTimeout(() => {
+      el.classList.remove('is-visible');
+      if (typeof el.hidePopover === 'function') {
+        setTimeout(() => { if (!el.classList.contains('is-visible')) { try { el.hidePopover(); } catch {} } }, 180);
+      }
+    }, 3600);
   }
 
   function ts(v) {
@@ -998,10 +1012,7 @@
       </div>
       <div class="due-card-right">
         <span class="countdown-badge ${cd.cls}">${E(cd.text)}</span>
-        <div class="row-actions">
-          ${info.bucket === 'overdue' ? `<button type="button" class="btn btn-xs btn-soft" data-complete="${E(t.key)}">标已处理</button>` : ''}
-          <button type="button" class="btn btn-xs btn-ghost" data-task="${E(t.key)}">详情</button>
-        </div>
+        ${info.bucket === 'overdue' ? `<div class="row-actions"><button type="button" class="btn btn-xs btn-soft" data-complete="${E(t.key)}">标已处理</button></div>` : ''}
       </div>
     </article>`;
   }
@@ -1087,6 +1098,13 @@
     const submitted = filtered
       .filter((x) => x.info.bucket === 'submitted')
       .sort((a, b) => (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0));
+    const graded = filtered
+      .filter((x) => x.t.kind !== 'manual' && (x.t.canvas_status?.state === 'graded' || x.t.canvas_status?.raw?.score != null || x.t.canvas_status?.raw?.grade != null))
+      .sort((a, b) => {
+        const aHas = a.t.canvas_status?.raw?.score != null ? 1 : 0;
+        const bHas = b.t.canvas_status?.raw?.score != null ? 1 : 0;
+        return bHas - aHas || (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0);
+      });
     const allSorted = [...upcoming, ...overdue, ...filtered.filter((x) => x.info.bucket === 'handled'), ...submitted];
 
     const totalAvailFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
@@ -1122,6 +1140,10 @@
       listHtml = submitted.length
         ? `<div class="stack-list">${submitted.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
         : '<div class="empty-card"><strong>暂无已提交记录</strong></div>';
+    } else if (dueTab === 'graded') {
+      listHtml = graded.length
+        ? `<div class="stack-list">${graded.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
+        : '<div class="empty-card"><strong>暂无已评分项目</strong></div>';
     } else {
       listHtml = allSorted.length
         ? `<div class="stack-list">${allSorted.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
@@ -1131,7 +1153,7 @@
     return {
       title: '待交',
       contextBadge: S?.demo_semester ? { text: '演示模式' } : null,
-      actionsHtml: `<button type="button" class="btn btn-soft" data-download-ics="both">导出 .ics</button><button type="button" class="btn btn-primary" data-new-task>+ 待办</button>`,
+      actionsHtml: `<button type="button" class="btn btn-primary" data-new-task>+ 待办</button>`,
       html: `
         ${renderStaleSyncBanner()}
         ${renderOnboardingBanner()}
@@ -1156,6 +1178,7 @@
             <div class="segmented" role="tablist" aria-label="作业分栏">
               <button type="button" data-due-tab="pending" class="${dueTab === 'pending' ? 'selected' : ''}">待交 <small>${upcoming.length + overdue.length}</small></button>
               <button type="button" data-due-tab="submitted" class="${dueTab === 'submitted' ? 'selected' : ''}">已提交 <small>${submitted.length}</small></button>
+              <button type="button" data-due-tab="graded" class="${dueTab === 'graded' ? 'selected' : ''}">已评分 <small>${graded.length}</small></button>
               <button type="button" data-due-tab="all" class="${dueTab === 'all' ? 'selected' : ''}">全部 <small>${allSorted.length}</small></button>
             </div>
             <div class="search-box">
@@ -1568,7 +1591,157 @@
     };
   }
 
-  // ==================== 页面 4：课程单页 ====================
+  // ==================== 页面 4：课程单页（作业 / 成绩 / 资料 / 动态） ====================
+  function fmtScoreNum(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n)) return '';
+    return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)));
+  }
+
+  function renderCourseGradesHtml(courseObj, cTasks) {
+    const official = cTasks.filter((x) => x.t.kind !== 'manual');
+    const scoredItems = [];
+    const groupsMap = new Map();
+
+    // 预填充来自 Canvas 官方 assignment_groups 的分数组成
+    for (const g of (courseObj.assignment_groups || [])) {
+      const gid = String(g.id ?? g.name ?? '');
+      if (!gid) continue;
+      groupsMap.set(gid, {
+        id: gid,
+        name: g.name || '未分组',
+        weight: typeof g.weight === 'number' ? g.weight : null,
+        items: [],
+        earned: 0,
+        possible: 0,
+      });
+    }
+
+    for (const { t, info } of official) {
+      const raw = t.canvas_status?.raw || {};
+      const asmt = t.assessment || {};
+      const pts = typeof asmt.points_possible === 'number' ? asmt.points_possible : null;
+      const hasScore = typeof raw.score === 'number' && Number.isFinite(raw.score);
+      const isGraded = t.canvas_status?.state === 'graded' || hasScore || raw.grade != null;
+      const omit = Boolean(asmt.omit_from_final_grade);
+      const gid = String(asmt.assignment_group_id ?? asmt.group_name ?? 'default');
+      if (!groupsMap.has(gid)) {
+        groupsMap.set(gid, {
+          id: gid,
+          name: asmt.group_name || '考核项目',
+          weight: typeof asmt.group_weight === 'number' ? asmt.group_weight : null,
+          items: [],
+          earned: 0,
+          possible: 0,
+        });
+      }
+      const grp = groupsMap.get(gid);
+      const entry = { t, info, raw, pts, hasScore, isGraded, omit };
+      grp.items.push(entry);
+      if (hasScore && !omit && pts !== null && pts > 0) {
+        grp.earned += raw.score;
+        grp.possible += pts;
+        scoredItems.push(entry);
+      } else if (hasScore) {
+        scoredItems.push(entry);
+      }
+    }
+
+    const groups = [...groupsMap.values()].filter((g) => g.items.length > 0 || (g.weight !== null && g.weight > 0));
+    const useWeights = Boolean(courseObj.weighted_groups || groups.some((g) => g.weight !== null && g.weight > 0));
+    let currentPct = null;
+    let totalWeightCovered = 0;
+    let totalEarned = 0;
+    let totalPossible = 0;
+
+    if (useWeights) {
+      let weightedSum = 0;
+      for (const g of groups) {
+        if (g.weight && g.weight > 0 && g.possible > 0) {
+          weightedSum += (g.earned / g.possible) * g.weight;
+          totalWeightCovered += g.weight;
+        }
+      }
+      if (totalWeightCovered > 0) currentPct = (weightedSum / totalWeightCovered) * 100;
+    }
+    for (const g of groups) {
+      totalEarned += g.earned;
+      totalPossible += g.possible;
+    }
+    if (currentPct === null && totalPossible > 0) {
+      currentPct = (totalEarned / totalPossible) * 100;
+    }
+
+    const gradedCount = official.filter((x) => x.t.canvas_status?.state === 'graded' || x.t.canvas_status?.raw?.score != null).length;
+    const summaryScoreLabel = currentPct !== null ? `${currentPct.toFixed(1)}%` : '—';
+
+    return `
+      <section class="summary-strip" aria-label="成绩概览">
+        <div class="stat-tile is-good">
+          <span>当前得分</span>
+          <strong>${E(summaryScoreLabel)}</strong>
+        </div>
+        <div class="stat-tile is-primary">
+          <span>已出分项目</span>
+          <strong>${scoredItems.length}/${official.length}</strong>
+        </div>
+        <div class="stat-tile">
+          <span>${useWeights && totalWeightCovered > 0 ? '已评权重覆盖' : '累计已评分'}</span>
+          <strong>${useWeights && totalWeightCovered > 0 ? `${fmtScoreNum(totalWeightCovered)}%` : (totalPossible > 0 ? `${fmtScoreNum(totalEarned)}/${fmtScoreNum(totalPossible)}` : `${gradedCount} 项`)}</strong>
+        </div>
+      </section>
+
+      ${groups.length ? `
+        <section class="section-card">
+          <div class="section-head">
+            <h2>分数组成</h2>
+          </div>
+          <div class="grade-group-list">
+            ${groups.map((g) => {
+              const gPct = g.possible > 0 ? Math.min(100, Math.round((g.earned / g.possible) * 100)) : 0;
+              const scoreText = g.possible > 0
+                ? `${fmtScoreNum(g.earned)} / ${fmtScoreNum(g.possible)} (${((g.earned / g.possible) * 100).toFixed(1)}%)`
+                : '待出分';
+              return `<div class="grade-group-bar-row">
+                <div class="grade-group-name">
+                  <strong>${E(g.name)}</strong>
+                  <small>${g.weight !== null && g.weight > 0 ? `权重 ${fmtScoreNum(g.weight)}% · ` : ''}${g.items.length} 项</small>
+                </div>
+                <div class="grade-bar-track"><div class="grade-bar-fill" data-progress-pct="${gPct}"></div></div>
+                <span class="grade-score-num">${E(scoreText)}</span>
+              </div>`;
+            }).join('')}
+          </div>
+        </section>
+      ` : ''}
+
+      ${groups.map((g) => g.items.length ? `
+        <section class="section-block">
+          <div class="section-head">
+            <div class="section-title-wrap">
+              <h2>${E(g.name)}</h2>
+              ${g.weight !== null && g.weight > 0 ? `<span class="pill">占比 ${fmtScoreNum(g.weight)}%</span>` : ''}
+            </div>
+            <span class="section-count">${g.items.length}</span>
+          </div>
+          <div class="stack-list">
+            ${g.items.map(({ t, info, raw, pts, hasScore, isGraded, omit }) => {
+              const scorePill = hasScore
+                ? `<span class="pill is-good">${E(fmtScoreNum(raw.score))}${pts !== null && pts > 0 ? ` / ${E(fmtScoreNum(pts))}` : ''}</span>`
+                : (raw.grade ? `<span class="pill is-good">${E(String(raw.grade))}</span>` : `<span class="pill ${info.pillCls}">${E(isGraded ? '已评 · 未公布分数' : info.pillText)}</span>`);
+              return `<button type="button" class="grade-item-row" data-task="${E(t.key)}">
+                <span class="grade-item-left">
+                  <strong>${E(t.title)}</strong>
+                  <small>${info.dueMs ? `Due ${fmtDate(info.dueMs)}` : '无截止日期'}${pts !== null && pts > 0 ? ` · 满分 ${fmtScoreNum(pts)}` : ''}${omit ? ' · 不计总评' : ''}</small>
+                </span>
+                <span class="grade-item-right">${scorePill}</span>
+              </button>`;
+            }).join('')}
+          </div>
+        </section>
+      ` : '').join('') || '<div class="empty-card"><strong>暂无评分项目</strong></div>'}
+    `;
+  }
+
   function renderCoursePage(r) {
     const cid = r.q.get('id') || '';
     const c = courses().find((x) => scopeOf(x) === cid) || courses()[0];
@@ -1585,11 +1758,14 @@
     const cPending = cTasks.filter((x) => x.info.bucket === 'upcoming' || x.info.bucket === 'overdue')
       .sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity));
     const cRest = cTasks.filter((x) => x.info.bucket !== 'upcoming' && x.info.bucket !== 'overdue');
+    const cGradedCount = cTasks.filter((x) => x.t.kind !== 'manual' && (x.t.canvas_status?.state === 'graded' || x.t.canvas_status?.raw?.score != null)).length;
     const cNews = activities().filter((n) => scopeOf(n) === sc);
     const cFilesCount = fileEntries().filter((f) => scopeOf(f) === sc).length;
 
     let bodyHtml = '';
-    if (subTab === 'files') {
+    if (subTab === 'grades') {
+      bodyHtml = renderCourseGradesHtml(c, cTasks);
+    } else if (subTab === 'files') {
       bodyHtml = renderTwoPaneFilesHtml(sc);
     } else if (subTab === 'news') {
       bodyHtml = cNews.length
@@ -1609,6 +1785,7 @@
       html: `
         <div class="segmented">
           <a href="#course?id=${E(encodeURIComponent(sc))}&tab=due" class="${subTab === 'due' ? 'selected' : ''}">作业 <small>${cPending.length}/${cTasks.length}</small></a>
+          <a href="#course?id=${E(encodeURIComponent(sc))}&tab=grades" class="${subTab === 'grades' ? 'selected' : ''}">成绩 <small>${cGradedCount}</small></a>
           <a href="#course?id=${E(encodeURIComponent(sc))}&tab=files" class="${subTab === 'files' ? 'selected' : ''}">资料 <small>${cFilesCount}</small></a>
           <a href="#course?id=${E(encodeURIComponent(sc))}&tab=news" class="${subTab === 'news' ? 'selected' : ''}">动态 <small>${cNews.length}</small></a>
         </div>
@@ -1671,7 +1848,7 @@
     const availFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
     const totalFiles = fileEntries().length;
 
-    const upd = S?.app_update || { current_version: appInfo.version || '6.8.2', policy: 'auto_check', status: 'idle', available: false, install_target: {} };
+    const upd = S?.app_update || { current_version: appInfo.version || '6.9.0', policy: 'auto_check', status: 'idle', available: false, install_target: {} };
     const updBusy = upd.status === 'checking' || upd.status === 'downloading' || upd.status === 'verifying' || upd.status === 'applying';
     const toneMap = courseToneMap();
     const TONE_LABELS = ['雾灰蓝', '鼠尾草青', '丁香紫', '暖茶金', '湖岸青', '森林绿', '靛蓝', '海盐青', '琥珀橘', '柔樱粉', '青柠橄榄', '炭墨灰'];
@@ -1717,7 +1894,7 @@
             <button type="button" class="btn btn-soft" data-open-course-manager>管理课程</button>
             <button type="button" class="btn btn-soft" id="open-canvas-setup">Canvas 凭据</button>
             <button type="button" class="btn btn-soft" id="trigger-manual-sync-modal">同步中心</button>
-            <button type="button" class="btn btn-soft" data-download-ics="both">导出 .ics</button>
+            <button type="button" class="btn btn-soft" data-download-ics="both">导出到系统日历</button>
           </div>
         </section>
       `;
@@ -1763,13 +1940,17 @@
 
             <div class="provider-card-grid">
               ${cloudCards.map((cc) => {
-                const isActive = cCfg.type === 'rclone' && String(cCfg.remote || '').toLowerCase().includes(cc.id === 'google_drive' ? 'drive' : cc.id);
+                const activeProv = cs.active_provider || '';
+                const isActive = cloudEnabled && (
+                  activeProv === cc.id
+                  || (!activeProv && cCfg.type === 'rclone' && String(cCfg.remote || '').toLowerCase().includes(cc.id === 'google_drive' ? 'drive' : cc.id))
+                );
                 return `<button type="button" class="provider-card is-clickable${isActive ? ' is-active' : ''}" data-quick-oauth="${cc.id}" ${qcBusy || cloudSaveBusy ? 'disabled' : ''}>
                   <span class="provider-card-copy">
                     <strong>${E(cc.name)}</strong>
                     <small>${E(cc.tags)}</small>
                   </span>
-                  <span class="pill">${isActive ? '已连' : '授权'}</span>
+                  <span class="pill ${isActive ? 'is-good' : ''}">${isActive ? '已授权' : '授权'}</span>
                 </button>`;
               }).join('')}
             </div>
@@ -1853,7 +2034,7 @@
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-sm btn-soft" id="open-courses-folder-for-ai-btn">本地课程目录</button>
-            <button type="button" class="btn btn-sm btn-primary" id="copy-ai-study-prompt-btn">复制开场提示词</button>
+            <button type="button" class="btn btn-sm btn-soft" id="copy-ai-study-prompt-btn">复制开场提示词</button>
           </div>
         </section>
       `;
@@ -1997,7 +2178,7 @@
           <div class="section-head"><h2>外观模式</h2></div>
           <div class="theme-cards">
             <button type="button" class="theme-card${themeChoice === 'light' ? ' selected' : ''}" data-set-theme="light"><strong>浅色</strong></button>
-            <button type="button" class="theme-card${themeChoice === 'dark' ? ' selected' : ''}" data-set-theme="dark"><strong>纯炭黑深色</strong></button>
+            <button type="button" class="theme-card${themeChoice === 'dark' ? ' selected' : ''}" data-set-theme="dark"><strong>深色</strong></button>
             <button type="button" class="theme-card${themeChoice === 'system' ? ' selected' : ''}" data-set-theme="system"><strong>跟随系统</strong></button>
           </div>
         </section>
@@ -2032,7 +2213,7 @@
         <section class="section-card" id="update-section">
           <div class="section-head">
             <h2>软件更新</h2>
-            <span class="pill ${upd.available ? 'is-warn' : 'is-good'}">v${E(upd.current_version || appInfo.version || '6.8.2')}</span>
+            <span class="pill ${upd.available ? 'is-warn' : 'is-good'}">v${E(upd.current_version || appInfo.version || '6.9.0')}</span>
           </div>
 
           <div class="option-grid-3">
@@ -2079,7 +2260,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.8.2'}` },
+      contextBadge: { text: `v${appInfo.version || '6.9.0'}` },
       html: `
         <div class="settings-layout">
           <nav class="settings-subnav" aria-label="设置分类">
@@ -2265,9 +2446,6 @@
                     </div>
                     ${nInfo.digest ? `<div class="news-digest">${E(nInfo.digest)}</div>` : ''}
                   </button>
-                  <div class="row-actions">
-                    <button type="button" class="btn btn-xs btn-soft" data-news="${E(n.key)}">阅读 →</button>
-                  </div>
                 </article>`;
               }).join('')}
             </div>
@@ -2711,14 +2889,13 @@
     }
   }
 
-  function downloadCalendar(mode = 'both') {
-    const link = document.createElement('a');
-    link.href = `/api/calendar.ics?mode=${encodeURIComponent(mode)}`;
-    link.download = 'campuskeep-calendar.ics';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    toast('已导出日历 .ics');
+  async function downloadCalendar(mode = 'both') {
+    try {
+      const res = await api({ action: 'export_calendar_ics', mode });
+      toast(res?.display_path ? `已导出至 ${res.display_path}，双击可导入系统日历` : '已导出至「下载」文件夹，双击可导入系统日历');
+    } catch (err) {
+      toast(`导出失败：${humanError(err)}`);
+    }
   }
 
   function markFormDirty() {

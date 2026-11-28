@@ -4,40 +4,27 @@
       <stop offset="0%" stop-color="#FFFFFF"/>
       <stop offset="100%" stop-color="#F1F2F6"/>
     </linearGradient>
-    <linearGradient id="front" x1="0.15" y1="0" x2="0.85" y2="1">
+    <linearGradient id="cap" x1="0.2" y1="0.05" x2="0.8" y2="0.95">
       <stop offset="0%" stop-color="#27272A"/>
       <stop offset="55%" stop-color="#141417"/>
       <stop offset="100%" stop-color="#09090B"/>
     </linearGradient>
-    <linearGradient id="mid" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#6B6E7B"/>
-      <stop offset="100%" stop-color="#3E404A"/>
-    </linearGradient>
-    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#BCBFCA"/>
-      <stop offset="100%" stop-color="#9498A6"/>
+    <linearGradient id="keep" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#4B4E58"/>
+      <stop offset="100%" stop-color="#26282E"/>
     </linearGradient>
     <clipPath id="squircle">
       <rect x="0" y="0" width="1024" height="1024" rx="228" ry="228"/>
     </clipPath>
-    <!-- 精确镂空蒙版：让每一层之间的呼吸白缝与书签切口直接透出统一底层瓷白渐变，零色差接缝 -->
-    <mask id="cut-back">
-      <rect width="1024" height="1024" fill="#FFFFFF"/>
-      <rect x="282" y="246" width="210" height="532" rx="92" fill="#000000"/>
-    </mask>
-    <mask id="cut-mid">
-      <rect width="1024" height="1024" fill="#FFFFFF"/>
-      <rect x="404" y="194" width="434" height="636" rx="112" fill="#000000"/>
-    </mask>
-    <mask id="cut-front">
-      <rect width="1024" height="1024" fill="#FFFFFF"/>
-      <path d="M562 204 L682 204 L682 414 C682 426 668 432 659 424 L622 390 L585 424 C576 432 562 426 562 414 Z" fill="#000000"/>
-    </mask>
   </defs>
   <g clip-path="url(#squircle)">
     <rect width="1024" height="1024" fill="url(#bg)"/>
-    <rect x="204" y="312" width="144" height="400" rx="72" fill="url(#back)" mask="url(#cut-back)"/>
-    <rect x="304" y="264" width="184" height="496" rx="92" fill="url(#mid)" mask="url(#cut-mid)"/>
-    <rect x="424" y="212" width="396" height="600" rx="102" fill="url(#front)" mask="url(#cut-front)"/>
+    <!-- 整体垂直光学居中 (y: 196..828, 中轴 512) -->
+    <!-- 上半：圆润极简几何学士帽棱顶（Campus） -->
+    <path d="M512 196 C528 196 544 200 558 208 L814 345 C846 362 846 408 814 425 L558 562 C530 577 494 577 466 562 L210 425 C178 408 178 362 210 345 L466 208 C480 200 496 196 512 196 Z"
+          fill="url(#cap)"/>
+    <!-- 下半：紧贴托举的极简归档底座（Keep） -->
+    <path d="M294 536 L456 623 C491 642 533 642 568 623 L730 536 C746 528 764 539 764 557 L764 638 C764 680 741 719 704 739 L562 815 C531 831 493 831 462 815 L320 739 C283 719 260 680 260 638 L260 557 C260 539 278 528 294 536 Z"
+          fill="url(#keep)"/>
   </g>
 </svg>

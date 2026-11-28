@@ -13,21 +13,23 @@ A free, open-source, local-first academic workspace for university students usin
 
 ## Key Features
 
-1. **Due Dates & Assignment Tracking**
-   - Consolidates upcoming Canvas deadlines, submission states, and linked course materials in one view, surfacing silent instructor due-date changes.
+1. **Due Dates, Assignment Tracking & Course Grades**
+   - Consolidates upcoming Canvas deadlines, submission states, and **graded items** in one view, surfacing silent instructor due-date changes.
+   - Built-in **Course Grades** tab pulls official Canvas assignment groups & weights to show your current weighted score and grade breakdown.
    - Strictly separates official Canvas submission status from your personal study progress — checking off a personal task never fakes an official submission.
 2. **Official Folder Library & Incremental Local Downloads**
    - Preserves the exact Canvas multi-level folder structure with fast filtering by course, folder, or category, and one-click local reveal/preview.
    - Automatically downloads missing course files incrementally by default without re-downloading existing files.
-3. **Key Activity Digest & Optional Built-In AI Summary / Translation**
-   - Distills course announcements and assignment updates; optionally connect any OpenAI-compatible model (OpenAI / DeepSeek / Gemini / OpenRouter) or local Ollama (no key required) with 3 content modes (**Summary + Translation**, **Summary Only**, **Translation Only**) and 4 trigger policies (single manual / batch manual / auto announcements / auto all).
+3. **Key Activity Digest & Built-In AI Summary / Translation (OAuth Supported)**
+   - Distills course announcements and assignment updates; supports **one-click OAuth sign-in for ChatGPT, OpenRouter, xAI Grok, MiniMax, and Qwen**, plus any OpenAI-compatible API or local Ollama.
+   - 3 content modes (**Summary + Translation**, **Summary Only**, **Translation Only**) and 4 trigger policies (single manual / batch manual / auto announcements / auto all).
 4. **4 AI-Ready Cloud Drives (One-Click Sign-In) & Major External AI Tools**
-   - **No desktop sync app or command line — authorize once, sync silently on schedule**: One-click sign-in for **Google Drive**, **OneDrive**, **Dropbox**, and **Box**, with one-click disable anytime.
-   - Direct connector shortcuts for **ChatGPT, Claude, Gemini, NotebookLM, Perplexity, Grok, and Notion AI**, plus one-click local folder reveal for **WorkBuddy / Claude Desktop / Cursor / Obsidian** (no cloud required).
-5. **Auto-Sync, In-App One-Click Updates & Refined Visuals**
-   - Defaults to **On Launch + Every 2 Hours** (customizable to 30 / 60 / 120 / 240 min, On Launch, or Manual), plus offline semester archives and `.ics` calendar export.
-   - **Non-intrusive In-App Updates**: Choose between *Auto-Check & Notify (Recommended)*, *Auto-Download & Prompt to Restart*, or *Manual Check Only*, verified with SHA-256 + code signature and automatic rollback.
-   - **True Neutral Obsidian Dark Mode & Customizable Calm Course Colors** — zero harsh warning-red defaults, all settings preserved across upgrades.
+   - One-click sign-in for **Google Drive**, **OneDrive**, **Dropbox**, and **Box**, with clear authorization status and one-click disable anytime.
+   - Direct connector shortcuts for **ChatGPT, Claude, Gemini, NotebookLM, Perplexity, Grok, and Notion AI**, plus one-click local folder reveal for **WorkBuddy / Claude Desktop / Cursor / Obsidian**.
+5. **Auto-Sync, In-App One-Click Updates & Minimalist Design**
+   - Defaults to **On Launch + Every 2 Hours** (customizable), plus offline semester archives and native `.ics` calendar export with automatic file reveal.
+   - **Non-intrusive In-App Updates**: Choose between *Auto-Check & Notify*, *Auto-Download & Prompt to Restart*, or *Manual Check Only*, verified with SHA-256 + code signature and automatic rollback.
+   - **Light / Dark / System** appearance with **12 calm preset colors + custom color picker** for every course.
 
 ---
 

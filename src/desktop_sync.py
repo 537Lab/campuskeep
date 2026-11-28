@@ -245,6 +245,11 @@ class DesktopSync:
                                 )
                         if replay._apply_version(store, entry, payload, key, head, identity) == 'superseded':
                             raise ValueError('source_observation_superseded')
+                    for batch in batches:
+                        groups = batch.get('assignment_groups')
+                        if isinstance(groups, list) and groups:
+                            scope = 'course_' + str(batch['course']['id'])
+                            store.ingest(scope, 'assignment_groups', groups, run_id, complete=True, observed_at=now(), commit=False)
                     if provenance is not None:
                         store.db.execute('CREATE TABLE IF NOT EXISTS rc2_source_evidence(run TEXT,scope TEXT,body TEXT,PRIMARY KEY(run,scope))')
                         for batch in batches:
@@ -369,6 +374,11 @@ class DesktopSync:
                         batch[family] = client.list(endpoint(cid, family))
                         observations[(cid, family)] = client.last_pages[-1]['observed_at']
                         result['pages'][family]['complete'] = True
+                    # 顺带拉取该课程评分分组与权重（如作业/期中/期末占比），失败不影响主流程
+                    try:
+                        batch['assignment_groups'] = client.list(f'/api/v1/courses/{cid}/assignment_groups?per_page=50')
+                    except Exception:
+                        batch['assignment_groups'] = []
                     result['status'] = 'collected'
                     batches.append(batch)
                 except Exception as error:

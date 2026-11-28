@@ -190,6 +190,22 @@ class V68UpgradesTest(unittest.TestCase):
             sv = str(bad).strip()
             self.assertFalse(sv in valid_idx or bool(re.fullmatch(r"#[0-9a-fA-F]{6}", sv)))
 
+    def test_detect_active_cloud_provider_parses_rclone_conf(self):
+        from rc_runtime import detect_active_cloud_provider
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "rclone.conf"
+            conf.write_text("[cityu]\ntype = drive\nscope = drive.file\n\n[od]\ntype = onedrive\n", encoding="utf-8")
+            self.assertEqual(
+                detect_active_cloud_provider({"type": "rclone", "remote": "cityu:CityU-Study-Library", "rclone_config": str(conf)}),
+                "google_drive",
+            )
+            self.assertEqual(
+                detect_active_cloud_provider({"type": "rclone", "remote": "od:CampusKeep", "rclone_config": str(conf)}),
+                "onedrive",
+            )
+            self.assertEqual(detect_active_cloud_provider({"type": "disabled", "remote": "cityu:X", "rclone_config": str(conf)}), "")
+
 
 if __name__ == "__main__":
     unittest.main()

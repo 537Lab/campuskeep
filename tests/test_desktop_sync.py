@@ -88,6 +88,8 @@ class DesktopFlows(unittest.TestCase):
                          'description': '<p>Read and submit a PDF.</p>', 'due_at': '2026-10-25T12:00:00Z'}]
                 if revision[0]: rows.append(dict(rows[0], id=2, name='New assignment'))
                 return rows
+            if '/assignment_groups?' in url:
+                return [{'id': 100 + cid, 'name': 'Assignments', 'group_weight': 100.0, 'position': 1}]
             return [{'id': 10, 'course_id': cid, 'title': 'Notice', 'message': '<p>Read this.</p>',
                      'posted_at': '2026-10-21T12:00:00Z'}]
         class Response:
@@ -117,7 +119,7 @@ class DesktopFlows(unittest.TestCase):
                     release.set(); self.sync.thread.join(10)
                 else: self.sync.run('live', [88,89], client=client)
             self.assertEqual(self.sync.state()['status'], 'success')
-            self.assertEqual(self.sync.state()['requests'], 7)
+            self.assertEqual(self.sync.state()['requests'], 9)
         run()
         key = 'course_88/assignments/1'
         self.wb.action({'action': 'task', 'key': key, 'patch': {'status': 'doing', 'note': 'Keep my note', 'personal_due': 1793000000}})

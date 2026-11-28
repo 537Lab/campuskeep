@@ -70,10 +70,10 @@ html[data-theme="dark"] {
   --ck-line: rgba(255, 255, 255, 0.08);
   --ck-line-strong: rgba(255, 255, 255, 0.16);
 
-  --ck-primary: #FAFAFA;
-  --ck-primary-hover: #E4E4E7;
-  --ck-primary-soft: rgba(255, 255, 255, 0.10);
-  --ck-on-primary: #111113;
+  --ck-primary: #3B82F6;
+  --ck-primary-hover: #2563EB;
+  --ck-primary-soft: rgba(59, 130, 246, 0.14);
+  --ck-on-primary: #FFFFFF;
 
   --ck-plan: #C4B5FD;
   --ck-plan-soft: rgba(196, 181, 253, 0.12);
@@ -1191,20 +1191,26 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
 
 .toast {
   position: fixed;
-  bottom: 20px;
+  inset: auto;
+  margin: 0;
+  bottom: 24px;
   left: 50%;
   transform: translate(-50%, 16px);
   opacity: 0;
   pointer-events: none;
-  z-index: 90;
-  padding: 9px 16px;
+  z-index: 9999;
+  padding: 10px 18px;
   border-radius: var(--ck-radius-pill);
-  background: var(--ck-ink);
-  color: var(--ck-canvas-bg);
+  border: 1px solid var(--ck-line-strong);
+  background: var(--ck-card-bg);
+  color: var(--ck-ink);
   font-size: 13px;
   font-weight: 600;
   box-shadow: var(--ck-shadow-lg);
   transition: opacity 160ms ease, transform 160ms ease;
+}
+.toast:popover-open {
+  display: block;
 }
 .toast.is-visible { opacity: 1; transform: translate(-50%, 0); }
 
@@ -1247,8 +1253,8 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   color: var(--ck-ink);
 }
 .settings-subnav-item.active {
-  background: var(--ck-primary);
-  color: var(--ck-on-primary);
+  background: var(--ck-subtle-hover);
+  color: var(--ck-ink);
   font-weight: 600;
 }
 .settings-subnav-dot {
@@ -1448,6 +1454,52 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   font-weight: 700;
   letter-spacing: 0.08em;
 }
+
+/* ==================== Course Grades & Breakdown ==================== */
+.grade-group-list { display: flex; flex-direction: column; gap: 10px; }
+.grade-group-bar-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(100px, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--ck-radius-sm);
+  background: var(--ck-subtle-bg);
+}
+.grade-group-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.grade-group-name strong { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grade-group-name small { font-size: 12px; color: var(--ck-muted); }
+.grade-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ck-line);
+  overflow: hidden;
+}
+.grade-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ck-emerald);
+}
+.grade-score-num { font-size: 14px; font-weight: 700; color: var(--ck-ink); white-space: nowrap; }
+.grade-item-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 15px;
+  border-radius: var(--ck-radius-sm);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-card-bg);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.grade-item-row:hover { border-color: var(--ck-line-strong); background: var(--ck-subtle-bg); }
+.grade-item-left { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.grade-item-left strong { font-size: 14px; font-weight: 600; color: var(--ck-ink); }
+.grade-item-left small { font-size: 12px; color: var(--ck-muted); }
+.grade-item-right { display: flex; align-items: center; gap: 8px; flex: none; }
 
 /* ==================== Responsive (420px Mobile / Narrow Window) ==================== */
 @media (max-width: 900px) {
