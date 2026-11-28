@@ -18,6 +18,9 @@
   let fileFolderKey = '';
   let fileOnlyAvail = false;
   let expandedFolders = new Set(); // 默认折叠所有子目录
+  let fileCountMode = (() => { try { return localStorage.getItem('ck_file_count_mode') === 'raw' ? 'raw' : 'grouped'; } catch { return 'grouped'; } })(); // 'grouped' | 'raw'
+  let bulkNoticeExpanded = false; // 批量数据集归并说明默认日常收起
+  let fileStatsCache = { entriesRef: null, foldersRef: null, model: null };
 
   // 动态页状态
   let newsFilter = 'key'; // 'key' | 'all' | 'unread'
@@ -579,12 +582,201 @@
     return 'other';
   }
 
+  const BULK_DATA_EXTS = new Set([
+    'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'tif', 'tiff', 'svg', 'ico',
+    'npy', 'npz', 'mat', 'pt', 'pth', 'ckpt', 'onnx', 'bin', 'dat', 'h5', 'hdf5', 'pkl', 'pickle', 'parquet', 'feather', 'tfrecord',
+    'csv', 'tsv', 'json', 'jsonl', 'xml', 'txt', 'log',
+    'wav', 'mp3', 'flac', 'ogg', 'pcm', 'obj', 'ply', 'pcd',
+  ]);
+
+  function isBulkDatasetDir(directEntries) {
+    const n = directEntries.length;
+    if (n >= 50) return true;
+    if (n >= 25) {
+      let dataLike = 0;
+      for (const f of directEntries) {
+        const ext = String(f.name || f.filename || '').split('.').pop().toLowerCase();
+        if (BULK_DATA_EXTS.has(ext)) dataLike += 1;
+      }
+      if (dataLike / n >= 0.8) return true;
+    }
+    return false;
+  }
+
+  function getFileStatsModel() {
+    const entries = fileEntries();
+    const folders = fileFolders();
+    if (fileStatsCache.entriesRef === entries && fileStatsCache.foldersRef === folders && fileStatsCache.model) {
+      return fileStatsCache.model;
+    }
+    const folderByKey = new Map();
+    for (const fd of folders) folderByKey.set(fd.key, fd);
+
+    const directByFolder = new Map();
+    for (const f of entries) {
+      if (!f.folder_key) continue;
+      let list = directByFolder.get(f.folder_key);
+      if (!list) {
+        list = [];
+        directByFolder.set(f.folder_key, list);
+      }
+      list.push(f);
+    }
+
+    function buildShortPath(fk) {
+      const names = [];
+      const seen = new Set();
+      let cur = folderByKey.get(fk);
+      while (cur && !seen.has(cur.key)) {
+        seen.add(cur.key);
+        const isShell = !cur.parent_key && /^(course files|课程文件)$/i.test(String(cur.name || '').trim());
+        if (!isShell && cur.name) names.unshift(cur.name);
+        cur = cur.parent_key ? folderByKey.get(cur.parent_key) : null;
+      }
+      if (names.length <= 2) return names.join(' / ') || '批量目录';
+      return `${names[0]} / … / ${names[names.length - 2]} / ${names[names.length - 1]}`;
+    }
+
+    const bulkMap = new Map();
+    const bulkList = [];
+    for (const [fk, list] of directByFolder.entries()) {
+      if (!isBulkDatasetDir(list)) continue;
+      const fd = folderByKey.get(fk);
+      const sc = fd?.scope || scopeOf(list[0]) || '';
+      const avail = list.filter((f) => f.status === 'AVAILABLE').length;
+      const info = {
+        key: fk,
+        scope: sc,
+        courseCode: courseCode({ scope: sc }),
+        name: fd?.name || '批量数据目录',
+        shortPath: buildShortPath(fk),
+        rawCount: list.length,
+        availCount: avail,
+        allAvail: avail === list.length,
+      };
+      bulkMap.set(fk, info);
+      bulkList.push(info);
+    }
+    bulkList.sort((a, b) => b.rawCount - a.rawCount || a.shortPath.localeCompare(b.shortPath, 'zh-Hans-CN'));
+    const model = { bulkMap, bulkList };
+    fileStatsCache = { entriesRef: entries, foldersRef: folders, model };
+    return model;
+  }
+
+  function summarizeFileEntries(subset) {
+    const { bulkMap } = getFileStatsModel();
+    let rawTotal = 0;
+    let rawAvail = 0;
+    let groupedRegularTotal = 0;
+    let groupedRegularAvail = 0;
+    const bulkSeen = new Map(); // fk -> { total, avail }
+
+    for (const f of subset) {
+      rawTotal += 1;
+      const isAvail = f.status === 'AVAILABLE';
+      if (isAvail) rawAvail += 1;
+      if (f.folder_key && bulkMap.has(f.folder_key)) {
+        let rec = bulkSeen.get(f.folder_key);
+        if (!rec) {
+          rec = { total: 0, avail: 0, info: bulkMap.get(f.folder_key) };
+          bulkSeen.set(f.folder_key, rec);
+        }
+        rec.total += 1;
+        if (isAvail) rec.avail += 1;
+      } else {
+        groupedRegularTotal += 1;
+        if (isAvail) groupedRegularAvail += 1;
+      }
+    }
+
+    let bulkAvailGroups = 0;
+    let bulkRawTotal = 0;
+    const bulkGroups = [];
+    for (const rec of bulkSeen.values()) {
+      bulkRawTotal += rec.total;
+      if (rec.avail === rec.total && rec.total > 0) bulkAvailGroups += 1;
+      bulkGroups.push({ ...rec.info, subsetTotal: rec.total, subsetAvail: rec.avail });
+    }
+    bulkGroups.sort((a, b) => b.rawCount - a.rawCount || a.shortPath.localeCompare(b.shortPath, 'zh-Hans-CN'));
+
+    const groupedTotal = groupedRegularTotal + bulkSeen.size;
+    const groupedAvail = groupedRegularAvail + bulkAvailGroups;
+    const useRaw = fileCountMode === 'raw';
+    return {
+      rawTotal,
+      rawAvail,
+      groupedTotal,
+      groupedAvail,
+      displayTotal: useRaw ? rawTotal : groupedTotal,
+      displayAvail: useRaw ? rawAvail : groupedAvail,
+      bulkCount: bulkSeen.size,
+      bulkRawTotal,
+      bulkGroups,
+    };
+  }
+
+  function renderBulkCountNoticeHtml(scopeFilter = '', overrideScope = null) {
+    const subset = fileEntries().filter((f) => !scopeFilter || scopeOf(f) === scopeFilter);
+    const sum = summarizeFileEntries(subset);
+    if (!sum.bulkCount) return '';
+    const isGrouped = fileCountMode !== 'raw';
+    const summaryLine = isGrouped
+      ? `已将 <strong>${sum.bulkCount} 组</strong>批量数据（共 ${sum.bulkRawTotal.toLocaleString()} 份文件）各计为 1 项`
+      : `当前按原始文件数统计（含 ${sum.bulkCount} 组批量数据，共 ${sum.bulkRawTotal.toLocaleString()} 份）`;
+
+    return `
+      <div class="bulk-count-notice${bulkNoticeExpanded ? ' is-open' : ''}">
+        <div class="bulk-count-bar">
+          <span class="bulk-count-summary">
+            <span class="bulk-count-dot" aria-hidden="true"></span>
+            <span>${summaryLine}</span>
+          </span>
+          <button type="button" class="bulk-count-toggle" data-toggle-bulk-notice>
+            ${bulkNoticeExpanded ? '收起 ▴' : '说明与切换 ▾'}
+          </button>
+        </div>
+        ${bulkNoticeExpanded ? `
+          <div class="bulk-count-body">
+            <p class="bulk-count-desc">课程作业常包含数据集、图片库或特征文件包（单目录 ≥50 份文件，或 ≥25 份同类数据/图片）。为避免碎片文件冲淡真实课件统计，系统默认将每组批量目录在计数中合并为 <strong>1 项</strong>；所有原文件均原样保留在本机，点击下方目录即可直接浏览全部原文件。</p>
+            <div class="bulk-group-chips">
+              ${sum.bulkGroups.map((g) => `
+                <button type="button" class="bulk-group-chip" data-jump-bulk-folder="${E(g.key)}" data-jump-bulk-scope="${E(overrideScope === null ? g.scope : '')}" title="点击直达 ${E(g.shortPath)}">
+                  <strong>${E(g.courseCode)}</strong>
+                  <span>${E(g.shortPath)}</span>
+                  <small>${g.rawCount.toLocaleString()} 份</small>
+                </button>
+              `).join('')}
+            </div>
+            <div class="bulk-mode-row">
+              <span class="bulk-mode-label">统计口径</span>
+              <div class="bulk-mode-switch">
+                <button type="button" class="bulk-mode-btn${isGrouped ? ' active' : ''}" data-file-count-mode="grouped">${isGrouped ? '✓ ' : ''}按组归并 (${sum.groupedTotal.toLocaleString()})</button>
+                <button type="button" class="bulk-mode-btn${!isGrouped ? ' active' : ''}" data-file-count-mode="raw">${!isGrouped ? '✓ ' : ''}原始文件数 (${sum.rawTotal.toLocaleString()})</button>
+              </div>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }
+
   function buildFolderTree(scope) {
     const allFolders = fileFolders().filter((fd) => !scope || fd.scope === scope);
     const entries = fileEntries().filter((f) => !scope || scopeOf(f) === scope);
+    const { bulkMap } = getFileStatsModel();
     const byKey = new Map();
     for (const fd of allFolders) {
-      byKey.set(fd.key, { ...fd, children: [], directCount: 0, totalCount: 0 });
+      byKey.set(fd.key, {
+        ...fd,
+        children: [],
+        directCount: 0,
+        totalCount: 0,
+        groupedDirectCount: 0,
+        groupedTotalCount: 0,
+        displayCount: 0,
+        isBulk: bulkMap.has(fd.key),
+        bulkGroupCount: 0,
+      });
     }
     for (const f of entries) {
       const node = byKey.get(f.folder_key);
@@ -592,6 +784,7 @@
     }
     const roots = [];
     for (const node of byKey.values()) {
+      node.groupedDirectCount = node.isBulk && node.directCount > 0 ? 1 : node.directCount;
       if (node.parent_key && byKey.has(node.parent_key)) {
         byKey.get(node.parent_key).children.push(node);
       } else {
@@ -600,10 +793,20 @@
     }
     function calc(node) {
       node.children.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
-      let total = node.directCount;
-      for (const ch of node.children) total += calc(ch);
-      node.totalCount = total;
-      return total;
+      let rawTotal = node.directCount;
+      let grpTotal = node.groupedDirectCount;
+      let bulkCnt = node.isBulk && node.directCount > 0 ? 1 : 0;
+      for (const ch of node.children) {
+        calc(ch);
+        rawTotal += ch.totalCount;
+        grpTotal += ch.groupedTotalCount;
+        bulkCnt += ch.bulkGroupCount;
+      }
+      node.totalCount = rawTotal;
+      node.groupedTotalCount = grpTotal;
+      node.bulkGroupCount = bulkCnt;
+      node.displayCount = fileCountMode === 'raw' ? rawTotal : grpTotal;
+      return rawTotal;
     }
     roots.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
     roots.forEach(calc);
@@ -615,7 +818,19 @@
       const isShell = depth === 0 && /^(course files|课程文件)$/i.test(String(node.name || '').trim()) && node.children.length > 0;
       if (isShell) {
         if (node.directCount > 0) {
-          flat.push({ key: node.key, name: '根目录文件', depth: 0, count: node.directCount, scope: node.scope, parentKey: '', hasChildren: false, leafOnly: true });
+          flat.push({
+            key: node.key,
+            name: '根目录文件',
+            depth: 0,
+            count: fileCountMode === 'raw' ? node.directCount : node.groupedDirectCount,
+            rawCount: node.directCount,
+            isBulk: node.isBulk,
+            bulkGroupCount: node.isBulk ? 1 : 0,
+            scope: node.scope,
+            parentKey: '',
+            hasChildren: false,
+            leafOnly: true,
+          });
         }
         node.children.forEach((ch) => walk(ch, 0, ''));
         return;
@@ -625,7 +840,10 @@
         key: node.key,
         name: node.name || '未命名文件夹',
         depth: Math.min(depth, 3),
-        count: node.totalCount,
+        count: node.displayCount,
+        rawCount: node.totalCount,
+        isBulk: node.isBulk,
+        bulkGroupCount: node.bulkGroupCount,
         scope: node.scope,
         parentKey: parentKey || '',
         hasChildren: visibleChildren.length > 0,
@@ -1192,8 +1410,9 @@
       });
     const allSorted = [...upcoming, ...overdue, ...filtered.filter((x) => x.info.bucket === 'handled'), ...submitted];
 
-    const totalAvailFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
-    const totalFiles = fileEntries().length;
+    const fileSum = summarizeFileEntries(fileEntries());
+    const totalAvailFiles = fileSum.displayAvail;
+    const totalFiles = fileSum.displayTotal;
 
     let listHtml = '';
     if (dueTab === 'pending') {
@@ -1252,8 +1471,11 @@
             <span>已过截止未交</span>
             <strong>${overdue.length}</strong>
           </button>
-          <button type="button" class="stat-tile is-good" data-go="files">
-            <span>本地课件</span>
+          <button type="button" class="stat-tile is-good" data-go="files" title="${fileCountMode !== 'raw' && fileSum.bulkCount ? `已将 ${fileSum.bulkCount} 组批量数据各计为 1 项（原 ${fileSum.rawAvail}/${fileSum.rawTotal} 份）` : ''}">
+            <span class="stat-tile-head">
+              <span>本地课件</span>
+              ${fileCountMode !== 'raw' && fileSum.bulkCount ? `<small class="stat-tile-note">含 ${fileSum.bulkCount} 组数据 · 原 ${fileSum.rawTotal.toLocaleString()} 份</small>` : ''}
+            </span>
             <strong>${totalAvailFiles}/${totalFiles}</strong>
           </button>
         </section>
@@ -1401,11 +1623,12 @@
     const q = fileSearch.trim();
     const isSearchOrCategory = Boolean(q || fileCategory !== 'all');
 
+    const scopedSum = summarizeFileEntries(scoped);
     const catCounts = {
-      all: scoped.length,
-      lectures: scoped.filter((f) => classifyFileCategory(f) === 'lectures').length,
-      assignments: scoped.filter((f) => classifyFileCategory(f) === 'assignments').length,
-      exams: scoped.filter((f) => classifyFileCategory(f) === 'exams').length,
+      all: scopedSum.displayTotal,
+      lectures: summarizeFileEntries(scoped.filter((f) => classifyFileCategory(f) === 'lectures')).displayTotal,
+      assignments: summarizeFileEntries(scoped.filter((f) => classifyFileCategory(f) === 'assignments')).displayTotal,
+      exams: summarizeFileEntries(scoped.filter((f) => classifyFileCategory(f) === 'exams')).displayTotal,
     };
     const categories = [
       ['all', '按官方目录浏览', catCounts.all],
@@ -1421,11 +1644,15 @@
 
     if (isSearchOrCategory) {
       const catLabel = categories.find((c) => c[0] === fileCategory)?.[1] || '搜索结果';
+      const rowsSum = summarizeFileEntries(rows);
+      const rowsCountText = fileCountMode !== 'raw' && rowsSum.bulkCount
+        ? `${rowsSum.displayTotal} 项（含 ${rowsSum.bulkCount} 组数据，共 ${rows.length.toLocaleString()} 份）`
+        : `${rows.length.toLocaleString()} 份`;
       mainHeaderHtml = `
         <div class="files-breadcrumb">
           <button type="button" class="crumb-btn" id="reset-file-browse">← 返回目录</button>
           <span class="crumb-sep">/</span>
-          <span class="crumb-btn is-current">${E(q ? `搜索「${q}」` : catLabel)} · ${rows.length} 份</span>
+          <span class="crumb-btn is-current">${E(q ? `搜索「${q}」` : catLabel)} · ${rowsCountText}</span>
         </div>
       `;
       mainBodyHtml = rows.length
@@ -1440,16 +1667,17 @@
               const sc = scopeOf(c);
               const tone = toneFor(c);
               const cFiles = fileEntries().filter((f) => scopeOf(f) === sc);
-              const avail = cFiles.filter((f) => f.status === 'AVAILABLE').length;
+              const cSum = summarizeFileEntries(cFiles);
               const cTree = buildFolderTree(sc);
               const dirCount = cTree.flat.length;
+              const bulkHint = fileCountMode !== 'raw' && cSum.bulkCount ? ` · 含 ${cSum.bulkCount} 组数据（原 ${cSum.rawTotal.toLocaleString()} 份）` : '';
               return `<button type="button" class="course-folder-card" data-tone="${tone}" data-file-course="${E(sc)}">
                 <div class="course-folder-head">
                   <span class="course-badge" data-tone="${tone}">${E(courseCode(c))}</span>
-                  <span class="pill is-good">${avail}/${cFiles.length} 本机</span>
+                  <span class="pill is-good">${cSum.displayAvail}/${cSum.displayTotal} 本机</span>
                 </div>
                 <div class="course-folder-title">${E(courseFullTitle(c))}</div>
-                <div class="course-folder-meta">${dirCount} 个官方文件夹 · 点击进入浏览</div>
+                <div class="course-folder-meta">${dirCount} 个官方文件夹${bulkHint}</div>
               </button>`;
             }).join('')}
           </div>`
@@ -1458,6 +1686,7 @@
       // 已选定课程：严格按官方 Canvas 目录逐层展示当前层子文件夹 + 当前层直接文件
       const { subFolders, directFiles, parentKey } = directDirectoryContent(scope, fileFolderKey, tree);
       const crumbs = fileFolderKey ? folderBreadcrumb(fileFolderKey, tree.byKey) : [];
+      const curNode = fileFolderKey ? tree.byKey.get(fileFolderKey) : null;
       const curScopeFiles = fileFolderKey
         ? scoped.filter((f) => descendantFolderKeys(fileFolderKey, tree.byKey).has(f.folder_key))
         : scoped;
@@ -1472,29 +1701,38 @@
             <button type="button" class="crumb-btn${idx === crumbs.length - 1 ? ' is-current' : ''}" data-file-folder="${E(node.key)}">${E(node.name)}</button>
           `).join('')}
           ${fileFolderKey ? `<button type="button" class="btn btn-xs btn-ghost" data-file-folder="${E(parentKey)}">↑ 上一级</button>` : ''}
+          ${curNode?.isBulk ? `<span class="folder-bulk-tag">批量数据组 · 含 ${curNode.directCount.toLocaleString()} 份原文件${fileCountMode !== 'raw' ? '（统计计 1 项）' : ''}</span>` : ''}
         </div>
       `;
 
       const foldersHtml = subFolders.length
         ? `<div class="section-block">
             <div class="folder-grid">
-              ${subFolders.map((sub) => `
-                <button type="button" class="folder-card" data-file-folder="${E(sub.key)}" title="${E(sub.name)}">
+              ${subFolders.map((sub) => {
+                const subMeta = sub.isBulk
+                  ? `含 ${sub.totalCount.toLocaleString()} 份文件${fileCountMode !== 'raw' ? ' · 统计计 1 项' : ''}`
+                  : (fileCountMode !== 'raw' && sub.bulkGroupCount > 0
+                    ? `${sub.displayCount} 项（含 ${sub.bulkGroupCount} 组数据，共 ${sub.totalCount.toLocaleString()} 份）${sub.children?.length ? ` · ${sub.children.length} 个子目录` : ''}`
+                    : `${sub.displayCount} 份文件${sub.children?.length ? ` · ${sub.children.length} 个子目录` : ''}`);
+                return `
+                <button type="button" class="folder-card${sub.isBulk ? ' is-bulk-folder' : ''}" data-file-folder="${E(sub.key)}" title="${E(sub.name)}">
                   <span class="folder-card-left">
                     <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
                     <span class="folder-card-copy">
                       <strong>${E(sub.name)}</strong>
-                      <small>${sub.totalCount} 份文件${sub.children?.length ? ` · ${sub.children.length} 个子目录` : ''}</small>
+                      <small>${subMeta}</small>
                     </span>
                   </span>
+                  ${sub.isBulk ? `<span class="folder-bulk-tag">数据组</span>` : ''}
                 </button>
-              `).join('')}
+              `;
+              }).join('')}
             </div>
           </div>`
         : '';
 
       const filesHtml = directFiles.length
-        ? `<div class="files-list">${directFiles.slice(0, 200).map(renderFileRowHtml).join('')}</div>`
+        ? `<div class="files-list">${directFiles.slice(0, 200).map(renderFileRowHtml).join('')}</div>${directFiles.length > 200 ? `<p class="meta">当前目录共 ${directFiles.length.toLocaleString()} 份文件，已展示前 200 份；可在上方搜索框快速定位单个文件。</p>` : ''}`
         : '';
 
       mainBodyHtml = (foldersHtml || filesHtml)
@@ -1504,6 +1742,7 @@
 
     return `
       ${dlRunning ? `<div class="notice-banner is-plan"><span>${E(fd.message || '正在下载课件…')}</span></div>` : ''}
+      ${renderBulkCountNoticeHtml(scope, overrideScope)}
       <div class="files-layout">
         <aside class="folder-pane" aria-label="官方目录与快捷筛选">
           <div>
@@ -1523,7 +1762,7 @@
             <div class="folder-list">
               <button type="button" class="folder-item${!fileFolderKey && fileCategory === 'all' ? ' active' : ''}" data-file-folder="">
                 <span class="folder-item-label"><span>${scope ? courseCode({ scope }) + ' 根目录' : '全部课程'}</span></span>
-                <small>${scoped.length}</small>
+                <small>${scopedSum.displayTotal}</small>
               </button>
               ${(() => {
                 if (scope) {
@@ -1541,23 +1780,27 @@
                   };
                   return tree.flat.filter(isVisible).slice(0, 120).map((fdItem) => {
                     const isOpen = expandedFolders.has(fdItem.key);
+                    const countLabel = (fdItem.isBulk && fileCountMode !== 'raw') ? '1 组' : String(fdItem.count);
+                    const tip = fdItem.isBulk
+                      ? `${fdItem.name}（批量数据组 · 含 ${fdItem.rawCount.toLocaleString()} 份文件${fileCountMode !== 'raw' ? '，统计计 1 项' : ''}）`
+                      : fdItem.name;
                     return `<div class="folder-tree-row depth-${fdItem.depth}">
                       ${fdItem.hasChildren
                         ? `<button type="button" class="folder-twist" data-toggle-folder="${E(fdItem.key)}" aria-label="${isOpen ? '收起' : '展开'}">${isOpen ? '▾' : '▸'}</button>`
                         : '<span class="folder-twist-spacer"></span>'}
-                      <button type="button" class="folder-item${fileFolderKey === fdItem.key ? ' active' : ''}" data-file-folder="${E(fdItem.key)}" title="${E(fdItem.name)}">
+                      <button type="button" class="folder-item${fileFolderKey === fdItem.key ? ' active' : ''}" data-file-folder="${E(fdItem.key)}" title="${E(tip)}">
                         <span class="folder-item-label">
                           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
                           <span>${E(fdItem.name)}</span>
                         </span>
-                        <small>${fdItem.count}</small>
+                        <small class="${fdItem.isBulk && fileCountMode !== 'raw' ? 'is-bulk-count' : ''}">${countLabel}</small>
                       </button>
                     </div>`;
                   }).join('');
                 }
                 return courses().map((c) => {
                   const sc = scopeOf(c);
-                  const cnt = fileEntries().filter((f) => scopeOf(f) === sc).length;
+                  const cnt = summarizeFileEntries(fileEntries().filter((f) => scopeOf(f) === sc)).displayTotal;
                   return `<button type="button" class="folder-item" data-file-course="${E(sc)}">
                     <span class="folder-item-label">
                       <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
@@ -1586,10 +1829,10 @@
 
   function renderFilesPage() {
     const entries = fileEntries();
-    const availCount = entries.filter((f) => f.status === 'AVAILABLE').length;
+    const allSum = summarizeFileEntries(entries);
     return {
       title: '资料',
-      contextBadge: { text: `${availCount}/${entries.length} 本机就绪` },
+      contextBadge: { text: `${allSum.displayAvail}/${allSum.displayTotal} 本机就绪` },
       actionsHtml: `<button type="button" class="btn btn-soft" id="refresh-files-catalog">更新目录</button>`,
       html: `
         <div class="toolbar-wrap">
@@ -1604,10 +1847,10 @@
             </label>
           </div>
           <div class="chip-strip">
-            <button type="button" class="filter-chip${fileCourseFilter === '' ? ' selected' : ''}" data-file-course="">全部 (${entries.length})</button>
+            <button type="button" class="filter-chip${fileCourseFilter === '' ? ' selected' : ''}" data-file-course="">全部 (${allSum.displayTotal})</button>
             ${courses().map((c) => {
               const sc = scopeOf(c);
-              const cnt = entries.filter((f) => scopeOf(f) === sc).length;
+              const cnt = summarizeFileEntries(entries.filter((f) => scopeOf(f) === sc)).displayTotal;
               return `<button type="button" class="filter-chip${fileCourseFilter === sc ? ' selected' : ''}" data-file-course="${E(sc)}">${E(courseCode(c))} (${cnt})</button>`;
             }).join('')}
           </div>
@@ -1845,7 +2088,7 @@
     const cRest = cTasks.filter((x) => x.info.bucket !== 'upcoming' && x.info.bucket !== 'overdue');
     const cGradedCount = cTasks.filter((x) => x.t.kind !== 'manual' && (x.t.canvas_status?.state === 'graded' || x.t.canvas_status?.raw?.score != null)).length;
     const cNews = activities().filter((n) => scopeOf(n) === sc);
-    const cFilesCount = fileEntries().filter((f) => scopeOf(f) === sc).length;
+    const cFilesCount = summarizeFileEntries(fileEntries().filter((f) => scopeOf(f) === sc)).displayTotal;
 
     let bodyHtml = '';
     if (subTab === 'grades') {
@@ -1930,8 +2173,9 @@
     const cCfg = cs.config || { type: 'disabled', auto_upload: false };
     const autoDl = S?.workspace_preferences?.auto_download_files !== false;
     const autoUpload = cCfg.type !== 'disabled' && cCfg.auto_upload !== false;
-    const availFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
-    const totalFiles = fileEntries().length;
+    const setFileSum = summarizeFileEntries(fileEntries());
+    const availFiles = setFileSum.displayAvail;
+    const totalFiles = setFileSum.displayTotal;
 
     const upd = S?.app_update || { current_version: appInfo.version || '6.9.0', policy: 'auto_check', status: 'idle', available: false, install_target: {} };
     const updBusy = upd.status === 'checking' || upd.status === 'downloading' || upd.status === 'verifying' || upd.status === 'applying';
@@ -3138,8 +3382,12 @@
     const selectedCount = (ds.course_scope || []).length;
     const isDemo = Boolean(S?.demo_semester);
     const originDisplay = ds.origin && !ds.origin.includes('.invalid') ? ds.origin : '未配置域名';
-    const availFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
-    const totalFiles = fileEntries().length;
+    const syncFileSum = summarizeFileEntries(fileEntries());
+    const availFiles = syncFileSum.displayAvail;
+    const totalFiles = syncFileSum.displayTotal;
+    const syncFilesText = (fileCountMode !== 'raw' && syncFileSum.bulkCount)
+      ? `${availFiles} / ${totalFiles} 项（原 ${syncFileSum.rawAvail}/${syncFileSum.rawTotal} 份）`
+      : `${availFiles} / ${totalFiles} 份`;
 
     return `
       <div class="sync-panel-box">
@@ -3150,7 +3398,7 @@
           <div class="sync-status-row"><span>Canvas 域名</span><strong>${E(originDisplay)}</strong></div>
           <div class="sync-status-row"><span>凭据</span><span class="pill ${connSaved ? 'is-good' : 'is-warn'}">${connSaved ? '已关联' : '未关联'}</span></div>
           <div class="sync-status-row"><span>已选课程</span><strong>${selectedCount} 门</strong></div>
-          <div class="sync-status-row"><span>本地课件</span><strong>${availFiles} / ${totalFiles} 份</strong></div>
+          <div class="sync-status-row"><span>本地课件</span><strong>${syncFilesText}</strong></div>
           ${ds.last_success_at ? `<div class="sync-status-row"><span>上次同步</span><strong>${E(fmtFullDate(ds.last_success_at))}</strong></div>` : ''}
           ${(ds.message || fs.message || fd.message) ? `<div class="sync-message-bar">${E(fd.status === 'running' ? fd.message : (fs.status === 'running' ? fs.message : (ds.message || fs.message || fd.message)))}</div>` : ''}
         `}
@@ -3514,6 +3762,31 @@
         else expandedFolders.add(fk);
         renderAll();
       }
+      return;
+    }
+    if (el.closest('[data-toggle-bulk-notice]')) {
+      bulkNoticeExpanded = !bulkNoticeExpanded;
+      renderAll();
+      return;
+    }
+    const modeBtn = el.closest('[data-file-count-mode]');
+    if (modeBtn) {
+      const nextMode = modeBtn.dataset.fileCountMode === 'raw' ? 'raw' : 'grouped';
+      if (fileCountMode !== nextMode) {
+        fileCountMode = nextMode;
+        try { localStorage.setItem('ck_file_count_mode', nextMode); } catch {}
+        renderAll();
+      }
+      return;
+    }
+    const jumpBulkBtn = el.closest('[data-jump-bulk-folder]');
+    if (jumpBulkBtn) {
+      const fk = jumpBulkBtn.dataset.jumpBulkFolder || '';
+      const sc = jumpBulkBtn.dataset.jumpBulkScope || '';
+      if (sc) fileCourseFilter = sc;
+      fileFolderKey = fk;
+      fileCategory = 'all';
+      renderAll();
       return;
     }
     const fFolderBtn = el.closest('[data-file-folder]');
