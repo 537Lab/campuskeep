@@ -29,8 +29,10 @@
   let aiBusyKey = '';
   let aiPreviewCache = new Map(); // key -> { id, documents, selection }
   let aiSelectedPdfs = new Map(); // key -> Set(file_key)
+  let aiPdfTouched = new Set(); // 已手动勾选/取消过 PDF 附读的 key
   let aiOnceOverrides = new Map(); // key -> { content_mode?, model?, reasoning_effort?, service_tier? }
   let aiOnceOpenKey = '';
+  let aiSettingsDraft = null; // 未保存的 AI 设置草稿，防止后台轮询 refresh() 冲掉刚选的模型/参数
   let aiTestBusy = false;
   let aiSaveBusy = false;
   let aiAuthTab = ''; // '' (auto) | 'oauth' | 'apikey'
@@ -835,13 +837,14 @@
         applyTheme();
         renderAll();
         pageDidRender();
-        // 若已开启自动下载且检测到少量新课件尚未缓存，静默启动增量下载补齐（例如 2631/2634）
+        // 若已开启自动下载且检测到少量新课件尚未缓存（排除近期刚尝试失败的受限文件），静默启动增量下载补齐
         if (!autoDlBackfillAttempted && !S?.demo_semester && S?.workspace_preferences?.auto_download_files !== false
             && S?.desktop_sync?.status !== 'running' && S?.file_sync?.status !== 'running' && S?.file_download?.status !== 'running') {
+          const prevFiles = S?.file_download?.files || {};
           const allEntries = fileEntries();
-          const missingCount = allEntries.filter((f) => f.status !== 'AVAILABLE').length;
+          const retryableMissing = allEntries.filter((f) => f.status !== 'AVAILABLE' && prevFiles[f.key]?.status !== 'failed');
           const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
-          if (missingCount > 0 && missingCount <= 30 && selected.length) {
+          if (retryableMissing.length > 0 && retryableMissing.length <= 30 && selected.length) {
             autoDlBackfillAttempted = true;
             api({ action: 'download_course_files', consent: true, courses: selected }).catch(() => {});
           }
@@ -2187,22 +2190,22 @@
               <input type="hidden" name="api_key" value="">
               <div class="field-group">
                 <label for="ai-model">当前模型</label>
-                <input id="ai-model" name="model" class="field-input" value="${E(ai.model || activeOauthMeta?.default_model || '')}" placeholder="模型名称">
+                <input id="ai-model" name="model" class="field-input" value="${E(aiSettingsDraft?.model ?? (ai.model || activeOauthMeta?.default_model || ''))}" placeholder="模型名称">
               </div>
             `}
 
-            ${modelChips.length ? `<div class="chip-strip">
-              ${modelChips.map((m) => `<button type="button" class="filter-chip${ai.model === m ? ' selected' : ''}" data-pick-ai-model="${E(m)}">${E(m)}</button>`).join('')}
-            </div>` : ''}
-
             ${(() => {
-              const eff = ai.reasoning_effort || 'auto';
-              const tier = ai.service_tier || 'default';
+              const curModelVal = aiSettingsDraft?.model ?? (ai.model || activeOauthMeta?.default_model || '');
+              const eff = aiSettingsDraft?.reasoning_effort ?? (ai.reasoning_effort || 'auto');
+              const tier = aiSettingsDraft?.service_tier ?? (ai.service_tier || 'default');
               const effOpts = [
                 ['auto', '自动'], ['none', '关闭'], ['low', '低'],
                 ['medium', '中'], ['high', '高'], ['xhigh', '极高'],
               ];
               return `
+                ${modelChips.length ? `<div class="chip-strip">
+                  ${modelChips.map((m) => `<button type="button" class="filter-chip${curModelVal === m ? ' selected' : ''}" data-pick-ai-model="${E(m)}">${E(m)}</button>`).join('')}
+                </div>` : ''}
                 <div class="field-group">
                   <label>思考强度</label>
                   <input type="hidden" name="reasoning_effort" value="${E(eff)}">
@@ -2341,7 +2344,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.10.0'}` },
+      contextBadge: { text: `v${appInfo.version || '6.10.1'}` },
       html: `
         <div class="settings-layout">
           <nav class="settings-subnav" aria-label="设置分类">
@@ -2363,6 +2366,14 @@
     const summary = item.ai_summary || {};
     const busy = aiBusyKey === sourceKey;
     const availPdfs = attachmentsFor(item).filter((f) => f.status === 'AVAILABLE' && /\.pdf$/i.test(f.name || ''));
+    // 当作业正文极短（仅贴了 PDF 附件）且用户尚未手动修改勾选时，自动预选第一份 <=10MB 的配套 PDF 附读
+    if (kind === 'task' && availPdfs.length && !aiPdfTouched.has(sourceKey) && !aiSelectedPdfs.has(sourceKey)) {
+      const plainBody = String(item.work_entry?.original_text || item.text || '').replace(/\s+/g, ' ').trim();
+      const firstSmall = availPdfs.find((f) => !f.size || Number(f.size) <= 10 * 1024 * 1024);
+      if (plainBody.length < 120 && firstSmall) {
+        aiSelectedPdfs.set(sourceKey, new Set([firstSmall.key]));
+      }
+    }
     const picked = aiSelectedPdfs.get(sourceKey) || new Set();
 
     const sectionLabels = kind === 'task'
@@ -2813,7 +2824,7 @@
     const wd = Number(entry?.weekday || 1);
     showModalHtml(isEdit ? '编辑课程安排' : '添加课程安排', `
       <form id="tt-entry-form" class="settings-stack">
-        <input type="hidden" name="id" value="${E(entry?.id || '')}">
+        <input type="hidden" name="entry_id" value="${E(entry?.id || '')}">
         <div class="field-group">
           <label for="tt-course-scope">关联课程（自动同步主题色）</label>
           <select id="tt-course-scope" name="course_scope" class="field-input">
@@ -3780,6 +3791,7 @@
     const pickModelBtn = el.closest('[data-pick-ai-model]');
     if (pickModelBtn) {
       const m = pickModelBtn.dataset.pickAiModel;
+      aiSettingsDraft = { ...(aiSettingsDraft || {}), model: m };
       const form = $('#ai-settings-form');
       const inp = $('#ai-model');
       if (inp) inp.value = m;
@@ -3796,6 +3808,7 @@
       const form = $('#ai-settings-form');
       if (form?.elements.reasoning_effort) {
         const eff = aiEffortBtn.dataset.aiEffort;
+        aiSettingsDraft = { ...(aiSettingsDraft || {}), reasoning_effort: eff };
         form.elements.reasoning_effort.value = eff;
         form.querySelectorAll('[data-ai-effort]').forEach((b) => {
           b.classList.toggle('selected', b.dataset.aiEffort === eff);
@@ -3809,6 +3822,7 @@
       const form = $('#ai-settings-form');
       if (form?.elements.service_tier) {
         const tier = aiTierBtn.dataset.aiTier;
+        aiSettingsDraft = { ...(aiSettingsDraft || {}), service_tier: tier };
         form.elements.service_tier.value = tier;
         form.querySelectorAll('[data-ai-tier]').forEach((b) => {
           const on = b.dataset.aiTier === tier;
@@ -3880,6 +3894,7 @@
           testBody.service_tier = curTier;
         }
         const res = await api(testBody);
+        aiSettingsDraft = null;
         await refresh();
         toast(res?.ok ? `连接成功（${res?.ai_settings?.model || ''}）` : humanError(res?.ai_settings?.connection?.message || 'ai_connection_failed'));
       } catch (err) {
@@ -4285,6 +4300,7 @@
     }
     if (t.dataset.aiPdfKey) {
       const sk = t.dataset.aiPdfKey;
+      aiPdfTouched.add(sk);
       const set = aiSelectedPdfs.get(sk) || new Set();
       if (t.checked) set.add(t.value); else set.delete(t.value);
       aiSelectedPdfs.set(sk, set);
@@ -4386,31 +4402,34 @@
       return;
     }
 
-    if (f.id === 'ai-settings-form') {
+    if (f.getAttribute('id') === 'ai-settings-form') {
       e.preventDefault();
+      // 先提取表单全部最新字段，再切换按钮禁用态，避免重绘覆盖用户输入
+      const cm = f.elements.content_mode?.value || 'both';
+      const prov = f.elements.provider?.value || 'compatible';
+      const enabledVal = f.elements.enabled?.type === 'checkbox'
+        ? f.elements.enabled.checked
+        : (f.elements.enabled?.value === 'true');
+      const body = {
+        action: 'ai_settings',
+        enabled: enabledVal,
+        provider: prov,
+        summary_mode: f.elements.summary_mode?.value || 'manual_single',
+        enable_summary: cm === 'both' || cm === 'summary',
+        enable_translate: cm === 'both' || cm === 'translate',
+        reasoning_effort: f.elements.reasoning_effort?.value || 'auto',
+        service_tier: f.elements.service_tier?.value || 'default',
+        base_url: (f.elements.base_url?.value || '').trim(),
+        model: (f.elements.model?.value || '').trim(),
+      };
+      const apiKey = (f.elements.api_key?.value || '').trim();
+      if (apiKey && prov === 'compatible') body.api_key = apiKey;
       aiSaveBusy = true;
-      renderAll();
+      const subBtn = f.querySelector('button[type="submit"]');
+      if (subBtn) { subBtn.disabled = true; subBtn.textContent = '保存中…'; }
       try {
-        const cm = f.elements.content_mode?.value || 'both';
-        const prov = f.elements.provider?.value || 'compatible';
-        const enabledVal = f.elements.enabled?.type === 'checkbox'
-          ? f.elements.enabled.checked
-          : (f.elements.enabled?.value === 'true');
-        const body = {
-          action: 'ai_settings',
-          enabled: enabledVal,
-          provider: prov,
-          summary_mode: f.elements.summary_mode?.value || 'manual_single',
-          enable_summary: cm === 'both' || cm === 'summary',
-          enable_translate: cm === 'both' || cm === 'translate',
-          reasoning_effort: f.elements.reasoning_effort?.value || 'auto',
-          service_tier: f.elements.service_tier?.value || 'default',
-          base_url: (f.elements.base_url?.value || '').trim(),
-          model: (f.elements.model?.value || '').trim(),
-        };
-        const apiKey = (f.elements.api_key?.value || '').trim();
-        if (apiKey && prov === 'compatible') body.api_key = apiKey;
         await api(body);
+        aiSettingsDraft = null;
         await confirmLocalMutation();
         await refresh();
         toast('AI 设置已保存');
@@ -4423,12 +4442,12 @@
       return;
     }
 
-    if (f.id === 'tt-entry-form') {
+    if (f.getAttribute('id') === 'tt-entry-form') {
       e.preventDefault();
       try {
         await api({
           action: 'timetable_save',
-          id: f.elements.id.value || undefined,
+          id: f.elements.entry_id?.value || undefined,
           course_scope: f.elements.course_scope.value || '',
           title: f.elements.title.value.trim(),
           weekday: Number(f.elements.weekday.value),
@@ -4444,7 +4463,7 @@
       return;
     }
 
-    if (f.id === 'tt-import-form') {
+    if (f.getAttribute('id') === 'tt-import-form') {
       e.preventDefault();
       const text = (f.elements.ics_text?.value || '').trim();
       if (!text) { toast('请先选择或粘贴 .ics 课表内容'); return; }
