@@ -10,6 +10,7 @@ try:
 except ImportError:
     fcntl = None
 import threading
+import time
 import subprocess
 from contextlib import contextmanager
 
@@ -61,6 +62,10 @@ def manual_network():
 
 def check_launch(executable, argv):
     capability = getattr(_launch, "capability", None)
+    if getattr(_launch, "cloud_rclone_bin", None):
+        allowed_bin = str(Path(_launch.cloud_rclone_bin).resolve())
+        if str(Path(executable).resolve()) == allowed_bin and isinstance(argv, (list, tuple)) and argv and str(Path(argv[0]).resolve()) == allowed_bin:
+            return
     if not capability or executable != "/usr/bin/open" or tuple(argv) != capability[0]:
         raise PermissionError("rc_process_disabled")
     verified = capability[1]
@@ -71,6 +76,13 @@ def check_launch(executable, argv):
         if target.parent != exports_root or target.is_symlink() or not target.is_dir():
             raise PermissionError("rc_file_open_disabled")
         return
+    if getattr(_launch, "courses_root_mode", False):
+        target = Path(verified).resolve()
+        import settings
+        courses_root = (Path(settings.base_dir()) / "data" / "courses").resolve()
+        if target != courses_root or target.is_symlink() or not target.is_dir():
+            raise PermissionError("rc_file_open_disabled")
+        return
     from local_files import anchored_stream
     if not verified.unchanged():
         raise PermissionError("rc_file_open_disabled")
@@ -78,6 +90,36 @@ def check_launch(executable, argv):
         info = os.fstat(current.fileno())
         if verified.signature != tuple(getattr(info, k) for k in ("st_dev", "st_ino", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")):
             raise PermissionError("rc_file_open_disabled")
+
+def dispatch_courses_folder(root):
+    """安全打开本机 data/courses 课程文件根目录（Finder / 资源管理器）。"""
+    from platform_compat import is_reparse_or_symlink, open_path_native, verify_safe_tree_windows
+    courses_dir = Path(root) / "courses"
+    courses_dir.mkdir(parents=True, exist_ok=True)
+    resolved = courses_dir.resolve()
+    expected = (Path(root).resolve() / "courses").resolve()
+    if resolved != expected or is_reparse_or_symlink(courses_dir) or not resolved.is_dir():
+        raise ValueError("local_file_open_failed")
+    if sys.platform == "win32":
+        verify_safe_tree_windows(resolved)
+        if not open_path_native(resolved, reveal=False):
+            raise ValueError("local_file_open_failed")
+        return {"ok": True, "status": "OPEN_REQUESTED", "path": str(resolved)}
+    argv = ["/usr/bin/open", str(resolved)]
+    _launch.capability = (tuple(argv), resolved)
+    _launch.courses_root_mode = True
+    try:
+        check_launch(argv[0], argv)
+        result = subprocess.run(argv, timeout=10, check=False, capture_output=True)
+        if result.returncode:
+            raise ValueError("local_file_open_failed")
+        return {"ok": True, "status": "OPEN_REQUESTED", "path": str(resolved)}
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("local_file_open_failed") from None
+    finally:
+        _launch.capability = None
+        _launch.courses_root_mode = False
+
 
 def dispatch_archive_reveal(target):
     """仅允许揭示 private/exports 目录内已验证存在的学期档案文件夹。"""
@@ -230,11 +272,81 @@ def configure(wb):
     from assignment_intelligence import Intelligence
     wb.assignment_intelligence = Intelligence(wb)
     from channel_credentials import snapshot as connection_snapshot
+    cloud_guard = threading.Lock()
+    cloud_runtime = {'status': 'idle', 'message': '', 'started_at': None, 'finished_at': None}
+
+    def cloud_config():
+        with wb.lock:
+            saved = wb.store.setting('cloud_sync_config', None)
+        if isinstance(saved, dict) and saved.get('type') in ('disabled', 'folder', 'rclone'):
+            return saved
+        cfg_cloud = desktop.config.get('cloud_adapter') if isinstance(desktop.config, dict) else None
+        if isinstance(cfg_cloud, dict) and cfg_cloud.get('type') in ('disabled', 'folder', 'rclone'):
+            return cfg_cloud
+        return {'type': 'disabled'}
+
+    def cloud_snapshot():
+        cfg = cloud_config()
+        res_path = wb.root / 'CLOUD_RESULT.json'
+        last_result = {}
+        try:
+            if res_path.is_file():
+                last_result = json.loads(res_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            last_result = {}
+        safe_cfg = {k: cfg.get(k) for k in ('type', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile') if cfg.get(k) is not None}
+        if 'type' not in safe_cfg:
+            safe_cfg['type'] = 'disabled'
+        return dict(cloud_runtime, config=safe_cfg, last_result=last_result)
+
+    def start_cloud_sync(body):
+        if body.get('consent') is not True:
+            raise ValueError('cloud_consent_required')
+        cfg = cloud_config()
+        if cfg.get('type') not in ('folder', 'rclone'):
+            raise ValueError('cloud_sync_disabled')
+        if cfg.get('type') == 'folder' and not cfg.get('folder'):
+            raise ValueError('cloud_folder_unavailable')
+        if cfg.get('type') == 'rclone' and not cfg.get('remote'):
+            raise ValueError('cloud_remote_missing')
+        with cloud_guard:
+            if cloud_runtime['status'] == 'running':
+                raise ValueError('sync_already_running')
+            cloud_runtime.update(status='running', message='正在同步本地课件到云盘…', started_at=int(time.time()), finished_at=None)
+        def worker():
+            import sync as sync_mod
+            import settings as settings_mod
+            import bridge_runtime
+            orig_load = settings_mod.load_config
+            rclone_bin = None
+            try:
+                if cfg.get('type') == 'rclone':
+                    settings_mod.load_config = lambda: dict(orig_load(), cloud_adapter=cfg)
+                    rclone_bin = bridge_runtime._binary()
+                    _launch.cloud_rclone_bin = rclone_bin
+                with manual_network():
+                    adapter = sync_mod.cloud_adapter(cfg)
+                    outcome = adapter.publish(wb.root)
+                with cloud_guard:
+                    cloud_runtime.update(
+                        status='success',
+                        message='云盘同步与校验已完成。' if outcome == 'remote_check_passed' else '已导出到本地云盘目录。',
+                        finished_at=int(time.time()),
+                    )
+            except Exception as err:
+                with cloud_guard:
+                    cloud_runtime.update(status='failed', message=str(err) or 'cloud_sync_failed', finished_at=int(time.time()))
+            finally:
+                _launch.cloud_rclone_bin = None
+                settings_mod.load_config = orig_load
+        threading.Thread(target=worker, daemon=True).start()
+        return {'ok': True, 'cloud_sync': cloud_snapshot()}
+
     def desktop_state():
         return dict(desktop.state(), connection=connection_snapshot(wb, desktop.config))
     def overview():
         with wb.lock:
-            view = daily.project(dict(desktop.project(original_overview()), offline_rc=True, desktop_sync=desktop_state(), file_sync=files.state(), file_download=download.state(), workspace_preferences=wb.store.setting("rc4_preferences", {})))
+            view = daily.project(dict(desktop.project(original_overview()), offline_rc=True, desktop_sync=desktop_state(), file_sync=files.state(), file_download=download.state(), cloud_sync=cloud_snapshot(), workspace_preferences=wb.store.setting("rc4_preferences", {})))
             preferences = wb.store.setting('rc53_task_priorities', {})
             for task in view.get('tasks', []):
                 task['home_preference'] = preferences.get(task['key'], 'auto')
@@ -264,10 +376,14 @@ def configure(wb):
         name = body.get('action')
         if DEMO and name not in {'task','task_save_status','add_task','new_task','bulk_tasks','undo_tasks',
                                 'activity_read','activity_priority','favorite_file','task_home_priority',
-                                'workspace_preferences','open_local_file','reveal_local_file',
+                                'workspace_preferences','open_local_file','reveal_local_file','open_courses_folder',
                                 'preview_local_file','preview_item','read_text','reminders_preferences',
                                 'read_changes','semester_archive_preview','semester_archive_export','reveal_archive_export'}:
             raise ValueError('demo_external_capability_disabled')
+        if name == 'open_courses_folder':
+            if set(body) != {'action'}:
+                raise ValueError('local_file_invalid_action')
+            return dispatch_courses_folder(wb.root)
         if name == 'semester_archive_preview':
             from semester_archive import preview_archive
             return preview_archive(wb, scopes=body.get('scopes'))
@@ -343,19 +459,41 @@ def configure(wb):
                 wb.store.set_setting('rc5_seen_changes', sorted(seen|set(selected)))
             return {'ok':True}
         if name == 'workspace_preferences':
-            values={k:body[k] for k in ('density','theme','welcome_dismissed') if k in body}
-            if not values or set(body)-{'action','density','theme','welcome_dismissed'}: raise ValueError('invalid_preferences')
+            values={k:body[k] for k in ('density','theme','welcome_dismissed','auto_download_files') if k in body}
+            if not values or set(body)-{'action','density','theme','welcome_dismissed','auto_download_files'}: raise ValueError('invalid_preferences')
             if 'welcome_dismissed' in values and type(values['welcome_dismissed']) is not bool: raise ValueError('invalid_preferences')
+            if 'auto_download_files' in values and type(values['auto_download_files']) is not bool: raise ValueError('invalid_preferences')
             if 'density' in values and values['density'] not in ('compact','comfortable'): raise ValueError('invalid_density')
             if 'theme' in values and values['theme'] not in ('light','dark','system'): raise ValueError('invalid_theme')
             with wb.lock:
                 wb.store.set_setting('rc4_preferences', {**wb.store.setting('rc4_preferences',{}),**values})
             return {'ok': True}
+        if name == 'cloud_sync_settings':
+            ctype = body.get('type')
+            if ctype not in ('disabled', 'folder', 'rclone'):
+                raise ValueError('unsupported_cloud_adapter')
+            allowed = {'action', 'type', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile'}
+            if set(body) - allowed:
+                raise ValueError('invalid_preferences')
+            cfg = {'type': ctype}
+            for k in ('folder', 'remote', 'rclone_bin', 'rclone_config', 'rclone_profile'):
+                v = body.get(k)
+                if isinstance(v, str) and v.strip():
+                    cfg[k] = v.strip()
+            if isinstance(body.get('encrypted_config'), bool):
+                cfg['encrypted_config'] = body['encrypted_config']
+            with wb.lock:
+                wb.store.set_setting('cloud_sync_config', cfg)
+            return {'ok': True, 'cloud_sync': cloud_snapshot()}
+        if name == 'cloud_sync_run':
+            return start_cloud_sync(body)
         if name == 'sync_files':
             if download.state().get('status') == 'running': raise ValueError('sync_already_running')
             return files.start(body)
         if name == 'download_file' and desktop.config.get('rc41') is True:
             return download.start(body)
+        if name == 'download_course_files' and desktop.config.get('rc41') is True:
+            return download.start_batch(body)
         if name in ('discover_courses','select_courses'):
             if files.state().get('status')=='running' or download.state().get('status')=='running': raise ValueError('sync_already_running')
             return desktop.discover(body) if name=='discover_courses' else desktop.select_courses(body)

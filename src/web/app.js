@@ -1,28 +1,38 @@
 'use strict';
-/* CampusKeep 6.0 · Atelier 统一应用核心
- * 架构原则：零补丁叠加、严守来源事实与个人计划分离、CSP 零内联脚本/样式。 */
+/* CampusKeep 6.4 · 极简本地学习工作台
+ * 三大纯粹核心：待交作业（直达DDL与配套课件）、双栏文件夹资料库、关键动态提炼与AI中文总结。
+ * 严格零内联脚本/样式 CSP。 */
 (function () {
   let S = null;
-  let routeState = { page: 'overview', q: new URLSearchParams() };
-  let taskViewTab = 'pending';
-  let taskSearch = '';
-  let taskCourseFilter = '';
-  let taskSourceFilter = 'all';
-  let taskPersonalFilter = 'all';
-  let taskSort = 'personal';
-  let batchMode = false;
-  let selectedTaskKeys = new Set();
+  let routeState = { page: 'due', q: new URLSearchParams() };
 
-  let newsFilter = 'all';
+  // 待交页状态
+  let dueTab = 'pending'; // 'pending' | 'submitted' | 'all'
+  let dueCourseFilter = '';
+  let dueSearch = '';
+
+  // 资料页状态
   let fileSearch = '';
   let fileCourseFilter = '';
+  let fileCategory = 'all'; // 'all' | 'lectures' | 'assignments' | 'exams'
+  let fileFolderKey = '';
   let fileOnlyAvail = false;
 
-  let drawer = null; // { kind: 'task'|'news', key }
-  let drawerTab = 'read';
-  let draftState = null; // { key, dirty, baselineRevision, timer }
-  const workspaceScroll = new Map();
+  // 动态页状态
+  let newsFilter = 'key'; // 'key' | 'all' | 'unread'
+  let newsCourseFilter = '';
 
+  // 抽屉与 AI 状态
+  let drawer = null; // { kind: 'task' | 'news', key }
+  let draftState = null;
+  let aiBusyKey = '';
+  let aiPreviewCache = new Map(); // key -> { id, documents, selection }
+  let aiSelectedPdfs = new Map(); // key -> Set(file_key)
+  let aiTestBusy = false;
+  let aiSaveBusy = false;
+  let cloudSaveBusy = false;
+
+  // 学期档案状态
   let archivePreviewData = null;
   let archivePreviewLoading = false;
   let archiveExportBusy = false;
@@ -32,7 +42,7 @@
   let archiveIncludeNotes = true;
   let archiveCreateZip = true;
 
-  let loading = false;
+  // 运行态
   let refreshPromise = null;
   let stateRequestSequence = 0;
   let stateObservationWatermark = 0;
@@ -40,32 +50,42 @@
   let toastTimer = null;
   let localThemeOverride = null;
   let lastSingleUndo = null;
-  let selectedPulseDate = '';
-  let expandTodayPlans = false;
-  let taskLayoutMode = 'list'; // 'list' | 'board'
-  let focusSession = null; // { key, title, course, tone, minutes, remainingSec, running, timer }
   let syncPollTimer = null;
 
   const ERROR_LABELS = {
-    sync_mode_invalid: '请先在同步中心选择课程与同步范围',
-    sync_consent_required: '本次联网同步需要你的明确确认',
+    sync_mode_invalid: '请先在同步中心选择课程',
+    sync_consent_required: '联网同步需要确认',
     sync_scope_invalid: '请先在课程管理中勾选至少一门课程',
-    sync_already_running: '当前已有同步任务在进行，请稍候',
-    desktop_sync_unavailable: '请先配置学校 Canvas 域名并关联凭据',
+    sync_already_running: '当前已有同步或下载任务在进行',
+    desktop_sync_unavailable: '请先配置 Canvas 域名与凭据',
     canvas_setup_consent_required: '保存 Canvas 域名需要确认',
-    canvas_origin_invalid: '请输入有效的 HTTPS 学校 Canvas 域名',
+    canvas_origin_invalid: '请输入有效的 HTTPS Canvas 域名',
     canvas_existing_workspace_origin_locked: '当前工作区已绑定既定 Canvas 域名',
-    existing_canvas_connection_unavailable: '本机钥匙串暂未找到可复用的旧版凭据',
-    credential_authorization_required: '需要在系统钥匙串弹窗中允许读取凭据',
+    existing_canvas_connection_unavailable: '本机钥匙串未找到可复用的旧版凭据',
+    credential_authorization_required: '请在系统钥匙串弹窗中允许读取凭据',
     credential_access_denied: '未授予钥匙串读取权限',
     credential_access_cancelled: '已取消钥匙串授权',
     credential_missing: '请先配置 Canvas Access Token',
     credential_unavailable: '当前凭据暂不可用，请重新填写或授权',
     file_consent_required: '更新目录需先选择课程并确认',
-    download_consent_required: '请先勾选确认获取该课件',
-    download_file_unavailable: '该课件不在当前已选课程范围内或不可获取',
+    download_consent_required: '获取课件需要确认',
+    download_file_unavailable: '该文件不在当前已选课程范围内或不可获取',
     demo_external_capability_disabled: '演示模式不连接外部网络',
     missing_workbench_token: '本机服务尚未就绪，请重连后再试',
+    ai_disabled: '请先在设置页启用 AI 总结',
+    ai_invalid_model: '请先在设置页填写或选择模型名称',
+    ai_invalid_endpoint: '请输入有效的 HTTPS API 地址（或本机 http://127.0.0.1）',
+    ai_key_unavailable: '未找到 API Key，请先在设置页填写保存',
+    ai_auth_failed: 'AI API Key 鉴权失败，请检查密钥',
+    ai_rate_limited: 'AI 接口触发限流，请稍后再试',
+    ai_connection_failed: '无法连接 AI 服务，请检查网络或代理',
+    ai_timeout: 'AI 响应超时，请重试',
+    ai_model_unavailable: '所选模型不在该服务可用列表中',
+    ai_unsupported_evidence: '模型输出未严格引用原文，请重试',
+    cloud_sync_disabled: '请先启用本地云盘目录或 rclone 上传',
+    cloud_folder_unavailable: '指定的本地云盘文件夹不存在',
+    cloud_remote_missing: '请填写 rclone 远端目标（例如 cityu:CityU-Study-Library）',
+    rclone_not_installed: '本机未找到 rclone 可执行文件，请在设置中指定路径',
   };
 
   function humanError(err) {
@@ -77,14 +97,6 @@
   const E = (x) => String(x ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[c]));
-
-  const TASK_STATUS_LABELS = {
-    todo: '待处理',
-    doing: '进行中',
-    waiting: '等待核对',
-    done: '个人已完成',
-    archived: '已归档',
-  };
 
   function isWindowsPlatform() {
     const plat = String(S?.application?.platform || S?.runtime?.platform || '').toLowerCase();
@@ -101,18 +113,22 @@
     el.textContent = text;
     el.classList.add('is-visible');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.classList.remove('is-visible'); }, 3800);
+    toastTimer = setTimeout(() => { el.classList.remove('is-visible'); }, 3600);
   }
 
   function ts(v) {
     if (v === null || v === undefined || v === '') return null;
-    const n = typeof v === 'number' ? v * 1000 : Date.parse(v);
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v)) return null;
+      return Math.abs(v) >= 1e12 ? v : v * 1000;
+    }
+    const n = Date.parse(v);
     return Number.isFinite(n) ? n : null;
   }
 
   function fmtDate(v, withTime = true) {
     const n = ts(v);
-    if (n === null) return '未提供';
+    if (n === null) return '未设截止';
     return new Date(n).toLocaleString('zh-CN', withTime
       ? { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }
       : { month: 'numeric', day: 'numeric' });
@@ -135,14 +151,14 @@
 
   function fmtSize(bytes) {
     if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '—';
+    if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GB`;
     if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
     return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   }
 
   function safeUrl(url) {
     const raw = String(url || '').trim();
-    if (!/^https?:\/\//i.test(raw)) return '';
-    return raw;
+    return /^https?:\/\//i.test(raw) ? raw : '';
   }
 
   function safeLink(url, label) {
@@ -151,14 +167,22 @@
     return `<a class="btn btn-sm btn-soft" href="${E(href)}" target="_blank" rel="noopener noreferrer">${E(label)}</a>`;
   }
 
-  // ==================== Data Accessors ====================
+  // ==================== 数据访问与课程代码清洗 ====================
   const courses = () => S?.courses || [];
   const tasks = () => S?.tasks || [];
   const activities = () => S?.activities || S?.news || S?.news_timeline || [];
   const fileEntries = () => S?.local_files?.entries || [];
+  const fileFolders = () => S?.local_files?.folders || [];
 
   function scopeOf(item) {
     return item?.scope || item?.course_scope || (item?.kind === 'manual' ? '' : String(item?.source_key || item?.key || '').replace(/^notice\//, '').split('/')[0]);
+  }
+
+  function cleanCourseCode(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return '个人';
+    const m = text.match(/^\d{4,6}([A-Za-z]{2,6}\d{3,5}[A-Za-z]?)$/);
+    return m ? m[1] : text;
   }
 
   function courseRecord(item) {
@@ -173,98 +197,259 @@
   }
 
   function toneFor(item) {
-    const map = courseToneMap();
-    const sc = scopeOf(item);
-    return map.get(sc) || '4';
+    return courseToneMap().get(scopeOf(item)) || '4';
   }
 
   function courseCode(item) {
     const c = courseRecord(item);
-    return String(c?.course_code || c?.code || c?.course || item?.course || '个人');
+    return cleanCourseCode(c?.course_code || c?.code || c?.course || item?.course || '个人');
   }
 
   function courseFullTitle(item) {
     const c = courseRecord(item);
-    return String(c?.course_name || c?.name || courseCode(c));
+    const raw = String(c?.course_name || c?.name || courseCode(c));
+    return raw.replace(/^\d{4,6}([A-Za-z]{2,6}\d{3,5}[A-Za-z]?)\s*[-·:：]?\s*/, '').trim() || courseCode(c);
   }
 
-  function taskView(t) {
-    return t?.task_view || {};
+  // ==================== 直觉化作业分类（彻底消灭「待核对」） ====================
+  function rawDueOf(t) {
+    if (t.kind === 'manual') return t.personal_due ?? t.personal_due_override ?? t.due_epoch ?? null;
+    return t.source_due_at || t.recorded_source_due_at || t.source_due || null;
   }
 
-  function taskTarget(t) {
-    if (t?.personal_due !== null && t?.personal_due !== undefined) return t.personal_due;
-    if (t?.personal_due_override) return t.personal_due_override;
-    if (t?.kind === 'manual' && t?.due_epoch) return t.due_epoch;
-    return null;
-  }
-
-  function hasPersonalPlan(t) {
-    const v = taskView(t);
-    return Boolean(v.personal_remaining) && (t.kind === 'manual' || taskTarget(t) !== null || ['doing', 'waiting'].includes(t.status) || t.personal_progress_explicit === true);
-  }
-
-  function sourceClaimCurrent(t) {
-    const c = t?.canvas_status || {};
-    const at = ts(c.observed_at);
-    return Boolean(c.current && at !== null && Date.now() - at >= -300000 && Date.now() - at <= 21600000);
-  }
-
-  function canvasStatusPill(t) {
-    if (t.kind === 'manual') return { text: '个人任务', cls: 'is-plan' };
+  function classifyTask(t) {
     const c = t.canvas_status || {};
-    const v = taskView(t);
-    const fresh = sourceClaimCurrent(t);
-    let text = v.canvas_label || c.label || '状态待核对';
-    let needsVerify = Boolean(v.needs_verification);
-    if (c.current && !fresh) {
-      needsVerify = true;
-      if (c.state === 'unsubmitted') text = '待核对 · 上次未提交';
-      else if (c.needs_resubmission) text = '待核对 · 曾要求重交';
-      else if (['submitted', 'graded', 'excused'].includes(c.state)) text = '待核对 · 历史回执';
+    const st = String(c.state || '').toLowerCase();
+    const isManual = t.kind === 'manual';
+    const isSubmitted = !isManual && (['submitted', 'graded', 'excused'].includes(st) || t.task_view?.received === true) && !c.needs_resubmission;
+    const isDismissed = t.status === 'done' || t.status === 'archived';
+    const dueMs = ts(rawDueOf(t));
+    const now = Date.now();
+    const isOverdue = dueMs !== null && dueMs < now;
+
+    if (isSubmitted) {
+      return {
+        bucket: 'submitted',
+        dueMs,
+        isSubmitted: true,
+        isOverdue: false,
+        isDismissed,
+        pillText: st === 'graded' ? '已评分' : (st === 'excused' ? '已免交' : '已提交'),
+        pillCls: 'is-good',
+      };
     }
-    let cls = '';
-    if (needsVerify) cls = 'is-warn';
-    else if (v.received || ['graded', 'excused', 'submitted'].includes(c.state)) cls = 'is-good';
-    else if (v.source_obligation || c.state === 'unsubmitted') cls = 'is-danger';
-    return { text, cls };
-  }
-
-  function canvasDueText(t, full = false) {
-    if (t.kind === 'manual') return { label: '个人待办', text: '无官方截止', isDueHot: false };
-    const proven = t.deadline_authoritative === true;
-    const rawDue = t.source_due_at || t.recorded_source_due_at || t.source_due;
-    const n = ts(rawDue);
-    const fmt = full ? fmtFullDate : fmtDate;
-    if (proven && n !== null) {
-      const diffHours = (n - Date.now()) / 3600000;
-      return { label: 'Canvas 正式截止', text: fmt(rawDue), isDueHot: diffHours <= 48 && !taskView(t).received };
+    if (isDismissed) {
+      return {
+        bucket: 'handled',
+        dueMs,
+        isSubmitted: false,
+        isOverdue,
+        isDismissed: true,
+        pillText: t.status === 'archived' ? '已归档' : '已处理',
+        pillCls: 'is-good',
+      };
     }
-    if (n !== null) {
-      return { label: t.demo ? '演示截止参考' : '上次记录截止', text: fmt(rawDue), isDueHot: false };
+    if (isOverdue) {
+      return {
+        bucket: 'overdue',
+        dueMs,
+        isSubmitted: false,
+        isOverdue: true,
+        isDismissed: false,
+        pillText: c.needs_resubmission ? '需重交 · 已过期' : '已过期未交',
+        pillCls: 'is-danger',
+      };
     }
-    return { label: '正式截止', text: t.canvas_due_state === 'none' ? '未设截止' : '日期待核实', isDueHot: false };
+    return {
+      bucket: 'upcoming',
+      dueMs,
+      isSubmitted: false,
+      isOverdue: false,
+      isDismissed: false,
+      pillText: isManual ? '个人待办' : (c.needs_resubmission ? '需重新提交' : '待提交'),
+      pillCls: isManual ? 'is-plan' : 'is-primary',
+    };
   }
 
-  function primaryFileFor(t) {
-    const list = (t?.local_files?.entries || []).filter((f) => f.key && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
-    return list.find((f) => f.status === 'AVAILABLE' && /\.pdf$/i.test(f.name || ''))
-      || list.find((f) => f.status === 'AVAILABLE')
-      || list[0]
-      || null;
+  function countdownBadge(t, info) {
+    if (info.isSubmitted) {
+      const score = t.canvas_status?.raw?.score;
+      const grade = t.canvas_status?.raw?.grade;
+      if (t.canvas_status?.grade_visibility === 'visible' && (grade || typeof score === 'number')) {
+        return { text: grade ? `${grade}` : `${score} 分`, cls: 'is-good' };
+      }
+      return { text: '已交', cls: 'is-good' };
+    }
+    if (info.dueMs === null) return { text: '无截止日期', cls: '' };
+    const diffH = (info.dueMs - Date.now()) / 3600000;
+    if (diffH < 0) {
+      const days = Math.max(1, Math.ceil(Math.abs(diffH) / 24));
+      return { text: `已过 ${days} 天`, cls: 'is-hot' };
+    }
+    if (diffH <= 24) return { text: `${Math.max(1, Math.round(diffH))} 小时内`, cls: 'is-hot' };
+    if (diffH <= 72) return { text: `${Math.ceil(diffH / 24)} 天内`, cls: 'is-soon' };
+    return { text: `${Math.round(diffH / 24)} 天后`, cls: '' };
   }
 
-  function dueDaysText(t) {
-    const raw = t.kind === 'manual' ? taskTarget(t) : (t.source_due_at || t.recorded_source_due_at || t.source_due);
-    const n = ts(raw);
-    if (n === null) return '';
-    const diffHours = Math.round((n - Date.now()) / 3600000);
-    if (diffHours < 0) return `已过 ${Math.abs(Math.round(diffHours / 24))} 天`;
-    if (diffHours < 24) return `${Math.max(1, diffHours)} 小时内`;
-    return `${Math.round(diffHours / 24)} 天后`;
+  function attachmentsFor(item) {
+    return (item?.local_files?.entries || []).filter((f) => f.key && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
   }
 
-  // ==================== Theme Engine ====================
+  // ==================== 资料智能分类与真实文件夹树 ====================
+  function classifyFileCategory(f) {
+    const hay = `${f.name || ''} ${f.filename || ''} ${f.folder_path || ''}`.toLowerCase();
+    if (/(exam|midterm|final|quiz|mock|sample|past\s*paper|test|solution|review|cheat\s*sheet|模拟|真题|考试|测验|复习)/.test(hay)) {
+      return 'exams';
+    }
+    if (/(assign|homework|\bhw\d|\blab\d|\blab\b|tutorial|\btut\d|project|report|submission|exercise|worksheet|code|starter|作业|实验|\.ipynb$|\.zip$|\.py$)/.test(hay)) {
+      return 'assignments';
+    }
+    if (/(lecture|slide|chapter|\bch\d|\bweek\s*\d|\bnote|handout|syllabus|reading|intro|overview|课件|讲义|\.pptx?$|\.key$)/.test(hay)) {
+      return 'lectures';
+    }
+    if (/\.pdf$/i.test(f.name || '')) return 'lectures';
+    return 'other';
+  }
+
+  function buildFolderTree(scope) {
+    const allFolders = fileFolders().filter((fd) => !scope || fd.scope === scope);
+    const entries = fileEntries().filter((f) => !scope || scopeOf(f) === scope);
+    const byKey = new Map();
+    for (const fd of allFolders) {
+      byKey.set(fd.key, { ...fd, children: [], directCount: 0, totalCount: 0 });
+    }
+    for (const f of entries) {
+      const node = byKey.get(f.folder_key);
+      if (node) node.directCount += 1;
+    }
+    const roots = [];
+    for (const node of byKey.values()) {
+      if (node.parent_key && byKey.has(node.parent_key)) {
+        byKey.get(node.parent_key).children.push(node);
+      } else {
+        roots.push(node);
+      }
+    }
+    function calc(node) {
+      node.children.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
+      let total = node.directCount;
+      for (const ch of node.children) total += calc(ch);
+      node.totalCount = total;
+      return total;
+    }
+    roots.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
+    roots.forEach(calc);
+
+    // 展平顶层 "course files" 无意义外壳，直接展示其子目录
+    const flat = [];
+    function walk(node, depth) {
+      if (node.totalCount === 0) return;
+      const isShell = depth === 0 && /^(course files|课程文件)$/i.test(String(node.name || '').trim()) && node.children.length > 0;
+      if (isShell) {
+        if (node.directCount > 0) {
+          flat.push({ key: node.key, name: '根目录文件', depth: 0, count: node.directCount, scope: node.scope, leafOnly: true });
+        }
+        node.children.forEach((ch) => walk(ch, 0));
+        return;
+      }
+      flat.push({ key: node.key, name: node.name || '未命名文件夹', depth: Math.min(depth, 3), count: node.totalCount, scope: node.scope });
+      node.children.forEach((ch) => walk(ch, depth + 1));
+    }
+    roots.forEach((r) => walk(r, 0));
+    return { flat, byKey };
+  }
+
+  function descendantFolderKeys(rootKey, byKey) {
+    const out = new Set([rootKey]);
+    const stack = [byKey.get(rootKey)];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      for (const ch of cur.children || []) {
+        if (!out.has(ch.key)) {
+          out.add(ch.key);
+          stack.push(ch);
+        }
+      }
+    }
+    return out;
+  }
+
+  // ==================== 动态智能分类与本地关键信息提炼 ====================
+  function stripNoise(text) {
+    return String(text || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function analyzeNews(n) {
+    const title = String(n.title || '');
+    const body = stripNoise(n.text || n.work_entry?.original_text || '');
+    const hay = `${title} ${body}`.toLowerCase();
+    const dueChange = (n.source_changes || []).find((c) => c.changed_fields?.includes('due_at'));
+
+    let tag = '公告';
+    let tagCls = '';
+    let isKey = Boolean(n.source_changes?.length || n.priority?.important);
+
+    if (dueChange || /(deadline|due date|extend|postpone|reschedul|截止|延期|改期)/.test(hay)) {
+      tag = 'DDL 变更';
+      tagCls = 'is-danger';
+      isKey = true;
+    } else if (/(exam|midterm|final|quiz|test|venue|seat|open book|考试|测验|期中|期末|考场)/.test(hay)) {
+      tag = '考试测验';
+      tagCls = 'is-warn';
+      isKey = true;
+    } else if (/(assignment|homework|\bhw\d|\blab\d|project|submit|submission|grading|rubric|作业|提交|评分|实验)/.test(hay)) {
+      tag = '作业通知';
+      tagCls = 'is-primary';
+      isKey = true;
+    } else if (/(cancel|room|classroom|zoom|lecture|tutorial|schedule|office hour|makeup|调课|停课|教室|补课|答疑)/.test(hay)) {
+      tag = '课程调整';
+      tagCls = 'is-plan';
+      isKey = true;
+    }
+
+    // 优先使用已生成的 AI 中文摘要
+    const ai = n.ai_summary;
+    const aiText = ai?.status === 'ready'
+      ? (ai.result?.summary?.[0]?.text || ai.result?.actions?.[0]?.text || '')
+      : '';
+
+    let digest = aiText;
+    let isAiDigest = Boolean(aiText);
+
+    if (!digest && body) {
+      const sentences = body
+        .split(/(?<=[.!?。！？])\s+|\n+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 12 && !/^(dear|hi|hello|greetings|best regards|thanks|sincerely)\b/i.test(s));
+      const scored = sentences.map((s, idx) => {
+        let score = 0;
+        if (/(deadline|due|submit|exam|quiz|midterm|final|room|zoom|cancel|extend|postpone|grade|weight|%|截止|提交|考试|教室|延期|变更|分值)/i.test(s)) score += 4;
+        if (/\b(\d{1,2}[:.]\d{2}|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d{1,2}\/\d{1,2}|monday|tuesday|wednesday|thursday|friday|周[一二三四五六日])\b/i.test(s)) score += 2;
+        if (idx === 0) score += 1;
+        return { s, score };
+      }).sort((a, b) => b.score - a.score);
+      digest = scored.slice(0, 2).map((x) => x.s).join(' ').slice(0, 210);
+    }
+
+    // 提取关键日期/分值胶囊
+    const highlights = [];
+    const dateMatches = body.match(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,?\s+\d{4})?(?:\s+(?:at\s+)?\d{1,2}:\d{2}\s*(?:am|pm)?)?|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*|\d{1,2}月\d{1,2}日/gi) || [];
+    for (const m of dateMatches) {
+      const clean = m.trim();
+      if (clean && !highlights.includes(clean) && highlights.length < 2) highlights.push(clean);
+    }
+    const pctMatch = body.match(/\b\d{1,2}%\b/);
+    if (pctMatch && highlights.length < 3) highlights.push(`占比 ${pctMatch[0]}`);
+
+    return { tag, tagCls, isKey, dueChange, digest, isAiDigest, highlights };
+  }
+
+  // ==================== 主题引擎 ====================
   function currentThemeChoice() {
     return localThemeOverride || S?.workspace_preferences?.theme || S?.ui_preferences?.appearance || 'light';
   }
@@ -280,7 +465,7 @@
     document.documentElement.dataset.theme = resolved === 'dark' ? 'dark' : 'light';
     const btn = $('#theme-toggle');
     if (btn) {
-      btn.title = resolved === 'dark' ? '当前 Midnight 深色 · 点击切回 Studio 浅色' : '当前 Studio 浅色 · 点击切换 Midnight 深色';
+      btn.title = resolved === 'dark' ? '切换浅色外观' : '切换深色外观';
       btn.innerHTML = resolved === 'dark'
         ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>'
         : '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
@@ -288,20 +473,18 @@
   }
 
   async function toggleTheme() {
-    const resolved = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
-    const next = resolved === 'dark' ? 'light' : 'dark';
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     localThemeOverride = next;
     applyTheme(next);
     try {
       await api({ action: 'workspace_preferences', theme: next });
       await refresh();
-      toast(next === 'dark' ? '已切换为 Midnight Obsidian 深色主题' : '已切换为 Studio Frost 浅色画室');
     } catch {
-      toast(next === 'dark' ? '已切换为深色预览' : '已切换为浅色预览');
+      // 离线/预览兜底
     }
   }
 
-  // ==================== Networking & State Concurrency ====================
+  // ==================== 网络与并发同步 ====================
   async function confirmLocalMutation() {
     stateObservationWatermark = ++stateRequestSequence;
     if (refreshPromise) await refreshPromise;
@@ -327,14 +510,11 @@
 
   async function api(body) {
     if (!S?.token) throw Error('missing_workbench_token');
-    const timeoutMs = body.action === 'authorize_canvas_access' ? 120000 : 20000;
+    const timeoutMs = ['authorize_canvas_access', 'ai_summarize', 'ai_test', 'semester_archive_export'].includes(body.action) ? 90000 : 20000;
     const { response, value } = await localJSON('/api/action', {
       timeoutMs,
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Canvas-Study-Token': S.token,
-      },
+      headers: { 'Content-Type': 'application/json', 'X-Canvas-Study-Token': S.token },
       body: JSON.stringify(body),
     });
     if (!response.ok) throw Error(value?.error || 'action_failed');
@@ -349,7 +529,6 @@
 
   async function refresh() {
     if (refreshPromise) return refreshPromise;
-    loading = true;
     refreshPromise = (async () => {
       try {
         const { response, value } = await localJSON('/api/state');
@@ -364,21 +543,38 @@
         startupRenderFailed = !S;
         const banner = $('#banner');
         if (banner) {
-          banner.innerHTML = `<div class="notice-banner is-warn"><span>本机服务暂时未响应，你的笔记与本地资料安全保存在本机。</span><button type="button" id="refresh" class="btn btn-sm btn-soft">重新连接</button></div>`;
+          banner.innerHTML = `<div class="notice-banner is-warn"><span>本机服务暂时未响应，本地资料与笔记安全保留。</span><button type="button" id="refresh" class="btn btn-sm btn-soft">重连</button></div>`;
         }
       } finally {
-        loading = false;
         refreshPromise = null;
       }
     })();
     return refreshPromise;
   }
 
-  // ==================== Navigation & Topbar Helpers ====================
+  function scheduleSyncPoll() {
+    const busy = S?.desktop_sync?.status === 'running'
+      || S?.file_sync?.status === 'running'
+      || S?.file_download?.status === 'running'
+      || S?.cloud_sync?.status === 'running';
+    if (busy && !syncPollTimer) {
+      syncPollTimer = setInterval(async () => {
+        await refresh();
+        if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
+      }, 1500);
+    } else if (!busy && syncPollTimer) {
+      clearInterval(syncPollTimer);
+      syncPollTimer = null;
+      if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
+    }
+  }
+
+  // ==================== 路由与侧栏 ====================
   function parseRoute() {
-    const hash = location.hash.slice(1) || 'overview';
-    const [page, qs] = hash.split('?');
-    return { page: page || 'overview', q: new URLSearchParams(qs || '') };
+    const hash = location.hash.slice(1) || 'due';
+    const [rawPage, qs] = hash.split('?');
+    const page = (rawPage === 'overview' || rawPage === 'tasks' || !rawPage) ? 'due' : rawPage;
+    return { page, q: new URLSearchParams(qs || '') };
   }
 
   function renderSidebar() {
@@ -386,27 +582,32 @@
     if (kbd) kbd.textContent = isWindowsPlatform() ? 'Ctrl+K' : '⌘K';
 
     const r = parseRoute();
-    document.querySelectorAll('.main-nav a, .settings-link, [data-page]').forEach((a) => {
+    document.querySelectorAll('.main-nav a, [data-page]').forEach((a) => {
       const target = a.dataset.page;
       if (target) a.classList.toggle('active', r.page === target);
     });
 
-    const pendingCount = tasks().filter((t) => taskView(t).pending).length;
+    const classified = tasks().map((t) => ({ t, info: classifyTask(t) }));
+    const dueCount = classified.filter((x) => x.info.bucket === 'upcoming' || x.info.bucket === 'overdue').length;
+    const overdueCount = classified.filter((x) => x.info.bucket === 'overdue').length;
     const unreadNewsCount = activities().filter((n) => !n.read).length;
-    const badgeMap = { tasks: pendingCount, news: unreadNewsCount };
-    for (const [k, count] of Object.entries(badgeMap)) {
-      const pill = document.querySelector(`[data-nav-badge="${k}"]`);
-      if (pill) {
-        pill.hidden = count <= 0;
-        pill.textContent = String(count);
-      }
+
+    const duePill = document.querySelector('[data-nav-badge="due"]');
+    if (duePill) {
+      duePill.hidden = dueCount <= 0;
+      duePill.textContent = String(dueCount);
+      duePill.classList.toggle('is-danger', overdueCount > 0);
+    }
+    const newsPill = document.querySelector('[data-nav-badge="news"]');
+    if (newsPill) {
+      newsPill.hidden = unreadNewsCount <= 0;
+      newsPill.textContent = String(unreadNewsCount);
     }
 
     const courseNav = $('#course-nav');
-    if (r.page === 'overview') document.querySelector('.main-nav a[data-page="overview"]')?.classList.add('active');
-    const cFilter = ($('#course-search')?.value || '').trim().toLowerCase();
     const filterInput = $('#course-search');
-    if (filterInput) filterInput.hidden = courses().length < 5;
+    if (filterInput) filterInput.hidden = courses().length < 7;
+    const cFilter = (filterInput?.value || '').trim().toLowerCase();
 
     if (courseNav) {
       const activeCourseId = r.page === 'course' ? r.q.get('id') : '';
@@ -416,43 +617,41 @@
         .map((c) => {
           const sc = scopeOf(c);
           const tone = toneMap.get(sc) || '0';
-          const isAct = activeCourseId === sc;
-          return `<a href="#course?id=${E(encodeURIComponent(sc))}" data-tone="${tone}" class="${isAct ? 'active' : ''}" title="${E(courseFullTitle(c))}">
+          return `<a href="#course?id=${E(encodeURIComponent(sc))}" data-tone="${tone}" class="${activeCourseId === sc ? 'active' : ''}" title="${E(courseFullTitle(c))}">
             <span class="course-dot" aria-hidden="true"></span>
             <span class="course-nav-text">
               <span class="course-nav-code">${E(courseCode(c))}</span>
-              <span class="course-nav-name">${E(courseFullTitle(c).replace(courseCode(c) + ' · ', ''))}</span>
+              <span class="course-nav-name">${E(courseFullTitle(c))}</span>
             </span>
           </a>`;
-        }).join('') || '<p class="meta">暂无已选课程</p>';
+        }).join('') || '<p class="meta">暂无课程</p>';
     }
 
     const syncCard = $('#sync-status');
     if (syncCard && S) {
       const ds = S.desktop_sync || {};
       const fs = S.file_sync || {};
+      const fd = S.file_download || {};
+      const cs = S.cloud_sync || {};
       const isDemo = Boolean(S.demo_semester);
-      const isRunning = ds.status === 'running' || fs.status === 'running';
+      const isRunning = ds.status === 'running' || fs.status === 'running' || fd.status === 'running' || cs.status === 'running';
       const isSaved = ds.connection?.status === 'saved' || ds.connection?.status === 'legacy';
       syncCard.dataset.health = isDemo ? 'demo' : (ds.available && isSaved ? 'ok' : 'warn');
       const strong = syncCard.querySelector('strong');
       const small = syncCard.querySelector('small');
-      let originHost = '';
-      try { if (ds.origin && !ds.origin.includes('.invalid')) originHost = new URL(ds.origin).host; } catch {}
+      let host = '';
+      try { if (ds.origin && !ds.origin.includes('.invalid')) host = new URL(ds.origin).host; } catch {}
       if (isDemo) {
         strong.textContent = '演示模式';
         small.textContent = `${courses().length} 门课程`;
       } else if (isRunning) {
-        strong.textContent = '同步中…';
-        small.textContent = ds.status === 'running' ? (ds.message || '正在更新课程') : (fs.message || '正在更新目录');
+        strong.textContent = fd.status === 'running' ? '正在下载课件…' : (cs.status === 'running' ? '云盘同步中…' : '同步中…');
+        small.textContent = fd.status === 'running' ? (fd.message || '') : (cs.status === 'running' ? (cs.message || '') : (ds.message || fs.message || ''));
       } else if (ds.available && isSaved) {
-        strong.textContent = originHost || 'Canvas 已连接';
-        small.textContent = ds.last_success_at ? fmtDate(ds.last_success_at) : `${courses().length} 门课程`;
-      } else if (ds.available) {
-        strong.textContent = originHost || '需关联凭据';
-        small.textContent = '点击连接凭据';
+        strong.textContent = host || 'Canvas 已连接';
+        small.textContent = ds.last_success_at ? `同步于 ${fmtDate(ds.last_success_at)}` : `${courses().length} 门课程`;
       } else {
-        strong.textContent = '未连接 Canvas';
+        strong.textContent = host || '未连接 Canvas';
         small.textContent = '点击配置';
       }
       small.hidden = !small.textContent;
@@ -461,669 +660,198 @@
     scheduleSyncPoll();
   }
 
-  function scheduleSyncPoll() {
-    const busy = S?.desktop_sync?.status === 'running'
-      || S?.file_sync?.status === 'running'
-      || S?.file_download?.status === 'running';
-    if (busy && !syncPollTimer) {
-      syncPollTimer = setInterval(async () => {
-        await refresh();
-        if ($('#modal')?.open && $('#sync-modal-body')) {
-          renderSyncModalInner();
-        }
-      }, 1500);
-    } else if (!busy && syncPollTimer) {
-      clearInterval(syncPollTimer);
-      syncPollTimer = null;
-      if ($('#modal')?.open && $('#sync-modal-body')) {
-        renderSyncModalInner();
-      }
-    }
+  // ==================== 页面 1：待交作业（首页第一屏） ====================
+  function renderDueCardHtml(t, info) {
+    const tone = toneFor(t);
+    const cd = countdownBadge(t, info);
+    const atts = attachmentsFor(t);
+    const isSel = drawer?.kind === 'task' && drawer.key === t.key;
+    const dueStr = info.dueMs !== null ? fmtDate(info.dueMs) : '无截止日期';
+
+    return `<article class="due-card${info.bucket === 'overdue' ? ' is-overdue' : ''}${isSel ? ' selected' : ''}" data-tone="${tone}">
+      <button type="button" class="check-circle${t.status === 'done' ? ' checked' : ''}" data-complete="${E(t.key)}" aria-label="标为已处理 ${E(t.title)}" title="标为已处理"></button>
+      <div class="due-card-main" data-task="${E(t.key)}" role="button" tabindex="0">
+        <div class="due-title-line">
+          <span class="course-badge" data-tone="${tone}">${E(courseCode(t))}</span>
+          <span class="due-title">${E(t.title)}</span>
+          ${info.bucket === 'overdue' ? `<span class="pill is-danger">${E(info.pillText)}</span>` : ''}
+          ${info.isSubmitted ? `<span class="pill is-good">${E(info.pillText)}</span>` : ''}
+        </div>
+        <div class="due-meta-line">
+          <span>${E(dueStr)}</span>
+          ${t.note ? `<span>· ${E(t.note.slice(0, 48))}</span>` : ''}
+        </div>
+        ${atts.length ? `<div class="attach-row">
+          ${atts.slice(0, 3).map((f) => `<button type="button" class="attach-chip" data-file="${E(f.key)}" title="${E(f.name)}">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+            <span>${E(f.name)}</span>
+          </button>`).join('')}
+        </div>` : ''}
+      </div>
+      <div class="due-card-right">
+        <span class="countdown-badge ${cd.cls}">${E(cd.text)}</span>
+        <div class="row-actions">
+          ${info.bucket === 'overdue' ? `<button type="button" class="btn btn-xs btn-soft" data-complete="${E(t.key)}">标已处理</button>` : ''}
+          <button type="button" class="btn btn-xs btn-ghost" data-task="${E(t.key)}">详情</button>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function renderOnboardingBanner() {
+    if (S?.demo_semester) return '';
+    const prefs = S?.workspace_preferences || {};
+    if (prefs.welcome_dismissed === true) return '';
+    const avail = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
+    const total = fileEntries().length;
+    return `<div class="notice-banner is-plan" id="onboarding-sync-bar">
+      <div>
+        <strong>开启本地课件自动同步？</strong>
+        <span class="meta"> 已有 ${avail}/${total} 份本地课件（已存在文件不会重复下载）；云盘上传可在设置中按需开启。</span>
+      </div>
+      <div class="row-actions">
+        <button type="button" class="btn btn-xs btn-primary" id="onboard-enable-auto-dl">开启自动本地下载</button>
+        <button type="button" class="btn btn-xs btn-soft" data-go="settings">配置云盘</button>
+        <button type="button" class="btn btn-xs btn-ghost" id="onboard-dismiss">暂不</button>
+      </div>
+    </div>`;
   }
 
   function renderUndoBanner() {
-    const batch = S?.undo_batch;
-    if (batch?.id) {
-      return `<div class="undo-bar" role="status">
-        <div><strong>批量计划已更新</strong> · 已保留先前状态，可随时一步撤销</div>
-        <button type="button" id="undo-action" class="btn btn-sm btn-plan" data-undo-id="${E(batch.id)}">撤销刚才的调整</button>
-      </div>`;
-    }
-    if (lastSingleUndo) {
-      return `<div class="undo-bar" role="status">
-        <div><strong>已更新「${E(lastSingleUndo.title)}」</strong> · Canvas 记录未受影响，可恢复原状态</div>
-        <button type="button" id="undo-action" class="btn btn-sm btn-plan" data-single-undo="true">撤销</button>
-      </div>`;
-    }
-    return '';
-  }
-
-  function dayKeyLocal(epochMs) {
-    if (epochMs === null || epochMs === undefined) return '';
-    const d = new Date(epochMs);
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  }
-
-  function renderPulseStrip(allTasks) {
-    const base = new Date();
-    base.setHours(0, 0, 0, 0);
-    const weekNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-    const days = [];
-    for (let i = 0; i < 7; i += 1) {
-      const d = new Date(base.getTime() + i * 86400000);
-      const dk = dayKeyLocal(d.getTime());
-      const officialCount = allTasks.filter((t) => {
-        if (t.kind === 'manual' || taskView(t).received || t.status === 'archived') return false;
-        const raw = t.source_due_at || t.recorded_source_due_at || t.source_due;
-        return dayKeyLocal(ts(raw)) === dk;
-      }).length;
-      const planCount = allTasks.filter((t) => {
-        if (['done', 'archived'].includes(t.status)) return false;
-        const target = taskTarget(t);
-        return target !== null && dayKeyLocal(ts(target)) === dk;
-      }).length;
-      const total = officialCount + planCount;
-      days.push({
-        key: dk,
-        isToday: i === 0,
-        label: i === 0 ? '今天' : i === 1 ? '明天' : weekNames[d.getDay()],
-        dateStr: `${d.getMonth() + 1}/${d.getDate()}`,
-        officialCount,
-        planCount,
-        total,
-      });
-    }
-
-    return `<section class="pulse-card" aria-label="未来 7 天">
-      <div class="section-head">
-        <div class="section-title-wrap">
-          <h2>未来 7 天</h2>
-          ${selectedPulseDate ? `<button type="button" id="pulse-clear" class="btn btn-xs btn-plan">清除 ${E(selectedPulseDate)}</button>` : ''}
-        </div>
-        <button type="button" class="btn btn-xs btn-soft" data-download-ics="both">导出 .ics</button>
-      </div>
-      <div class="pulse-strip">
-        ${days.map((day) => `
-          <button type="button" class="pulse-day${day.isToday ? ' is-today' : ''}${selectedPulseDate === day.key ? ' is-selected' : ''}${day.officialCount >= 2 ? ' is-busy' : ''}" data-pulse-day="${E(day.key)}">
-            <div class="pulse-day-head">
-              <strong>${E(day.label)}</strong>
-              <span>${E(day.dateStr)}</span>
-            </div>
-            <div class="pulse-bars">
-              ${day.officialCount ? `<div class="pulse-bar-row"><span class="pulse-dot is-official"></span><span>${day.officialCount} 截止</span></div>` : ''}
-              ${day.planCount ? `<div class="pulse-bar-row"><span class="pulse-dot is-plan"></span><span>${day.planCount} 计划</span></div>` : ''}
-            </div>
-            <div class="pulse-heat-track" aria-hidden="true">
-              ${day.officialCount ? `<span class="pulse-seg is-official w-${Math.min(3, day.officialCount)}"></span>` : ''}
-              ${day.planCount ? `<span class="pulse-seg is-plan w-${Math.min(3, day.planCount)}"></span>` : ''}
-            </div>
-          </button>
-        `).join('')}
-      </div>
-    </section>`;
-  }
-
-  // ==================== Page 1: Today Command Deck ====================
-  function renderOverviewPage() {
-    const now = Date.now();
-    const hour = new Date(now).getHours();
-    const greeting = hour < 11 ? '早安' : hour < 14 ? '午安' : hour < 19 ? '下午好' : '晚上好';
-    const dayLabel = new Date(now).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
-
-    const allTasks = tasks();
-    const homeTasks = allTasks.filter((t) => t.home_preference !== 'hidden');
-
-    const upcomingOfficial = homeTasks
-      .filter((t) => t.kind === 'canvas' && !taskView(t).received && t.status !== 'archived' && (t.source_due_at || t.recorded_source_due_at || t.source_due))
-      .filter((t) => {
-        const d = ts(t.source_due_at || t.recorded_source_due_at || t.source_due);
-        if (d === null || d > now + 7 * 86400000) return false;
-        if (selectedPulseDate && dayKeyLocal(d) !== selectedPulseDate) return false;
-        return true;
-      })
-      .sort((a, b) => (ts(a.source_due_at || a.source_due) ?? Infinity) - (ts(b.source_due_at || b.source_due) ?? Infinity));
-
-    const endOfToday = new Date(now);
-    endOfToday.setHours(23, 59, 59, 999);
-    const personalPlansAll = homeTasks.filter((t) => {
-      if (!taskView(t).personal_remaining) return false;
-      const target = taskTarget(t);
-      if (selectedPulseDate) return target !== null && dayKeyLocal(ts(target)) === selectedPulseDate;
-      return hasPersonalPlan(t) || t.status === 'doing' || (target !== null && ts(target) <= endOfToday.getTime());
-    });
-    const visiblePlans = expandTodayPlans ? personalPlansAll : personalPlansAll.slice(0, 4);
-
-    const verifyList = allTasks.filter((t) => taskView(t).needs_verification && !taskView(t).history);
-    const importantNews = activities().filter((n) => n.source_changes?.length || n.priority?.important || !n.read).slice(0, 4);
-    const unreadNewsCount = activities().filter((n) => !n.read).length;
-
-    const metricsHtml = `<section class="bento-metrics" aria-label="关键指标">
-      <button type="button" class="metric-card${upcomingOfficial.length ? ' is-hot' : ''}" data-kind="deadline" data-go="tasks?view=pending">
-        <div class="metric-top">
-          <span class="metric-label">7 日截止</span>
-          <span class="metric-icon"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
-        </div>
-        <div class="metric-value-row">
-          <strong class="metric-value">${upcomingOfficial.length}</strong>
-        </div>
-      </button>
-      <button type="button" class="metric-card" data-kind="plan" data-go="tasks?view=all">
-        <div class="metric-top">
-          <span class="metric-label">近期安排</span>
-          <span class="metric-icon"><svg class="ico" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></span>
-        </div>
-        <div class="metric-value-row">
-          <strong class="metric-value">${personalPlansAll.length}</strong>
-        </div>
-      </button>
-      <button type="button" class="metric-card" data-kind="changes" data-go="news">
-        <div class="metric-top">
-          <span class="metric-label">未读动态</span>
-          <span class="metric-icon"><svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></span>
-        </div>
-        <div class="metric-value-row">
-          <strong class="metric-value">${unreadNewsCount}</strong>
-        </div>
-      </button>
-      <button type="button" class="metric-card" data-kind="verify" data-go="tasks?view=verify">
-        <div class="metric-top">
-          <span class="metric-label">待核对</span>
-          <span class="metric-icon"><svg class="ico" viewBox="0 0 24 24"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.6 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0Z"/></svg></span>
-        </div>
-        <div class="metric-value-row">
-          <strong class="metric-value">${verifyList.length}</strong>
-        </div>
-      </button>
-    </section>`;
-
-    const plansHtml = visiblePlans.length
-      ? `<div class="stack-list">${visiblePlans.map((t) => {
-          const v = taskView(t);
-          const pFile = primaryFileFor(t);
-          const target = taskTarget(t);
-          const tone = toneFor(t);
-          return `<div class="agenda-card" data-tone="${tone}">
-            <button type="button" class="check-circle${t.status === 'done' ? ' checked' : ''}" data-complete="${E(t.key)}" aria-label="标记完成 ${E(t.title)}"></button>
-            <button type="button" class="agenda-main" data-task="${E(t.key)}">
-              <strong>${E(t.title)}</strong>
-              <span class="agenda-meta">
-                <span class="course-badge" data-tone="${tone}">${E(courseCode(t))}</span>
-                ${v.received ? '<span class="pill is-good">已提交</span>' : ''}
-                ${target ? `<span class="pill is-plan">${fmtDate(target)}</span>` : '<span class="pill is-plan">进行中</span>'}
-              </span>
-            </button>
-            <div class="row-actions">
-              <button type="button" class="btn btn-xs btn-soft" data-focus-task="${E(t.key)}">专注</button>
-              ${pFile ? `<button type="button" class="btn btn-xs btn-soft" data-file="${E(pFile.key)}">原件</button>` : ''}
-              ${(t.kind === 'manual' || target !== null) ? `<button type="button" class="btn btn-xs btn-plan" data-postpone-tomorrow="${E(t.key)}">明天</button>` : ''}
-            </div>
-          </div>`;
-        }).join('')}</div>${personalPlansAll.length > 4 ? `<div class="row-actions"><button type="button" id="toggle-expand-plans" class="btn btn-xs btn-ghost">${expandTodayPlans ? '收起' : `展开其余 ${personalPlansAll.length - 4} 项 →`}</button></div>` : ''}`
-      : `<div class="empty-card">
-          <strong>${selectedPulseDate ? `${E(selectedPulseDate)} 暂无个人安排` : '今日暂无个人安排'}</strong>
-          <button type="button" class="btn btn-sm btn-plan" data-new-task>+ 新建待办</button>
-        </div>`;
-
-    const dueHtml = upcomingOfficial.length
-      ? `<div class="stack-list">${upcomingOfficial.slice(0, 4).map((t) => {
-          const pill = canvasStatusPill(t);
-          const due = canvasDueText(t);
-          const pFile = primaryFileFor(t);
-          const tone = toneFor(t);
-          return `<div class="agenda-card" data-tone="${tone}">
-            <button type="button" class="agenda-main" data-task="${E(t.key)}">
-              <strong>${E(t.title)}</strong>
-              <span class="agenda-meta">
-                <span class="course-badge" data-tone="${tone}">${E(courseCode(t))}</span>
-                <span class="pill ${pill.cls}">${E(pill.text)}</span>
-                <span class="due-text ${due.isDueHot ? 'is-hot' : ''}">${E(due.text)}</span>
-              </span>
-            </button>
-            <div class="row-actions">
-              ${pFile ? `<button type="button" class="btn btn-xs btn-soft" data-file="${E(pFile.key)}">原件</button>` : ''}
-              <button type="button" class="btn btn-xs btn-soft" data-task="${E(t.key)}">详情</button>
-            </div>
-          </div>`;
-        }).join('')}</div>`
-      : `<div class="empty-card">
-          <strong>${selectedPulseDate ? `${E(selectedPulseDate)} 暂无截止` : '未来 7 天暂无未交截止'}</strong>
-          ${verifyList.length ? `<button type="button" class="btn btn-sm btn-soft" data-go="tasks?view=verify">${verifyList.length} 项待核对 →</button>` : ''}
-        </div>`;
-
-    const coursesHtml = courses().length
-      ? `<section class="section-card">
-          <div class="section-head">
-            <div class="section-title-wrap">
-              <h2>课程</h2>
-              <span class="section-count">${courses().length}</span>
-            </div>
-            <button type="button" class="btn btn-xs btn-soft" data-open-course-manager>管理</button>
-          </div>
-          <div class="course-grid">
-            ${courses().map((c) => {
-              const sc = scopeOf(c);
-              const tone = toneFor(c);
-              const cTasks = allTasks.filter((t) => scopeOf(t) === sc);
-              const pending = cTasks.filter((t) => taskView(t).pending || taskView(t).needs_verification).length;
-              const availFiles = fileEntries().filter((f) => scopeOf(f) === sc && f.status === 'AVAILABLE').length;
-              return `<a class="course-card" href="#course?id=${E(encodeURIComponent(sc))}" data-tone="${tone}">
-                <div class="course-card-head">
-                  <span class="course-badge" data-tone="${tone}">${E(courseCode(c))}</span>
-                  <span class="meta">↗</span>
-                </div>
-                <div class="course-card-name">${E(courseFullTitle(c))}</div>
-                <div class="course-card-foot">
-                  <span>${pending} 待办</span>
-                  <span>${availFiles} 资料</span>
-                </div>
-              </a>`;
-            }).join('')}
-          </div>
-        </section>`
-      : `<section class="section-card">
-          <div class="empty-card">
-            <strong>尚未选择课程</strong>
-            <div class="row-actions">
-              <button type="button" class="btn btn-sm btn-primary" data-open-sync-modal>连接并同步课程</button>
-              <button type="button" class="btn btn-sm btn-soft" data-open-course-manager>管理课程</button>
-            </div>
-          </div>
-        </section>`;
-
-    const updatesHtml = importantNews.length
-      ? `<div class="stack-list">${importantNews.map((n) => {
-          const dueChange = (n.source_changes || []).find((c) => c.changed_fields?.includes('due_at'));
-          const tone = toneFor(n);
-          return `<div class="update-item${n.read ? '' : ' unread'}">
-            <button type="button" class="update-item-btn" data-news="${E(n.key)}">
-              <strong>${E(n.title)}</strong>
-              <span class="update-meta">
-                <span class="course-badge" data-tone="${tone}">${E(courseCode(n))}</span>
-                <span>${fmtDate(n.activity_time || n.published_at)}</span>
-                ${dueChange ? `<span class="diff-chip"><s>${fmtDate(dueChange.date_before)}</s> → ${fmtDate(dueChange.date_after)}</span>` : ''}
-              </span>
-            </button>
-            ${!n.read ? `<button type="button" class="btn btn-xs btn-soft" data-read="${E(n.key)}">已读</button>` : ''}
-          </div>`;
-        }).join('')}</div>`
-      : '<p class="meta">暂无新动态</p>';
-
-    const asideHtml = `<aside class="today-aside">
-      <div class="spotlight-archive-card">
-        <h3>离线学期档案</h3>
-        <p>课件、作业与笔记一键打包</p>
-        <div class="spotlight-actions">
-          <button type="button" class="spotlight-btn primary" data-go="settings?section=archive">导出档案 →</button>
-        </div>
-      </div>
-
-      <section class="section-card">
-        <div class="section-head">
-          <div class="section-title-wrap">
-            <h2>近期动态</h2>
-            ${unreadNewsCount ? `<span class="section-count">${unreadNewsCount}</span>` : ''}
-          </div>
-          <a href="#news" class="btn btn-xs btn-ghost">全部 →</a>
-        </div>
-        ${updatesHtml}
-      </section>
-    </aside>`;
-
-    return {
-      eyebrow: dayLabel,
-      title: greeting,
-      contextBadge: S.demo_semester ? { text: '演示模式', cls: '' } : null,
-      actionsHtml: `<button type="button" class="btn btn-soft" data-go="tasks">所有任务</button><button type="button" class="btn btn-primary" data-new-task>+ 新建待办</button>`,
-      html: `
-        ${renderUndoBanner()}
-        ${metricsHtml}
-        ${renderPulseStrip(allTasks)}
-        <div class="today-grid">
-          <div class="today-main">
-            <section class="section-card">
-              <div class="section-head">
-                <div class="section-title-wrap">
-                  <h2>今日安排</h2>
-                  <span class="section-count is-plan">${personalPlansAll.length}</span>
-                </div>
-              </div>
-              ${plansHtml}
-            </section>
-
-            <section class="section-card">
-              <div class="section-head">
-                <div class="section-title-wrap">
-                  <h2>近期截止</h2>
-                  <span class="section-count is-danger">${upcomingOfficial.length}</span>
-                </div>
-                <a href="#tasks" class="btn btn-xs btn-ghost">全部 →</a>
-              </div>
-              ${dueHtml}
-            </section>
-
-            ${coursesHtml}
-          </div>
-          ${asideHtml}
-        </div>
-      `,
-    };
-  }
-
-  // ==================== Page 2: Tasks Dual-Track Workspace ====================
-  function filterTask(t) {
-    const v = taskView(t);
-    const q = taskSearch.trim().toLowerCase();
-    if (q) {
-      const hay = `${t.title || ''} ${courseCode(t)} ${courseFullTitle(t)} ${t.text || ''} ${t.note || ''}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    if (taskCourseFilter && scopeOf(t) !== taskCourseFilter) return false;
-    if (taskSourceFilter === 'received' && !v.received) return false;
-    if (taskSourceFilter === 'obligation' && !v.source_obligation) return false;
-    if (taskSourceFilter === 'verify' && !v.needs_verification) return false;
-    if (taskPersonalFilter === 'planned' && !hasPersonalPlan(t)) return false;
-    if (taskPersonalFilter !== 'all' && taskPersonalFilter !== 'planned' && t.status !== taskPersonalFilter) return false;
-    return true;
-  }
-
-  function inTaskTab(t, tab = taskViewTab) {
-    const v = taskView(t);
-    if (tab === 'all') return true;
-    if (tab === 'pending') return Boolean(v.pending);
-    if (tab === 'verify') return Boolean(v.needs_verification && !v.history);
-    if (tab === 'history') return Boolean(v.history);
-    return true;
-  }
-
-  function renderTaskRowHtml(t) {
-    const v = taskView(t);
-    const pill = canvasStatusPill(t);
-    const due = canvasDueText(t);
-    const pFile = primaryFileFor(t);
-    const target = taskTarget(t);
-    const tone = toneFor(t);
-    const isSel = drawer?.kind === 'task' && drawer.key === t.key;
-    const isChecked = selectedTaskKeys.has(t.key);
-    const showSub = Boolean((v.received && t.status !== 'done') || t.note);
-    const showPersonalStatus = t.status && t.status !== 'todo';
-
-    return `<div class="task-row${isSel ? ' selected' : ''}${v.strike_title ? ' is-struck' : ''}" data-tone="${tone}">
-      ${batchMode
-        ? `<input type="checkbox" class="batch-check" data-select-task="${E(t.key)}" aria-label="选择 ${E(t.title)}" ${isChecked ? 'checked' : ''}>`
-        : `<button type="button" class="check-circle${t.status === 'done' ? ' checked' : ''}" data-complete="${E(t.key)}" aria-label="标记完成 ${E(t.title)}"></button>`}
-      <button type="button" class="task-row-main" data-task="${E(t.key)}">
-        <span class="row-copy">
-          <span class="row-title-line">
-            <span class="course-badge" data-tone="${tone}">${E(courseCode(t))}</span>
-            <span class="row-title">${E(t.title)}</span>
-          </span>
-          ${showSub ? `<span class="row-sub">
-            ${v.received && t.status !== 'done' ? '<span class="pill is-good">已交 · 待复盘</span>' : ''}
-            ${t.note ? `<span>${E(t.note.slice(0, 44))}</span>` : ''}
-          </span>` : ''}
-        </span>
-        <span class="track-facts">
-          <span class="pill ${pill.cls}">${E(pill.text)}</span>
-          <span class="due-text ${due.isDueHot ? 'is-hot' : ''}">${E(due.text)}</span>
-        </span>
-        <span class="track-personal">
-          ${showPersonalStatus ? `<span class="pill is-plan">${E(TASK_STATUS_LABELS[t.status] || '进行中')}</span>` : ''}
-          ${target ? `<span class="plan-subtext">${fmtDate(target)}</span>` : ''}
-        </span>
-      </button>
-      <div class="row-actions">
-        ${pFile ? `<button type="button" class="btn btn-xs btn-soft" data-file="${E(pFile.key)}">原件</button>` : ''}
-      </div>
+    if (!lastSingleUndo) return '';
+    return `<div class="undo-bar" role="status">
+      <span>已更新「${E(lastSingleUndo.title)}」</span>
+      <button type="button" id="undo-action" class="btn btn-xs btn-primary" data-single-undo="true">撤销</button>
     </div>`;
   }
 
-  function renderKanbanBoard(base) {
-    const columns = [
-      { id: 'todo', title: '待处理', countCls: '', list: base.filter((t) => (t.status || 'todo') === 'todo' && !taskView(t).needs_verification && !taskView(t).history) },
-      { id: 'doing', title: '进行中', countCls: 'is-plan', list: base.filter((t) => t.status === 'doing' && !taskView(t).history) },
-      { id: 'verify', title: '待核对', countCls: 'is-danger', list: base.filter((t) => taskView(t).needs_verification && !taskView(t).history && t.status !== 'doing') },
-      { id: 'done', title: '已完成', countCls: '', list: base.filter((t) => t.status === 'done') },
-    ];
-    return `<div class="kanban-board">
-      ${columns.map((col) => `
-        <section class="kanban-col" data-kanban-col="${col.id}">
-          <div class="kanban-col-head">
-            <h3>${col.title}</h3>
-            <span class="section-count ${col.countCls}">${col.list.length}</span>
-          </div>
-          ${col.list.slice(0, 12).map((t) => {
-            const tone = toneFor(t);
-            const pill = canvasStatusPill(t);
-            const due = canvasDueText(t);
-            const target = taskTarget(t);
-            const nextMove = t.status === 'done'
-              ? { status: 'todo', label: '恢复' }
-              : t.status === 'doing'
-                ? { status: 'done', label: '完成 ✓' }
-                : { status: 'doing', label: '开始 →' };
-            return `<article class="kanban-card" data-tone="${tone}">
-              <button type="button" class="kanban-card-title" data-task="${E(t.key)}">${E(t.title)}</button>
-              <div class="kanban-card-meta">
-                <span class="course-badge" data-tone="${tone}">${E(courseCode(t))}</span>
-                <span class="pill ${pill.cls}">${E(pill.text)}</span>
-              </div>
-              <div class="kanban-card-meta">
-                <span>${E(due.text)}</span>
-                ${target ? `<span class="plan-subtext">${fmtDate(target)}</span>` : ''}
-              </div>
-              <div class="kanban-card-foot">
-                <button type="button" class="btn btn-xs btn-soft" data-focus-task="${E(t.key)}">专注</button>
-                <button type="button" class="btn btn-xs btn-plan" data-move-task="${E(t.key)}" data-next-status="${nextMove.status}">${nextMove.label}</button>
-              </div>
-            </article>`;
-          }).join('')}
-        </section>
-      `).join('')}
-    </div>`;
-  }
-
-  function renderTasksListInner(base, rows) {
-    return `${batchMode && taskLayoutMode === 'list' ? `<div class="batch-bar">
-      <div class="batch-left">
-        <label><input type="checkbox" id="batch-select-all" ${rows.length && rows.every((t) => selectedTaskKeys.has(t.key)) ? 'checked' : ''}> 全选 ${rows.length} 项</label>
-        <span>已选 ${selectedTaskKeys.size}</span>
-      </div>
-      <div class="batch-right">
-        <button type="button" class="btn btn-xs btn-plan" data-bulk-status="doing" ${selectedTaskKeys.size ? '' : 'disabled'}>进行中</button>
-        <button type="button" class="btn btn-xs btn-plan" data-bulk-status="done" ${selectedTaskKeys.size ? '' : 'disabled'}>个人完成</button>
-        <button type="button" class="btn btn-xs btn-soft" data-bulk-status="archived" ${selectedTaskKeys.size ? '' : 'disabled'}>归档</button>
-        <button type="button" class="btn btn-xs btn-soft" data-bulk-status="todo" ${selectedTaskKeys.size ? '' : 'disabled'}>恢复</button>
-      </div>
-    </div>` : ''}
-    ${taskLayoutMode === 'board'
-      ? renderKanbanBoard(base)
-      : rows.length
-        ? `<div class="stack-list">${rows.map(renderTaskRowHtml).join('')}</div>`
-        : `<div class="empty-card">
-            <strong>没有匹配任务</strong>
-            <button type="button" class="btn btn-sm btn-soft" id="reset-task-filters">查看全部</button>
-          </div>`}`;
-  }
-
-  function computedTaskRows() {
-    const base = tasks().filter(filterTask);
-    const sortFn = taskSort === 'title'
-      ? (a, b) => (a.title || '').localeCompare(b.title || '')
-      : taskSort === 'date'
-        ? (a, b) => (ts(a.source_due_at || a.source_due) ?? Infinity) - (ts(b.source_due_at || b.source_due) ?? Infinity)
-        : (a, b) => (ts(taskTarget(a)) ?? ts(a.source_due_at || a.source_due) ?? Infinity) - (ts(taskTarget(b)) ?? ts(b.source_due_at || b.source_due) ?? Infinity);
-    const rows = base.filter((t) => inTaskTab(t)).sort(sortFn);
-    return { base, rows };
-  }
-
-  function renderTasksPage() {
-    const { base, rows } = computedTaskRows();
-    const tabs = [
-      ['pending', '待处理'],
-      ['verify', '待核对'],
-      ['all', '全部'],
-      ['history', '历史'],
-    ];
-
-    return {
-      title: '任务',
-      actionsHtml: `<div class="segmented" aria-label="视图模式">
-        <button type="button" data-task-layout="list" class="${taskLayoutMode === 'list' ? 'selected' : ''}">清单</button>
-        <button type="button" data-task-layout="board" class="${taskLayoutMode === 'board' ? 'selected' : ''}">看板</button>
-      </div><button type="button" class="btn btn-soft" data-download-ics="both">导出 .ics</button><button type="button" class="btn btn-soft" id="batch-toggle">${batchMode ? '完成' : '批量'}</button><button type="button" class="btn btn-primary" data-new-task>+ 新建</button>`,
-      html: `
-        ${renderUndoBanner()}
-        <div class="toolbar-wrap">
-          <div class="toolbar">
-            <div class="search-box">
-              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-              <input type="search" id="task-search" value="${E(taskSearch)}" placeholder="搜索任务或笔记…">
-            </div>
-            <div class="toolbar-controls">
-              <select id="task-source-filter" class="ck-select" aria-label="来源过滤">
-                <option value="all"${taskSourceFilter === 'all' ? ' selected' : ''}>全部状态</option>
-                <option value="obligation"${taskSourceFilter === 'obligation' ? ' selected' : ''}>待提交</option>
-                <option value="verify"${taskSourceFilter === 'verify' ? ' selected' : ''}>待核对</option>
-                <option value="received"${taskSourceFilter === 'received' ? ' selected' : ''}>已提交</option>
-              </select>
-              <select id="task-sort" class="ck-select" aria-label="排序方式">
-                <option value="personal"${taskSort === 'personal' ? ' selected' : ''}>个人目标</option>
-                <option value="date"${taskSort === 'date' ? ' selected' : ''}>官方截止</option>
-                <option value="title"${taskSort === 'title' ? ' selected' : ''}>标题</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="chip-strip">
-            <button type="button" class="filter-chip${taskCourseFilter === '' ? ' selected' : ''}" data-task-course="">全部课程</button>
-            ${courses().map((c) => {
-              const sc = scopeOf(c);
-              return `<button type="button" class="filter-chip${taskCourseFilter === sc ? ' selected' : ''}" data-task-course="${E(sc)}">${E(courseCode(c))}</button>`;
-            }).join('')}
-          </div>
-
-          ${taskLayoutMode === 'list' ? `<div class="segmented" role="tablist" aria-label="任务分栏">
-            ${tabs.map(([id, label]) => `<button type="button" data-task-tab="${id}" class="${taskViewTab === id ? 'selected' : ''}">${label} <small>${base.filter((t) => inTaskTab(t, id)).length}</small></button>`).join('')}
-          </div>` : ''}
-        </div>
-
-        <div id="tasks-list-region">${renderTasksListInner(base, rows)}</div>
-      `,
-    };
-  }
-
-  // ==================== Page 3: Course Workspace ====================
-  function renderCoursePage(r) {
-    const courseId = r.q.get('id') || '';
-    const c = courses().find((x) => scopeOf(x) === courseId) || courses()[0];
-    if (!c) {
-      return {
-        title: '暂无课程',
-        actionsHtml: '<button type="button" class="btn btn-primary" data-open-course-manager>选择课程</button>',
-        html: '<div class="empty-card"><strong>请先选择课程</strong><button type="button" class="btn btn-sm btn-primary" data-open-sync-modal>同步课程</button></div>',
-      };
-    }
-    const sc = scopeOf(c);
-    const tone = toneFor(c);
-    const cTasks = tasks().filter((t) => scopeOf(t) === sc);
-    const cFiles = fileEntries().filter((f) => scopeOf(f) === sc);
-    const cNews = activities().filter((n) => scopeOf(n) === sc);
-    const subTab = r.q.get('tab') || 'tasks';
-
-    const bodyHtml = subTab === 'files'
-      ? (cFiles.length ? `<div class="files-grid">${cFiles.map(renderFileRowHtml).join('')}</div>` : '<div class="empty-card"><strong>暂无课件记录</strong></div>')
-      : subTab === 'news'
-        ? (cNews.length ? `<div class="stack-list">${cNews.map(renderNewsRowHtml).join('')}</div>` : '<div class="empty-card"><strong>暂无课程动态</strong></div>')
-        : (cTasks.length ? `<div class="stack-list">${cTasks.map(renderTaskRowHtml).join('')}</div>` : '<div class="empty-card"><strong>暂无课程任务</strong></div>');
-
-    return {
-      eyebrow: c.term?.name || '',
-      title: courseFullTitle(c),
-      contextBadge: { text: courseCode(c), cls: '' },
-      actionsHtml: `<a href="#files" class="btn btn-soft">资料</a><button type="button" class="btn btn-primary" data-new-task="${E(sc)}">+ 新建</button>`,
-      html: `
-        <section class="course-hero" data-tone="${tone}">
-          <div class="meta">${cTasks.length} 任务 · ${cFiles.filter((f) => f.status === 'AVAILABLE').length}/${cFiles.length} 资料 · ${cNews.length} 动态</div>
-          <div class="segmented">
-            <a class="btn btn-xs${subTab === 'tasks' ? ' btn-primary' : ' btn-ghost'}" href="#course?id=${E(encodeURIComponent(sc))}&tab=tasks">任务 (${cTasks.length})</a>
-            <a class="btn btn-xs${subTab === 'files' ? ' btn-primary' : ' btn-ghost'}" href="#course?id=${E(encodeURIComponent(sc))}&tab=files">资料 (${cFiles.length})</a>
-            <a class="btn btn-xs${subTab === 'news' ? ' btn-primary' : ' btn-ghost'}" href="#course?id=${E(encodeURIComponent(sc))}&tab=news">动态 (${cNews.length})</a>
-          </div>
-        </section>
-        ${bodyHtml}
-      `,
-    };
-  }
-
-  // ==================== Page 4: News & Source Changes ====================
-  function renderNewsRowHtml(n) {
-    const dueChange = (n.source_changes || []).find((c) => c.changed_fields?.includes('due_at'));
-    const tone = toneFor(n);
-    const hasImportant = Boolean(n.source_changes?.length || n.priority?.important);
-    return `<div class="update-item${n.read ? '' : ' unread'}" data-tone="${tone}">
-      <button type="button" class="update-item-btn" data-news="${E(n.key)}">
-        <strong>${E(n.title)}</strong>
-        <span class="update-meta">
-          <span class="course-badge" data-tone="${tone}">${E(courseCode(n))}</span>
-          <span>${fmtDate(n.activity_time || n.published_at)}</span>
-          ${dueChange ? `<span class="diff-chip"><s>${fmtDate(dueChange.date_before)}</s> → ${fmtDate(dueChange.date_after)}</span>` : ''}
-          ${n.change_labels?.length && !dueChange ? `<span class="pill is-warn">${E(n.change_labels[0])}</span>` : ''}
-          ${hasImportant && !n.change_labels?.length ? '<span class="pill is-primary">重要</span>' : ''}
-        </span>
-      </button>
-      <div class="row-actions">
-        <button type="button" class="btn btn-xs btn-soft" data-read="${E(n.key)}">${n.read ? '标未读' : '已读'}</button>
-      </div>
-    </div>`;
-  }
-
-  function renderNewsPage() {
-    const all = activities();
-    const list = all.filter((n) => {
-      if (newsFilter === 'unread') return !n.read;
-      if (newsFilter === 'important') return Boolean(n.source_changes?.length || n.priority?.important);
+  function renderDuePage() {
+    const q = dueSearch.trim().toLowerCase();
+    const allItems = tasks().map((t) => ({ t, info: classifyTask(t) }));
+    const filtered = allItems.filter(({ t }) => {
+      if (dueCourseFilter && scopeOf(t) !== dueCourseFilter) return false;
+      if (q && !`${t.title || ''} ${courseCode(t)} ${courseFullTitle(t)} ${t.note || ''}`.toLowerCase().includes(q)) return false;
       return true;
     });
-    const unreadKeys = all.filter((n) => !n.read).map((n) => n.key);
+
+    const upcoming = filtered
+      .filter((x) => x.info.bucket === 'upcoming')
+      .sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity));
+    const overdue = filtered
+      .filter((x) => x.info.bucket === 'overdue')
+      .sort((a, b) => (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0));
+    const submitted = filtered
+      .filter((x) => x.info.bucket === 'submitted')
+      .sort((a, b) => (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0));
+    const allSorted = [...upcoming, ...overdue, ...filtered.filter((x) => x.info.bucket === 'handled'), ...submitted];
+
+    const totalAvailFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
+    const totalFiles = fileEntries().length;
+
+    let listHtml = '';
+    if (dueTab === 'pending') {
+      listHtml = `
+        <section class="section-block" aria-label="即将截止">
+          <div class="section-head">
+            <div class="section-title-wrap">
+              <h2>即将截止</h2>
+              <span class="section-count is-primary">${upcoming.length}</span>
+            </div>
+          </div>
+          ${upcoming.length
+            ? `<div class="stack-list">${upcoming.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
+            : `<div class="empty-card"><strong>暂无即将截止的未交作业</strong><button type="button" class="btn btn-sm btn-soft" data-new-task>+ 新建待办</button></div>`}
+        </section>
+        ${overdue.length ? `
+          <section class="section-block" id="overdue-section" aria-label="已过截止未提交">
+            <div class="section-head">
+              <div class="section-title-wrap">
+                <h2>已过截止 · 未提交</h2>
+                <span class="section-count is-danger">${overdue.length}</span>
+              </div>
+            </div>
+            <div class="stack-list">${overdue.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
+          </section>
+        ` : ''}
+      `;
+    } else if (dueTab === 'submitted') {
+      listHtml = submitted.length
+        ? `<div class="stack-list">${submitted.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
+        : '<div class="empty-card"><strong>暂无已提交记录</strong></div>';
+    } else {
+      listHtml = allSorted.length
+        ? `<div class="stack-list">${allSorted.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
+        : '<div class="empty-card"><strong>暂无作业</strong></div>';
+    }
 
     return {
-      title: '动态',
-      actionsHtml: unreadKeys.length
-        ? `<button type="button" class="btn btn-soft" id="read-all-news">全部已读 (${unreadKeys.length})</button>`
-        : '',
+      title: '待交',
+      contextBadge: S?.demo_semester ? { text: '演示模式' } : null,
+      actionsHtml: `<button type="button" class="btn btn-soft" data-download-ics="both">导出 .ics</button><button type="button" class="btn btn-primary" data-new-task>+ 待办</button>`,
       html: `
-        <div class="segmented">
-          <button type="button" data-news-filter="all" class="${newsFilter === 'all' ? 'selected' : ''}">全部 <small>${all.length}</small></button>
-          <button type="button" data-news-filter="important" class="${newsFilter === 'important' ? 'selected' : ''}">重要变更 <small>${all.filter((n) => n.source_changes?.length || n.priority?.important).length}</small></button>
-          <button type="button" data-news-filter="unread" class="${newsFilter === 'unread' ? 'selected' : ''}">未读 <small>${unreadKeys.length}</small></button>
+        ${renderOnboardingBanner()}
+        ${renderUndoBanner()}
+        <section class="summary-strip" aria-label="关键统计">
+          <button type="button" class="stat-tile is-primary" data-due-tab="pending">
+            <span>即将截止</span>
+            <strong>${upcoming.length}</strong>
+          </button>
+          <button type="button" class="stat-tile${overdue.length ? ' is-danger' : ''}" data-scroll-overdue>
+            <span>已过截止未交</span>
+            <strong>${overdue.length}</strong>
+          </button>
+          <button type="button" class="stat-tile is-good" data-go="files">
+            <span>本地课件</span>
+            <strong>${totalAvailFiles}/${totalFiles}</strong>
+          </button>
+        </section>
+
+        <div class="toolbar-wrap">
+          <div class="toolbar">
+            <div class="segmented" role="tablist" aria-label="作业分栏">
+              <button type="button" data-due-tab="pending" class="${dueTab === 'pending' ? 'selected' : ''}">待交 <small>${upcoming.length + overdue.length}</small></button>
+              <button type="button" data-due-tab="submitted" class="${dueTab === 'submitted' ? 'selected' : ''}">已提交 <small>${submitted.length}</small></button>
+              <button type="button" data-due-tab="all" class="${dueTab === 'all' ? 'selected' : ''}">全部 <small>${allSorted.length}</small></button>
+            </div>
+            <div class="search-box">
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input type="search" id="due-search" value="${E(dueSearch)}" placeholder="搜索作业…">
+            </div>
+          </div>
+          <div class="chip-strip">
+            <button type="button" class="filter-chip${dueCourseFilter === '' ? ' selected' : ''}" data-due-course="">全部课程</button>
+            ${courses().map((c) => {
+              const sc = scopeOf(c);
+              return `<button type="button" class="filter-chip${dueCourseFilter === sc ? ' selected' : ''}" data-due-course="${E(sc)}">${E(courseCode(c))}</button>`;
+            }).join('')}
+          </div>
         </div>
-        ${list.length
-          ? `<div class="stack-list">${list.map(renderNewsRowHtml).join('')}</div>`
-          : '<div class="empty-card"><strong>暂无动态</strong></div>'}
+
+        <div id="due-list-region">${listHtml}</div>
       `,
     };
   }
 
-  // ==================== Page 5: Local Course Files Library ====================
-  function extClass(name) {
+  // ==================== 页面 2：Finder 级双栏资料库 ====================
+  function extBadge(name) {
     const ext = String(name || '').split('.').pop().toLowerCase();
     if (ext === 'pdf') return { label: 'PDF', cls: 'is-pdf' };
-    if (['md', 'txt', 'rtf'].includes(ext)) return { label: ext.toUpperCase(), cls: 'is-md' };
-    if (['py', 'ipynb', 'js', 'json', 'sql', 'zip'].includes(ext)) return { label: ext.toUpperCase(), cls: 'is-code' };
+    if (['ppt', 'pptx', 'key'].includes(ext)) return { label: ext.toUpperCase(), cls: 'is-slide' };
+    if (['md', 'txt', 'doc', 'docx', 'rtf'].includes(ext)) return { label: ext.toUpperCase(), cls: 'is-md' };
+    if (['py', 'ipynb', 'js', 'json', 'sql', 'zip', 'tar', 'gz', 'csv', 'xlsx'].includes(ext)) return { label: ext.toUpperCase(), cls: 'is-code' };
     return { label: (ext || 'FILE').slice(0, 4).toUpperCase(), cls: '' };
   }
 
   function renderFileRowHtml(f) {
-    const ext = extClass(f.name || f.filename);
+    const ext = extBadge(f.name || f.filename);
     const tone = toneFor(f);
     const avail = f.status === 'AVAILABLE';
-    const folder = f.folder_path && f.folder_path !== '课程文件' ? f.folder_path : '';
+    const folder = f.folder_path && !['课程文件', 'course files', '历史附件'].includes(f.folder_path) ? f.folder_path : '';
     return `<div class="file-row" data-tone="${tone}">
       <div class="file-left">
         <span class="file-ext-badge ${ext.cls}">${E(ext.label)}</span>
         <div class="file-info">
-          <strong>${E(f.name || f.filename || '课程文件')}</strong>
+          <button type="button" class="file-name-btn" data-file="${E(f.key)}" title="${E(f.name || f.filename)}">${E(f.name || f.filename || '课程文件')}</button>
           <div class="file-meta">
             <span class="course-badge" data-tone="${tone}">${E(courseCode(f))}</span>
             <span>${fmtSize(f.size)}</span>
@@ -1134,45 +862,157 @@
       </div>
       <div class="row-actions">
         ${avail
-          ? `<button type="button" class="btn btn-xs btn-primary" data-file="${E(f.key)}">打开</button><button type="button" class="btn btn-xs btn-soft" data-reveal="${E(f.key)}" title="在 ${revealAppName()} 中显示">定位</button>`
+          ? `<button type="button" class="btn btn-xs btn-primary" data-file="${E(f.key)}">打开</button><button type="button" class="btn btn-xs btn-soft" data-reveal="${E(f.key)}" title="在 ${revealAppName()} 中定位">定位</button>`
           : `<button type="button" class="btn btn-xs btn-soft" data-download="${E(f.key)}">获取</button>`}
       </div>
     </div>`;
   }
 
-  function filteredFilesList() {
+  function filteredFiles(overrideScope = null) {
+    const scope = overrideScope !== null ? overrideScope : fileCourseFilter;
     const entries = fileEntries();
+    const tree = buildFolderTree(scope);
+    const folderSet = fileFolderKey ? descendantFolderKeys(fileFolderKey, tree.byKey) : null;
     const q = fileSearch.trim().toLowerCase();
-    return entries.filter((f) => {
-      if (fileCourseFilter && scopeOf(f) !== fileCourseFilter) return false;
+
+    const scoped = entries.filter((f) => !scope || scopeOf(f) === scope);
+    const rows = scoped.filter((f) => {
       if (fileOnlyAvail && f.status !== 'AVAILABLE') return false;
+      if (fileCategory !== 'all' && classifyFileCategory(f) !== fileCategory) return false;
+      if (folderSet && !folderSet.has(f.folder_key)) return false;
       if (q) {
-        const hay = `${f.name || ''} ${courseCode(f)} ${courseFullTitle(f)} ${f.folder_path || ''}`.toLowerCase();
+        const hay = `${f.name || ''} ${f.filename || ''} ${courseCode(f)} ${courseFullTitle(f)} ${f.folder_path || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
+    }).sort((a, b) => {
+      if ((a.status === 'AVAILABLE') !== (b.status === 'AVAILABLE')) return a.status === 'AVAILABLE' ? -1 : 1;
+      return String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true });
     });
+
+    return { scoped, rows, tree };
   }
 
-  function renderFilesListInner(filtered) {
-    return filtered.length
-      ? `<div class="files-grid">${filtered.map(renderFileRowHtml).join('')}</div>`
-      : '<div class="empty-card"><strong>暂无匹配课件</strong></div>';
+  function renderTwoPaneFilesHtml(overrideScope = null) {
+    const scope = overrideScope !== null ? overrideScope : fileCourseFilter;
+    const { scoped, rows, tree } = filteredFiles(overrideScope);
+    const missingInView = rows.filter((f) => f.status !== 'AVAILABLE' && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
+    const fd = S?.file_download || {};
+    const dlRunning = fd.status === 'running';
+
+    const catCounts = {
+      all: scoped.length,
+      lectures: scoped.filter((f) => classifyFileCategory(f) === 'lectures').length,
+      assignments: scoped.filter((f) => classifyFileCategory(f) === 'assignments').length,
+      exams: scoped.filter((f) => classifyFileCategory(f) === 'exams').length,
+    };
+
+    const categories = [
+      ['all', '全部文件', catCounts.all],
+      ['lectures', '课件讲义', catCounts.lectures],
+      ['assignments', '作业与实验', catCounts.assignments],
+      ['exams', '考试与模拟题', catCounts.exams],
+    ];
+
+    const activeFolderName = fileFolderKey ? (tree.byKey.get(fileFolderKey)?.name || '文件夹') : '';
+    const crumbParts = [
+      scope ? courseCode({ scope }) : '全部课程',
+      categories.find((c) => c[0] === fileCategory)?.[1] || '全部文件',
+      activeFolderName,
+    ].filter(Boolean);
+
+    return `
+      ${dlRunning ? `<div class="notice-banner is-plan"><span>${E(fd.message || '正在下载课件…')}</span></div>` : ''}
+      <div class="files-layout">
+        <aside class="folder-pane" aria-label="分类与文件夹">
+          <div>
+            <div class="pane-section-title">分类</div>
+            <div class="folder-list">
+              ${categories.map(([id, label, cnt]) => `
+                <button type="button" class="folder-item${fileCategory === id && !fileFolderKey ? ' active' : ''}" data-file-cat="${id}">
+                  <span class="folder-item-label"><span>${label}</span></span>
+                  <small>${cnt}</small>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+
+          <div>
+            <div class="pane-section-title">文件夹</div>
+            <div class="folder-list">
+              <button type="button" class="folder-item${!fileFolderKey ? ' active' : ''}" data-file-folder="">
+                <span class="folder-item-label"><span>全部目录</span></span>
+                <small>${scoped.length}</small>
+              </button>
+              ${(() => {
+                if (scope) {
+                  return tree.flat.slice(0, 80).map((fdItem) => `
+                    <button type="button" class="folder-item depth-${fdItem.depth}${fileFolderKey === fdItem.key ? ' active' : ''}" data-file-folder="${E(fdItem.key)}" title="${E(fdItem.name)}">
+                      <span class="folder-item-label">
+                        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                        <span>${E(fdItem.name)}</span>
+                      </span>
+                      <small>${fdItem.count}</small>
+                    </button>
+                  `).join('');
+                }
+                // 全部课程模式下按课程分组展示文件夹，避免不同课同名目录混在一起
+                const grouped = new Map();
+                for (const fdItem of tree.flat) {
+                  if (!grouped.has(fdItem.scope)) grouped.set(fdItem.scope, []);
+                  grouped.get(fdItem.scope).push(fdItem);
+                }
+                let out = '';
+                for (const [sc, list] of grouped.entries()) {
+                  const cnt = scoped.filter((f) => scopeOf(f) === sc).length;
+                  out += `<button type="button" class="folder-item" data-file-course="${E(sc)}">
+                    <span class="folder-item-label"><strong>${E(courseCode({ scope: sc }))}</strong></span>
+                    <small>${cnt}</small>
+                  </button>`;
+                  out += list.slice(0, 8).map((fdItem) => `
+                    <button type="button" class="folder-item depth-${Math.min(fdItem.depth + 1, 3)}${fileFolderKey === fdItem.key ? ' active' : ''}" data-file-folder="${E(fdItem.key)}" title="${E(fdItem.name)}">
+                      <span class="folder-item-label">
+                        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                        <span>${E(fdItem.name)}</span>
+                      </span>
+                      <small>${fdItem.count}</small>
+                    </button>
+                  `).join('');
+                }
+                return out;
+              })()}
+            </div>
+          </div>
+        </aside>
+
+        <section class="files-main-pane">
+          <div class="files-pane-head">
+            <div class="files-breadcrumb">${E(crumbParts.join(' / '))} · ${rows.length} 份</div>
+            <div class="row-actions">
+              ${missingInView.length && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-primary" id="batch-download-missing" data-batch-scope="${E(scope || '')}" data-batch-folder="${E(fileFolderKey || '')}" ${dlRunning ? 'disabled' : ''}>下载缺失 (${Math.min(missingInView.length, 50)}${missingInView.length > 50 ? '+' : ''})</button>` : ''}
+            </div>
+          </div>
+          ${rows.length
+            ? `<div class="files-list">${rows.slice(0, 200).map(renderFileRowHtml).join('')}</div>${rows.length > 200 ? `<p class="meta">仅显示前 200 项，请通过左侧文件夹或搜索精确定位。</p>` : ''}`
+            : '<div class="empty-card"><strong>当前筛选下暂无文件</strong></div>'}
+        </section>
+      </div>
+    `;
   }
 
   function renderFilesPage() {
     const entries = fileEntries();
-    const filtered = filteredFilesList();
-
+    const availCount = entries.filter((f) => f.status === 'AVAILABLE').length;
     return {
       title: '资料',
-      actionsHtml: `<button type="button" class="btn btn-soft" id="refresh-files-catalog">更新目录</button>`,
+      contextBadge: { text: `${availCount}/${entries.length} 本机就绪` },
+      actionsHtml: `<button type="button" class="btn btn-soft" id="open-courses-folder-btn">打开本地文件夹</button><button type="button" class="btn btn-soft" id="refresh-files-catalog">更新目录</button>`,
       html: `
         <div class="toolbar-wrap">
           <div class="toolbar">
             <div class="search-box">
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-              <input type="search" id="file-search" value="${E(fileSearch)}" placeholder="搜索资料…">
+              <input type="search" id="file-search" value="${E(fileSearch)}" placeholder="搜索文件名、讲义、模拟题…">
             </div>
             <label class="filter-chip${fileOnlyAvail ? ' selected' : ''}">
               <input type="checkbox" id="file-only-avail" ${fileOnlyAvail ? 'checked' : ''} hidden>
@@ -1183,16 +1023,122 @@
             <button type="button" class="filter-chip${fileCourseFilter === '' ? ' selected' : ''}" data-file-course="">全部 (${entries.length})</button>
             ${courses().map((c) => {
               const sc = scopeOf(c);
-              return `<button type="button" class="filter-chip${fileCourseFilter === sc ? ' selected' : ''}" data-file-course="${E(sc)}">${E(courseCode(c))}</button>`;
+              const cnt = entries.filter((f) => scopeOf(f) === sc).length;
+              return `<button type="button" class="filter-chip${fileCourseFilter === sc ? ' selected' : ''}" data-file-course="${E(sc)}">${E(courseCode(c))} (${cnt})</button>`;
             }).join('')}
           </div>
         </div>
-        <div id="files-list-region">${renderFilesListInner(filtered)}</div>
+        <div id="files-pane-region">${renderTwoPaneFilesHtml()}</div>
       `,
     };
   }
 
-  // ==================== Page 6: Settings & Semester Archive Export ====================
+  // ==================== 页面 3：关键动态提炼 + AI 中文总结 ====================
+  function renderNewsCardHtml(n) {
+    const tone = toneFor(n);
+    const info = analyzeNews(n);
+    return `<article class="news-card${n.read ? '' : ' unread'}" data-tone="${tone}">
+      <button type="button" class="news-card-btn" data-news="${E(n.key)}">
+        <div class="news-head-line">
+          <span class="course-badge" data-tone="${tone}">${E(courseCode(n))}</span>
+          <span class="pill ${info.tagCls}">${E(info.tag)}</span>
+          ${info.isAiDigest ? '<span class="pill is-plan">AI 摘要</span>' : ''}
+          <span class="news-title">${E(n.title)}</span>
+        </div>
+        ${info.digest ? `<div class="news-digest${info.isAiDigest ? ' is-ai' : ''}">${E(info.digest)}</div>` : ''}
+        <div class="news-meta-line">
+          <span>${fmtDate(n.activity_time || n.published_at)}</span>
+          ${info.dueChange ? `<span class="diff-chip"><s>${fmtDate(info.dueChange.date_before)}</s> → ${fmtDate(info.dueChange.date_after)}</span>` : ''}
+          ${info.highlights.map((h) => `<span class="pill">${E(h)}</span>`).join('')}
+        </div>
+      </button>
+      <div class="row-actions">
+        <button type="button" class="btn btn-xs btn-soft" data-read="${E(n.key)}">${n.read ? '标未读' : '已读'}</button>
+      </div>
+    </article>`;
+  }
+
+  function renderNewsPage() {
+    const all = activities().filter((n) => !newsCourseFilter || scopeOf(n) === newsCourseFilter);
+    const keyList = all.filter((n) => !n.read || analyzeNews(n).isKey);
+    const unreadList = all.filter((n) => !n.read);
+    const shown = newsFilter === 'key' ? keyList : (newsFilter === 'unread' ? unreadList : all);
+
+    return {
+      title: '动态',
+      actionsHtml: `${unreadList.length ? `<button type="button" class="btn btn-soft" id="read-all-news">全部已读 (${unreadList.length})</button>` : ''}<a href="#settings?section=ai" class="btn btn-soft">AI 总结设置</a>`,
+      html: `
+        <div class="toolbar-wrap">
+          <div class="segmented" role="tablist">
+            <button type="button" data-news-filter="key" class="${newsFilter === 'key' ? 'selected' : ''}">关键动态 <small>${keyList.length}</small></button>
+            <button type="button" data-news-filter="all" class="${newsFilter === 'all' ? 'selected' : ''}">全部 <small>${all.length}</small></button>
+            <button type="button" data-news-filter="unread" class="${newsFilter === 'unread' ? 'selected' : ''}">未读 <small>${unreadList.length}</small></button>
+          </div>
+          <div class="chip-strip">
+            <button type="button" class="filter-chip${newsCourseFilter === '' ? ' selected' : ''}" data-news-course="">全部课程</button>
+            ${courses().map((c) => {
+              const sc = scopeOf(c);
+              return `<button type="button" class="filter-chip${newsCourseFilter === sc ? ' selected' : ''}" data-news-course="${E(sc)}">${E(courseCode(c))}</button>`;
+            }).join('')}
+          </div>
+        </div>
+        ${shown.length
+          ? `<div class="stack-list">${shown.map(renderNewsCardHtml).join('')}</div>`
+          : '<div class="empty-card"><strong>暂无匹配动态</strong></div>'}
+      `,
+    };
+  }
+
+  // ==================== 页面 4：课程单页 ====================
+  function renderCoursePage(r) {
+    const cid = r.q.get('id') || '';
+    const c = courses().find((x) => scopeOf(x) === cid) || courses()[0];
+    if (!c) {
+      return {
+        title: '课程',
+        actionsHtml: '<button type="button" class="btn btn-primary" data-open-course-manager>选择课程</button>',
+        html: '<div class="empty-card"><strong>暂无已选课程</strong></div>',
+      };
+    }
+    const sc = scopeOf(c);
+    const subTab = r.q.get('tab') || 'due';
+    const cTasks = tasks().filter((t) => scopeOf(t) === sc).map((t) => ({ t, info: classifyTask(t) }));
+    const cPending = cTasks.filter((x) => x.info.bucket === 'upcoming' || x.info.bucket === 'overdue')
+      .sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity));
+    const cRest = cTasks.filter((x) => x.info.bucket !== 'upcoming' && x.info.bucket !== 'overdue');
+    const cNews = activities().filter((n) => scopeOf(n) === sc);
+    const cFilesCount = fileEntries().filter((f) => scopeOf(f) === sc).length;
+
+    let bodyHtml = '';
+    if (subTab === 'files') {
+      bodyHtml = renderTwoPaneFilesHtml(sc);
+    } else if (subTab === 'news') {
+      bodyHtml = cNews.length
+        ? `<div class="stack-list">${cNews.map(renderNewsCardHtml).join('')}</div>`
+        : '<div class="empty-card"><strong>暂无课程动态</strong></div>';
+    } else {
+      bodyHtml = `
+        ${cPending.length ? `<div class="stack-list">${cPending.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>` : '<div class="empty-card"><strong>本课程暂无待交作业</strong></div>'}
+        ${cRest.length ? `<div class="section-block"><div class="section-head"><h2>已提交 / 已处理</h2><span class="section-count">${cRest.length}</span></div><div class="stack-list">${cRest.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div></div>` : ''}
+      `;
+    }
+
+    return {
+      title: courseFullTitle(c),
+      contextBadge: { text: courseCode(c) },
+      actionsHtml: `<button type="button" class="btn btn-soft" id="open-courses-folder-btn">本地文件夹</button><button type="button" class="btn btn-primary" data-new-task="${E(sc)}">+ 待办</button>`,
+      html: `
+        <div class="segmented">
+          <a href="#course?id=${E(encodeURIComponent(sc))}&tab=due" class="${subTab === 'due' ? 'selected' : ''}">作业 <small>${cPending.length}/${cTasks.length}</small></a>
+          <a href="#course?id=${E(encodeURIComponent(sc))}&tab=files" class="${subTab === 'files' ? 'selected' : ''}">资料 <small>${cFilesCount}</small></a>
+          <a href="#course?id=${E(encodeURIComponent(sc))}&tab=news" class="${subTab === 'news' ? 'selected' : ''}">动态 <small>${cNews.length}</small></a>
+        </div>
+        ${bodyHtml}
+      `,
+    };
+  }
+
+  // ==================== 页面 5：设置（AI 中文翻译 + 本地/云盘同步 + 离线档案） ====================
   async function loadArchivePreview(force = false) {
     if (archivePreviewLoading || (archivePreviewData && !force)) return;
     archivePreviewLoading = true;
@@ -1203,118 +1149,271 @@
         archiveSelectedScopes = new Set((archivePreviewData.courses || []).map((c) => c.scope).filter(Boolean));
       }
       renderAll();
-    } catch (err) {
-      toast(`预览加载失败：${humanError(err)}`);
+    } catch {
+      // 忽略静默错误
     } finally {
       archivePreviewLoading = false;
     }
   }
 
   function renderSettingsPage() {
-    if (!archivePreviewData && !archivePreviewLoading) {
-      setTimeout(() => loadArchivePreview(false), 10);
-    }
+    if (!archivePreviewData && !archivePreviewLoading) setTimeout(() => loadArchivePreview(false), 10);
     const p = archivePreviewData;
     const stats = p?.summary || p || {};
     const themeChoice = currentThemeChoice();
     const appInfo = S?.application || {};
+    const ai = S?.ai_settings || { enabled: false, provider: 'compatible', base_url: 'https://api.openai.com/v1', model: '' };
+    const conn = ai.connection || {};
+    const cs = S?.cloud_sync || { status: 'idle', config: { type: 'disabled' }, last_result: {} };
+    const cCfg = cs.config || { type: 'disabled' };
+    const autoDl = Boolean(S?.workspace_preferences?.auto_download_files);
+    const availFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
+    const totalFiles = fileEntries().length;
 
     return {
       title: '设置',
+      contextBadge: { text: `v${appInfo.version || '6.4.0'}` },
       html: `
         <div class="settings-stack">
-          <section class="archive-hero-card" id="archive-section">
+          <section class="section-card" id="ai-section">
+            <div class="section-head">
+              <h2>AI 中文翻译与总结</h2>
+              <span class="pill ${ai.enabled ? 'is-good' : ''}">${ai.enabled ? (ai.provider === 'mock' ? '本地离线提取' : (conn.status === 'connected' ? '已连通' : '已启用')) : '未启用'}</span>
+            </div>
+
+            <form id="ai-settings-form" class="settings-stack">
+              <div class="chip-strip">
+                <label class="filter-chip${ai.enabled ? ' selected' : ''}">
+                  <input type="checkbox" name="enabled" ${ai.enabled ? 'checked' : ''}> 启用 AI 总结与翻译
+                </label>
+                <button type="button" class="btn btn-xs btn-soft" data-ai-preset="openai">OpenAI</button>
+                <button type="button" class="btn btn-xs btn-soft" data-ai-preset="deepseek">DeepSeek</button>
+                <button type="button" class="btn btn-xs btn-soft" data-ai-preset="gemini">Gemini</button>
+                <button type="button" class="btn btn-xs btn-soft" data-ai-preset="ollama">本地 Ollama</button>
+                <button type="button" class="btn btn-xs btn-soft" data-ai-preset="mock">本地离线提取</button>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="ai-provider">模式</label>
+                  <select id="ai-provider" name="provider" class="field-input">
+                    <option value="compatible"${ai.provider !== 'mock' ? ' selected' : ''}>OpenAI 兼容接口（中英翻译与深度总结）</option>
+                    <option value="mock"${ai.provider === 'mock' ? ' selected' : ''}>本地离线要点提取（零联网）</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="ai-model">模型名称</label>
+                  <input id="ai-model" name="model" class="field-input" value="${E(ai.model || '')}" placeholder="例如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash">
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="ai-base-url">API Base URL</label>
+                  <input id="ai-base-url" name="base_url" class="field-input" value="${E(ai.base_url || 'https://api.openai.com/v1')}" placeholder="https://api.openai.com/v1">
+                </div>
+                <div class="field-group">
+                  <label for="ai-api-key">API Key（写入系统钥匙串）</label>
+                  <input id="ai-api-key" name="api_key" type="password" autocomplete="off" class="field-input" placeholder="${ai.credential_status === 'present' ? '已保存，留空则沿用现有密钥' : 'sk-...'}">
+                </div>
+              </div>
+
+              ${conn.models?.length ? `<div class="chip-strip">
+                ${conn.models.slice(0, 8).map((m) => `<button type="button" class="filter-chip${ai.model === m ? ' selected' : ''}" data-pick-ai-model="${E(m)}">${E(m)}</button>`).join('')}
+              </div>` : ''}
+
+              ${conn.message ? `<div class="meta">${E(conn.message)}</div>` : ''}
+
+              <div class="row-actions">
+                <button type="submit" class="btn btn-primary" ${aiSaveBusy ? 'disabled' : ''}>${aiSaveBusy ? '保存中…' : '保存 AI 设置'}</button>
+                <button type="button" id="ai-test-btn" class="btn btn-soft" ${aiTestBusy || S?.demo_semester ? 'disabled' : ''}>${aiTestBusy ? '测试中…' : '测试连接'}</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="section-card" id="cloud-section">
+            <div class="section-head">
+              <h2>本地文件同步与云盘（可选）</h2>
+              <span class="pill is-good">${availFiles}/${totalFiles} 本机已缓存</span>
+            </div>
+
+            <div class="row-actions">
+              <label class="filter-chip${autoDl ? ' selected' : ''}">
+                <input type="checkbox" id="pref-auto-dl" ${autoDl ? 'checked' : ''} hidden>
+                ${autoDl ? '✓ ' : ''}同步后自动下载缺失课件到本地（不重复下载已有文件）
+              </label>
+              <button type="button" class="btn btn-sm btn-soft" id="open-courses-folder-btn">打开本地课程文件夹</button>
+            </div>
+
+            <form id="cloud-settings-form" class="settings-stack">
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="cloud-type">云盘上传方式（可选）</label>
+                  <select id="cloud-type" name="type" class="field-input">
+                    <option value="disabled"${cCfg.type === 'disabled' ? ' selected' : ''}>仅保存在本机</option>
+                    <option value="folder"${cCfg.type === 'folder' ? ' selected' : ''}>镜像到本地云盘目录（Google Drive / OneDrive / iCloud）</option>
+                    <option value="rclone"${cCfg.type === 'rclone' ? ' selected' : ''}>通过 rclone 上传到 Google Drive 等远端</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="cloud-remote">rclone 远端目标（rclone 模式）</label>
+                  <input id="cloud-remote" name="remote" class="field-input" value="${E(cCfg.remote || '')}" placeholder="例如 cityu:CityU-Study-Library">
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="cloud-folder">本地云盘目录路径（文件夹模式）</label>
+                  <input id="cloud-folder" name="folder" class="field-input" value="${E(cCfg.folder || '')}" placeholder="例如 ~/Library/CloudStorage/GoogleDrive-xxx/My Drive">
+                </div>
+                <div class="field-group">
+                  <label for="cloud-rclone-bin">rclone 路径（留空自动查找）</label>
+                  <input id="cloud-rclone-bin" name="rclone_bin" class="field-input" value="${E(cCfg.rclone_bin || '')}" placeholder="/opt/homebrew/bin/rclone">
+                </div>
+              </div>
+
+              ${cs.message || cs.last_result?.status ? `<div class="meta">${E(cs.message || `上次状态：${cs.last_result.status}${cs.last_result.at ? ' · ' + fmtFullDate(cs.last_result.at) : ''}`)}</div>` : ''}
+
+              <div class="row-actions">
+                <button type="submit" class="btn btn-primary" ${cloudSaveBusy ? 'disabled' : ''}>保存云盘设置</button>
+                <button type="button" id="cloud-sync-run-btn" class="btn btn-soft" ${cCfg.type === 'disabled' || cs.status === 'running' || S?.demo_semester ? 'disabled' : ''}>${cs.status === 'running' ? '正在上传…' : '立即同步到云盘'}</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="section-card" id="archive-section">
             <div class="section-head">
               <h2>离线学期档案</h2>
               <button type="button" id="archive-refresh-preview" class="btn btn-xs btn-soft" ${archivePreviewLoading ? 'disabled' : ''}>刷新</button>
             </div>
-
             <div class="archive-stats-grid">
               <div class="archive-stat"><span>课程</span><strong>${stats.courses_count ?? courses().length}</strong></div>
-              <div class="archive-stat"><span>已缓存</span><strong>${stats.files_available_count ?? fileEntries().filter((f) => f.status === 'AVAILABLE').length}</strong></div>
-              <div class="archive-stat"><span>未下载</span><strong>${stats.gaps_count ?? fileEntries().filter((f) => f.status !== 'AVAILABLE').length}</strong></div>
+              <div class="archive-stat"><span>本机原件</span><strong>${stats.files_available_count ?? availFiles}</strong></div>
+              <div class="archive-stat"><span>未下载</span><strong>${stats.gaps_count ?? Math.max(0, totalFiles - availFiles)}</strong></div>
               <div class="archive-stat"><span>体积</span><strong>${fmtSize(stats.files_available_bytes ?? 0)}</strong></div>
             </div>
-
             <div class="chip-strip">
-              ${(p?.courses || courses()).map((c) => {
-                const sc = c.scope || scopeOf(c);
-                const checked = !archiveSelectedScopes || archiveSelectedScopes.has(sc);
-                return `<label class="filter-chip${checked ? ' selected' : ''}">
-                  <input type="checkbox" data-archive-scope="${E(sc)}" ${checked ? 'checked' : ''} hidden>
-                  ${checked ? '✓ ' : ''}${E(c.code || c.course_code || courseCode(c))}
-                </label>`;
-              }).join('')}
+              <label class="filter-chip${archiveIncludeFiles ? ' selected' : ''}"><input type="checkbox" id="archive-opt-files" ${archiveIncludeFiles ? 'checked' : ''} hidden>${archiveIncludeFiles ? '✓ ' : ''}课程原件</label>
+              <label class="filter-chip${archiveIncludeNotes ? ' selected' : ''}"><input type="checkbox" id="archive-opt-notes" ${archiveIncludeNotes ? 'checked' : ''} hidden>${archiveIncludeNotes ? '✓ ' : ''}个人笔记</label>
+              <label class="filter-chip${archiveCreateZip ? ' selected' : ''}"><input type="checkbox" id="archive-opt-zip" ${archiveCreateZip ? 'checked' : ''} hidden>${archiveCreateZip ? '✓ ' : ''}ZIP 打包</label>
             </div>
-
-            <div class="chip-strip">
-              <label class="filter-chip${archiveIncludeFiles ? ' selected' : ''}">
-                <input type="checkbox" id="archive-opt-files" ${archiveIncludeFiles ? 'checked' : ''} hidden>
-                ${archiveIncludeFiles ? '✓ ' : ''}课程原件
-              </label>
-              <label class="filter-chip${archiveIncludeNotes ? ' selected' : ''}">
-                <input type="checkbox" id="archive-opt-notes" ${archiveIncludeNotes ? 'checked' : ''} hidden>
-                ${archiveIncludeNotes ? '✓ ' : ''}个人笔记
-              </label>
-              <label class="filter-chip${archiveCreateZip ? ' selected' : ''}">
-                <input type="checkbox" id="archive-opt-zip" ${archiveCreateZip ? 'checked' : ''} hidden>
-                ${archiveCreateZip ? '✓ ' : ''}ZIP 归档
-              </label>
-            </div>
-
             <div class="row-actions">
-              <button type="button" id="archive-export-btn" class="btn btn-primary" ${archiveExportBusy ? 'disabled' : ''}>
-                ${archiveExportBusy ? '打包中…' : '生成离线档案'}
-              </button>
+              <button type="button" id="archive-export-btn" class="btn btn-primary" ${archiveExportBusy ? 'disabled' : ''}>${archiveExportBusy ? '打包中…' : '导出离线档案'}</button>
               ${archiveLastResult?.archive_id ? `<button type="button" class="btn btn-soft" data-reveal-archive="${E(archiveLastResult.archive_id)}">在 ${revealAppName()} 中打开</button>` : ''}
             </div>
-
-            ${archiveLastResult ? `<div class="notice-banner is-plan">
-              <div>
-                <strong>已生成 ${E(archiveLastResult.archive_id)}</strong>
-                <div class="meta">已打包 ${archiveLastResult.files_copied ?? 0} 份原件，缺口 ${archiveLastResult.gaps_count ?? 0} 处</div>
-              </div>
-            </div>` : ''}
+            ${archiveLastResult ? `<div class="notice-banner is-plan"><span>已导出 ${E(archiveLastResult.archive_id)} · ${archiveLastResult.files_copied ?? 0} 份原件</span></div>` : ''}
           </section>
 
           <section class="section-card">
-            <div class="section-head">
-              <h2>外观</h2>
-            </div>
+            <div class="section-head"><h2>外观</h2></div>
             <div class="theme-cards">
-              <button type="button" class="theme-card${themeChoice === 'light' ? ' selected' : ''}" data-set-theme="light">
-                <strong>浅色</strong>
-              </button>
-              <button type="button" class="theme-card${themeChoice === 'dark' ? ' selected' : ''}" data-set-theme="dark">
-                <strong>深色</strong>
-              </button>
-              <button type="button" class="theme-card${themeChoice === 'system' ? ' selected' : ''}" data-set-theme="system">
-                <strong>跟随系统</strong>
-              </button>
+              <button type="button" class="theme-card${themeChoice === 'light' ? ' selected' : ''}" data-set-theme="light"><strong>浅色</strong></button>
+              <button type="button" class="theme-card${themeChoice === 'dark' ? ' selected' : ''}" data-set-theme="dark"><strong>深色</strong></button>
+              <button type="button" class="theme-card${themeChoice === 'system' ? ' selected' : ''}" data-set-theme="system"><strong>跟随系统</strong></button>
             </div>
           </section>
 
           <section class="section-card">
             <div class="section-head">
-              <h2>同步与导出</h2>
-              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.3.0')} · ${E(appInfo.channel || 'source')}</span>
+              <h2>Canvas 同步</h2>
+              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.0')}</span>
             </div>
             <div class="row-actions">
               <button type="button" class="btn btn-soft" data-open-course-manager>管理课程</button>
-              <button type="button" class="btn btn-soft" id="open-canvas-setup">配置 Canvas</button>
+              <button type="button" class="btn btn-soft" id="open-canvas-setup">配置凭据</button>
               <button type="button" class="btn btn-soft" id="trigger-manual-sync-modal">同步中心</button>
-              <button type="button" class="btn btn-soft" data-download-ics="both">导出全部 .ics</button>
-              <button type="button" class="btn btn-soft" data-download-ics="official">仅 Canvas .ics</button>
+              <button type="button" class="btn btn-soft" data-download-ics="both">导出 .ics</button>
             </div>
           </section>
-
-          <p class="settings-footnote">CampusKeep 独立本地工作台（非 Canvas 或高校官方出品）；官方截止与要求以 Canvas 原页为准。</p>
         </div>
       `,
     };
   }
 
-  // ==================== Immersive Right Drawer ====================
+  // ==================== AI 摘要卡片渲染与执行 ====================
+  function renderAiPanelHtml(item, kind) {
+    const sourceKey = item.source_key || item.key;
+    const supported = /^course_[1-9][0-9]*\/(?:assignments|announcements)\/[1-9][0-9]*$/.test(String(sourceKey));
+    if (!supported) return '';
+
+    const aiCfg = S?.ai_settings || {};
+    const summary = item.ai_summary || {};
+    const busy = aiBusyKey === sourceKey;
+    const availPdfs = attachmentsFor(item).filter((f) => f.status === 'AVAILABLE' && /\.pdf$/i.test(f.name || ''));
+    const picked = aiSelectedPdfs.get(sourceKey) || new Set();
+
+    const sectionLabels = kind === 'task'
+      ? [['summary', '中文摘要'], ['deliverables', '需提交内容'], ['constraints', '限制与格式'], ['steps', '执行步骤'], ['submission', '提交方式']]
+      : [['summary', '中文核心摘要'], ['actions', '需要做的事'], ['dates', '关键日期'], ['materials', '关联材料']];
+
+    let bodyHtml = '';
+    if (summary.status === 'ready' && summary.result) {
+      bodyHtml = sectionLabels.map(([sec, lbl]) => {
+        const rows = summary.result[sec] || [];
+        if (!rows.length) return '';
+        return `<div class="ai-section">
+          <h4>${lbl}</h4>
+          <ul>${rows.map((r) => `<li>${E(r.text)}<span class="ai-quote">原文：${E(String(r.quote || '').slice(0, 140))}</span></li>`).join('')}</ul>
+        </div>`;
+      }).join('');
+      if (summary.result.uncertain?.length) {
+        bodyHtml += `<div class="meta">${E(summary.result.uncertain.join(' · '))}</div>`;
+      }
+    } else if (summary.status === 'failed') {
+      bodyHtml = `<div class="meta">上次整理未完成：${E(humanError(summary.error || 'ai_generation_failed'))}</div>`;
+    } else if (!aiCfg.enabled) {
+      bodyHtml = `<div class="row-actions">
+        ${S?.demo_semester ? '<span class="meta">演示模式下不调用外部 AI</span>' : `<button type="button" class="btn btn-xs btn-ai" data-ai-quick-enable="${E(sourceKey)}">启用本地提取</button><a href="#settings?section=ai" class="btn btn-xs btn-soft" data-close-drawer>配置中文翻译模型</a>`}
+      </div>`;
+    }
+
+    const pdfSelectorHtml = (kind === 'task' && availPdfs.length && aiCfg.enabled && !S?.demo_semester)
+      ? `<div class="chip-strip">
+          ${availPdfs.slice(0, 4).map((f) => {
+            const on = picked.has(f.key);
+            return `<label class="filter-chip${on ? ' selected' : ''}">
+              <input type="checkbox" data-ai-pdf-key="${E(sourceKey)}" value="${E(f.key)}" ${on ? 'checked' : ''} hidden>
+              ${on ? '✓ ' : '+ '}附读 ${E(f.name)}
+            </label>`;
+          }).join('')}
+        </div>`
+      : '';
+
+    return `<section class="ai-panel" aria-label="AI 中文总结与翻译">
+      <div class="ai-panel-head">
+        <strong>AI 中文总结与翻译</strong>
+        <div class="row-actions">
+          ${aiCfg.enabled && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-ai" data-run-ai="${E(sourceKey)}" data-ai-retry="${summary.status === 'ready' ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>${busy ? '整理中…' : (summary.status === 'ready' ? '重新生成' : '一键总结')}</button>` : ''}
+          ${summary.status === 'ready' && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-ghost" data-clear-ai="${E(sourceKey)}">清除</button>` : ''}
+        </div>
+      </div>
+      ${pdfSelectorHtml}
+      ${bodyHtml}
+    </section>`;
+  }
+
+  async function runAiSummarize(sourceKey, retry = false) {
+    if (aiBusyKey) return;
+    aiBusyKey = sourceKey;
+    renderDrawer();
+    try {
+      const pdfs = [...(aiSelectedPdfs.get(sourceKey) || [])];
+      const prev = await api({ action: 'ai_preview', key: sourceKey, pdfs });
+      const previewId = prev?.ai_preview?.id;
+      if (!previewId) throw Error('ai_preview_expired');
+      const res = await api({ action: 'ai_summarize', key: sourceKey, consent: true, preview_id: previewId, pdfs, retry });
+      await confirmLocalMutation();
+      await refresh();
+      toast(res?.ok ? 'AI 中文总结已生成' : humanError(res?.ai_summary?.error || 'ai_generation_failed'));
+    } catch (err) {
+      toast(humanError(err));
+    } finally {
+      aiBusyKey = '';
+      renderDrawer();
+    }
+  }
+
+  // ==================== 右侧详情抽屉 ====================
   function renderDrawer() {
     const layer = $('#drawer-layer');
     if (!layer) return;
@@ -1325,155 +1424,113 @@
 
     if (drawer.kind === 'task') {
       const t = tasks().find((x) => x.key === drawer.key);
-      if (!t) {
-        drawer = null;
-        layer.innerHTML = '';
-        return;
-      }
-      const v = taskView(t);
-      const pill = canvasStatusPill(t);
-      const due = canvasDueText(t, true);
+      if (!t) { drawer = null; layer.innerHTML = ''; return; }
+      const info = classifyTask(t);
       const tone = toneFor(t);
-      const targetVal = taskTarget(t);
+      const atts = attachmentsFor(t);
       const isDirty = draftState?.key === t.key && draftState.dirty;
-      const attachments = (t.local_files?.entries || []).filter((f) => f.key && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
-      const c = t.canvas_status || {};
-      const gradeRaw = c.raw;
-      const hasVisibleGrade = t.source_verified === true && c.state === 'graded' && c.grade_visibility === 'visible' && gradeRaw;
+      const gradeRaw = t.canvas_status?.raw;
+      const hasGrade = t.canvas_status?.state === 'graded' && t.canvas_status?.grade_visibility === 'visible' && gradeRaw;
 
       layer.innerHTML = `<div class="drawer" role="dialog" aria-modal="true" aria-label="${E(t.title)}" data-tone="${tone}">
         <div class="drawer-top">
           <button type="button" class="btn btn-sm btn-soft" data-close-drawer>← 返回</button>
-          <div class="row-actions">
-            <button type="button" class="btn btn-xs btn-plan" data-focus-task="${E(t.key)}">专注</button>
-            <span class="course-badge" data-tone="${tone}">${E(courseCode(t))}</span>
-          </div>
+          <span class="course-badge" data-tone="${tone}">${E(courseCode(t))}</span>
         </div>
 
         <div class="drawer-header-block">
           <h2>${E(t.title)}</h2>
-          <div class="agenda-meta">
-            <span class="pill ${pill.cls}">${E(pill.text)}</span>
-            ${t.status && t.status !== 'todo' ? `<span class="pill is-plan">${E(TASK_STATUS_LABELS[t.status] || t.status)}</span>` : ''}
+          <div class="row-actions">
+            <span class="pill ${info.pillCls}">${E(info.pillText)}</span>
+            ${hasGrade ? `<span class="pill is-good">${E(gradeRaw.grade || `${gradeRaw.score} 分`)}</span>` : ''}
+            ${safeLink(t.source, 'Canvas 原页')}
           </div>
         </div>
 
-        <div class="workspace-tabs" role="tablist">
-          <button type="button" role="tab" data-drawer-tab="read" aria-selected="${drawerTab === 'read'}">要求</button>
-          <button type="button" role="tab" data-drawer-tab="plan" aria-selected="${drawerTab === 'plan'}">计划</button>
-          <button type="button" role="tab" data-drawer-tab="record" aria-selected="${drawerTab === 'record'}">记录</button>
-        </div>
-
         <div class="drawer-body">
-          ${drawerTab === 'read' ? `
-            <div class="facts-grid">
-              <div class="fact-box">
-                <span>${E(due.label)}</span>
-                <strong>${E(due.text)}</strong>
-              </div>
-              <div class="fact-box">
-                <span>提交状态</span>
-                <strong>${E(pill.text)}</strong>
-              </div>
+          <div class="facts-grid">
+            <div class="fact-box">
+              <span>截止时间</span>
+              <strong>${E(info.dueMs !== null ? fmtFullDate(info.dueMs) : '未设截止')}</strong>
+            </div>
+            <div class="fact-box">
+              <span>提交状态</span>
+              <strong>${E(info.pillText)}</strong>
+            </div>
+          </div>
+
+          ${renderAiPanelHtml(t, 'task')}
+
+          ${atts.length ? `<div class="section-block">
+            <div class="section-head"><h2>配套本地课件 (${atts.length})</h2></div>
+            <div class="files-list">${atts.map(renderFileRowHtml).join('')}</div>
+          </div>` : ''}
+
+          <div class="section-block">
+            <div class="section-head"><h2>作业要求</h2></div>
+            <div class="requirement-box">${E((t.work_entry?.original_text || t.text || '').trim() || '暂无正文要求。')}</div>
+          </div>
+
+          <form id="task-edit" class="section-card" data-key="${E(t.key)}" data-dirty="${isDirty ? 'true' : 'false'}">
+            <div class="section-head">
+              <h2>个人备注</h2>
+              <span id="save-state" class="save-badge${isDirty ? ' is-dirty' : ''}">${isDirty ? '未保存' : '已保存'}</span>
+            </div>
+            <input type="hidden" name="status" value="${E(t.status || 'todo')}">
+            <div class="field-group">
+              <label for="personal-due-input">个人提醒时间（可选）</label>
+              <input id="personal-due-input" class="field-input" type="datetime-local" name="personal_due" value="${E(fmtDateInputValue(ts(t.personal_due ?? t.personal_due_override)))}">
+            </div>
+            <div class="field-group">
+              <label for="personal-note-input">笔记</label>
+              <textarea id="personal-note-input" class="field-textarea" name="note" placeholder="记录思路、注意事项…">${E(t.note || '')}</textarea>
             </div>
             <div class="row-actions">
-              ${safeLink(t.source, 'Canvas 原文')}
-              <button type="button" class="btn btn-sm btn-plan" data-drawer-tab="plan">编辑计划 →</button>
+              <button type="submit" class="btn btn-primary">保存笔记</button>
+              <button type="button" class="btn btn-soft" data-complete="${E(t.key)}">${t.status === 'done' ? '恢复待交' : '标为已处理'}</button>
             </div>
-            ${attachments.length ? `<div>
-              <h3>关联资料 (${attachments.length})</h3>
-              <div class="files-grid">${attachments.map(renderFileRowHtml).join('')}</div>
-            </div>` : ''}
-            <div>
-              <h3>作业要求</h3>
-              <div class="requirement-box">${E((t.work_entry?.original_text || t.text || '').trim() || '暂无要求正文。')}</div>
-            </div>
-          ` : ''}
-
-          ${drawerTab === 'plan' ? `
-            <form id="task-edit" class="plan-form" data-key="${E(t.key)}" data-dirty="${isDirty ? 'true' : 'false'}">
-              <div class="section-head">
-                <strong>状态</strong>
-                <span id="save-state" class="save-badge${isDirty ? ' is-dirty' : ''}">${isDirty ? '未保存' : '已与本机同步'}</span>
-              </div>
-              <input type="hidden" name="status" value="${E(t.status || 'todo')}">
-              <div class="plan-status-seg" role="group" aria-label="选择个人进度">
-                ${[['todo', '待处理'], ['doing', '进行中'], ['waiting', '待核对'], ['done', '完成']].map(([val, lbl]) => `
-                  <button type="button" data-plan-status="${val}" class="${(t.status || 'todo') === val ? 'selected' : ''}">${lbl}</button>
-                `).join('')}
-              </div>
-
-              <div class="field-group">
-                <label for="personal-due-input">目标时间</label>
-                <input id="personal-due-input" class="field-input" type="datetime-local" name="personal_due" value="${E(fmtDateInputValue(ts(targetVal)))}">
-                <div class="chip-strip">
-                  <button type="button" class="filter-chip" data-target-preset="today">今天 18:00</button>
-                  <button type="button" class="filter-chip" data-target-preset="tomorrow">明天 18:00</button>
-                  <button type="button" class="filter-chip" data-target-preset="sunday">本周日 18:00</button>
-                  <button type="button" class="filter-chip" data-target-preset="clear">清除</button>
-                </div>
-              </div>
-
-              <div class="field-group">
-                <label for="personal-note-input">笔记</label>
-                <textarea id="personal-note-input" class="field-textarea" name="note" placeholder="记录思路或待问问题…">${E(t.note || '')}</textarea>
-              </div>
-
-              <div class="row-actions">
-                <button type="submit" class="btn btn-primary">保存</button>
-                <button type="button" class="btn btn-soft" data-archive-task="${E(t.key)}">${t.status === 'archived' ? '取消归档' : '归档'}</button>
-              </div>
-            </form>
-
-            <div class="field-group">
-              <label for="task-home-priority">首页显示</label>
-              <select id="task-home-priority" class="ck-select">
-                <option value="normal"${(t.home_preference || 'auto') === 'auto' || t.home_preference === 'normal' ? ' selected' : ''}>自动</option>
-                <option value="high"${t.home_preference === 'high' ? ' selected' : ''}>置顶关注</option>
-                <option value="hidden"${t.home_preference === 'hidden' ? ' selected' : ''}>不在首页显示</option>
-              </select>
-            </div>
-          ` : ''}
-
-          ${drawerTab === 'record' ? `
-            ${hasVisibleGrade ? `<div class="facts-grid">
-              ${typeof gradeRaw.score === 'number' ? `<div class="fact-box"><span>得分</span><strong>${E(gradeRaw.score)}</strong></div>` : ''}
-              ${gradeRaw.grade ? `<div class="fact-box"><span>等级</span><strong>${E(gradeRaw.grade)}</strong></div>` : ''}
-            </div>` : '<div class="empty-card"><strong>暂无评分记录</strong></div>'}
-            <div class="fact-box">
-              <span>观察时间</span>
-              <strong>${E(fmtFullDate(c.observed_at || t.observed_at))}${sourceClaimCurrent(t) ? ' · 当前' : ' · 离线'}</strong>
-            </div>
-          ` : ''}
+          </form>
         </div>
       </div>`;
     } else if (drawer.kind === 'news') {
       const n = activities().find((x) => x.key === drawer.key);
-      if (!n) {
-        drawer = null;
-        layer.innerHTML = '';
-        return;
-      }
+      if (!n) { drawer = null; layer.innerHTML = ''; return; }
       const tone = toneFor(n);
-      const dueChange = (n.source_changes || []).find((c) => c.changed_fields?.includes('due_at'));
+      const info = analyzeNews(n);
+      const atts = attachmentsFor(n);
+
       layer.innerHTML = `<div class="drawer" role="dialog" aria-modal="true" aria-label="${E(n.title)}" data-tone="${tone}">
         <div class="drawer-top">
           <button type="button" class="btn btn-sm btn-soft" data-close-drawer>← 返回</button>
           <span class="course-badge" data-tone="${tone}">${E(courseCode(n))}</span>
         </div>
+
         <div class="drawer-header-block">
           <h2>${E(n.title)}</h2>
-          <div class="agenda-meta">
-            <span>${fmtFullDate(n.activity_time || n.published_at)}</span>
-            ${dueChange ? `<span class="diff-chip"><s>${fmtFullDate(dueChange.date_before)}</s> → ${fmtFullDate(dueChange.date_after)}</span>` : ''}
+          <div class="row-actions">
+            <span class="pill ${info.tagCls}">${E(info.tag)}</span>
+            <span class="meta">${fmtFullDate(n.activity_time || n.published_at)}</span>
+            ${info.dueChange ? `<span class="diff-chip"><s>${fmtFullDate(info.dueChange.date_before)}</s> → ${fmtFullDate(info.dueChange.date_after)}</span>` : ''}
           </div>
         </div>
+
         <div class="drawer-body">
           <div class="row-actions">
-            ${safeLink(n.source, 'Canvas 原文')}
-            <button type="button" class="btn btn-sm btn-soft" data-read="${E(n.key)}">${n.read ? '标未读' : '已读'}</button>
+            ${safeLink(n.source, 'Canvas 原页')}
+            <button type="button" class="btn btn-sm btn-soft" data-read="${E(n.key)}">${n.read ? '标为未读' : '标为已读'}</button>
           </div>
-          <div class="requirement-box">${E((n.text || n.work_entry?.original_text || '').trim() || '暂无正文。')}</div>
+
+          ${renderAiPanelHtml(n, 'news')}
+
+          ${atts.length ? `<div class="section-block">
+            <div class="section-head"><h2>关联附件 (${atts.length})</h2></div>
+            <div class="files-list">${atts.map(renderFileRowHtml).join('')}</div>
+          </div>` : ''}
+
+          <div class="section-block">
+            <div class="section-head"><h2>原文</h2></div>
+            <div class="requirement-box">${E((n.text || n.work_entry?.original_text || '').trim() || '暂无正文。')}</div>
+          </div>
         </div>
       </div>`;
     }
@@ -1485,43 +1542,22 @@
     renderSidebar();
 
     let view;
-    if (routeState.page === 'tasks') {
-      const urlView = routeState.q.get('view');
-      if (urlView && ['pending', 'verify', 'all', 'history'].includes(urlView)) taskViewTab = urlView;
-      view = renderTasksPage();
-    } else if (routeState.page === 'course') {
-      view = renderCoursePage(routeState);
-    } else if (routeState.page === 'news') {
-      view = renderNewsPage();
-    } else if (routeState.page === 'files') {
-      view = renderFilesPage();
-    } else if (routeState.page === 'settings') {
-      view = renderSettingsPage();
-    } else {
-      view = renderOverviewPage();
-    }
+    if (routeState.page === 'files') view = renderFilesPage();
+    else if (routeState.page === 'news') view = renderNewsPage();
+    else if (routeState.page === 'course') view = renderCoursePage(routeState);
+    else if (routeState.page === 'settings') view = renderSettingsPage();
+    else view = renderDuePage();
 
-    const eyebrow = $('#eyebrow');
     const title = $('#title');
-    const subtitle = $('#subtitle');
     const badge = $('#context-badge');
     const headerActions = $('#header-actions');
     const banner = $('#banner');
     const content = $('#content');
 
-    if (eyebrow) {
-      eyebrow.hidden = !view.eyebrow;
-      eyebrow.textContent = view.eyebrow || '';
-    }
     if (title) title.textContent = view.title || 'CampusKeep';
-    if (subtitle) {
-      subtitle.hidden = !view.subtitle;
-      subtitle.textContent = view.subtitle || '';
-    }
     if (badge) {
       if (view.contextBadge?.text) {
         badge.hidden = false;
-        badge.className = `context-pill ${view.contextBadge.cls || ''}`;
         badge.textContent = view.contextBadge.text;
       } else {
         badge.hidden = true;
@@ -1534,7 +1570,7 @@
     renderDrawer();
   }
 
-  // ==================== Modals & User Mutations ====================
+  // ==================== 弹窗与交互动作 ====================
   function showModalHtml(html) {
     const m = $('#modal');
     if (!m) return null;
@@ -1548,7 +1584,7 @@
     if (m?.open) m.close();
   }
 
-  function openNewTaskModal(defaultCourseScope = '') {
+  function openNewTaskModal(defaultScope = '') {
     showModalHtml(`
       <h2>新建待办</h2>
       <form id="new-task-form" class="settings-stack">
@@ -1562,16 +1598,16 @@
             <option value="">个人</option>
             ${courses().map((c) => {
               const sc = scopeOf(c);
-              return `<option value="${E(sc)}"${defaultCourseScope === sc ? ' selected' : ''}>${E(courseCode(c))} · ${E(courseFullTitle(c))}</option>`;
+              return `<option value="${E(sc)}"${defaultScope === sc ? ' selected' : ''}>${E(courseCode(c))} · ${E(courseFullTitle(c))}</option>`;
             }).join('')}
           </select>
         </div>
         <div class="field-group">
-          <label for="new-task-due">目标时间</label>
-          <input id="new-task-due" class="field-input" type="datetime-local" name="personal_due" value="${E(fmtDateInputValue(new Date().setHours(18, 0, 0, 0)))}">
+          <label for="new-task-due">截止时间</label>
+          <input id="new-task-due" class="field-input" type="datetime-local" name="personal_due" value="${E(fmtDateInputValue(new Date().setHours(23, 59, 0, 0)))}">
         </div>
         <div class="field-group">
-          <label for="new-task-note">笔记</label>
+          <label for="new-task-note">备注</label>
           <textarea id="new-task-note" class="field-textarea" name="note" placeholder="补充记录…"></textarea>
         </div>
         <div class="row-actions">
@@ -1588,15 +1624,15 @@
     showModalHtml(`
       <div class="section-head">
         <h2>管理课程</h2>
-        ${S?.demo_semester ? '' : '<button type="button" class="btn btn-xs btn-soft" id="discover-courses-btn">发现 Canvas 课程</button>'}
+        ${S?.demo_semester ? '' : '<button type="button" class="btn btn-xs btn-soft" id="discover-courses-btn">发现课程</button>'}
       </div>
       <form id="course-select-form" class="settings-stack">
         <div class="stack-list">
           ${(catalog.length ? catalog : courses()).map((c) => {
             const id = c.id || c.course_id;
             const checked = selectedIds.size ? selectedIds.has(Number(id)) : true;
-            return `<label class="agenda-card"><input type="checkbox" name="selected_course" value="${E(id)}" ${checked ? 'checked' : ''}> <strong>${E(c.name || c.course_name || c.code)}</strong></label>`;
-          }).join('') || '<p class="meta">暂无课程清单，请先配置或点击发现课程。</p>'}
+            return `<label class="file-row"><span class="file-left"><input type="checkbox" name="selected_course" value="${E(id)}" ${checked ? 'checked' : ''}><strong>${E(cleanCourseCode(c.code || c.course_code || ''))} · ${E(c.name || c.course_name || c.code)}</strong></span></label>`;
+          }).join('') || '<p class="meta">暂无课程列表</p>'}
         </div>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary" ${(catalog.length || courses().length) ? '' : 'disabled'}>保存</button>
@@ -1623,7 +1659,7 @@
         </div>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary">保存</button>
-          <button type="button" class="btn btn-soft" id="reuse-canvas-btn">复用已有凭据</button>
+          <button type="button" class="btn btn-soft" id="reuse-canvas-btn">复用本机凭据</button>
           <button type="button" class="btn btn-soft" data-close-modal>关闭</button>
         </div>
       </form>
@@ -1634,47 +1670,35 @@
     const ds = S?.desktop_sync || {};
     const fs = S?.file_sync || {};
     const fd = S?.file_download || {};
+    const cs = S?.cloud_sync || {};
     const conn = ds.connection || {};
     const connSaved = conn.status === 'saved' || conn.status === 'legacy';
-    const isRunning = ds.status === 'running' || fs.status === 'running' || fd.status === 'running';
+    const isRunning = ds.status === 'running' || fs.status === 'running' || fd.status === 'running' || cs.status === 'running';
     const selectedCount = (ds.course_scope || []).length;
     const isDemo = Boolean(S?.demo_semester);
     const originDisplay = ds.origin && !ds.origin.includes('.invalid') ? ds.origin : '未配置域名';
+    const availFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
+    const totalFiles = fileEntries().length;
 
     return `
       <div class="sync-panel-box">
         ${isDemo ? `
-          <div class="sync-status-row">
-            <span>工作区模式</span>
-            <strong>离线演示</strong>
-          </div>
-          <div class="sync-status-row">
-            <span>演示课程</span>
-            <strong>${courses().length} 门</strong>
-          </div>
+          <div class="sync-status-row"><span>模式</span><strong>离线演示</strong></div>
+          <div class="sync-status-row"><span>课程</span><strong>${courses().length} 门</strong></div>
         ` : `
-          <div class="sync-status-row">
-            <span>Canvas 域名</span>
-            <strong>${E(originDisplay)}</strong>
-          </div>
-          <div class="sync-status-row">
-            <span>本机凭据</span>
-            <span class="pill ${connSaved ? 'is-good' : 'is-warn'}">${connSaved ? '已关联' : '未关联'}</span>
-          </div>
-          <div class="sync-status-row">
-            <span>已选课程</span>
-            <strong>${selectedCount} 门</strong>
-          </div>
-          ${ds.last_success_at ? `<div class="sync-status-row"><span>最近同步</span><strong>${E(fmtFullDate(ds.last_success_at))}</strong></div>` : ''}
-          ${(ds.message || fs.message) ? `<div class="sync-message-bar">${E(fs.status === 'running' ? fs.message : (ds.message || fs.message))}</div>` : ''}
+          <div class="sync-status-row"><span>Canvas 域名</span><strong>${E(originDisplay)}</strong></div>
+          <div class="sync-status-row"><span>凭据</span><span class="pill ${connSaved ? 'is-good' : 'is-warn'}">${connSaved ? '已关联' : '未关联'}</span></div>
+          <div class="sync-status-row"><span>已选课程</span><strong>${selectedCount} 门</strong></div>
+          <div class="sync-status-row"><span>本地课件</span><strong>${availFiles} / ${totalFiles} 份</strong></div>
+          ${ds.last_success_at ? `<div class="sync-status-row"><span>上次同步</span><strong>${E(fmtFullDate(ds.last_success_at))}</strong></div>` : ''}
+          ${(ds.message || fs.message || fd.message) ? `<div class="sync-message-bar">${E(fd.status === 'running' ? fd.message : (fs.status === 'running' ? fs.message : (ds.message || fs.message || fd.message)))}</div>` : ''}
         `}
       </div>
-
-      ${isDemo ? `<div class="notice-banner is-plan"><span>当前为离线演示模式</span></div>` : `
+      ${isDemo ? '' : `
         <div class="row-actions">
-          <button type="button" class="btn btn-primary" id="sync-run-live" ${isRunning ? 'disabled' : ''}>${ds.status === 'running' ? '正在同步作业…' : '同步作业与公告'}</button>
-          <button type="button" class="btn btn-soft" id="sync-run-files" ${isRunning ? 'disabled' : ''}>${fs.status === 'running' ? '正在更新目录…' : '更新课件目录'}</button>
-          <button type="button" class="btn btn-soft" id="discover-courses-btn" ${isRunning ? 'disabled' : ''}>发现课程</button>
+          <button type="button" class="btn btn-primary" id="sync-run-live" ${isRunning ? 'disabled' : ''}>${ds.status === 'running' ? '同步作业中…' : '同步作业与动态'}</button>
+          <button type="button" class="btn btn-soft" id="sync-run-files" ${isRunning ? 'disabled' : ''}>${fs.status === 'running' ? '更新目录中…' : '更新课件目录'}</button>
+          <button type="button" class="btn btn-soft" id="sync-batch-download-all" ${isRunning ? 'disabled' : ''}>批量下载缺失课件</button>
         </div>
         <div class="row-actions">
           <button type="button" class="btn btn-sm btn-soft" data-open-course-manager>管理课程</button>
@@ -1683,9 +1707,7 @@
           ${conn.access?.status === 'authorization_required' ? '<button type="button" class="btn btn-sm btn-soft" id="authorize-canvas-btn">授权钥匙串</button>' : ''}
         </div>
       `}
-      <div class="row-actions">
-        <button type="button" class="btn btn-soft" data-close-modal>关闭</button>
-      </div>
+      <div class="row-actions"><button type="button" class="btn btn-soft" data-close-modal>关闭</button></div>
     `;
   }
 
@@ -1695,24 +1717,18 @@
   }
 
   function openSyncModal() {
-    showModalHtml(`
-      <h2>同步中心</h2>
-      <div id="sync-modal-body" class="settings-stack">${syncModalBodyHtml()}</div>
-    `);
+    showModalHtml(`<h2>同步中心</h2><div id="sync-modal-body" class="settings-stack">${syncModalBodyHtml()}</div>`);
   }
 
   function openDownloadConsentModal(fileKey) {
     const f = fileEntries().find((x) => x.key === fileKey);
-    if (!f) {
-      toast('找不到该文件记录');
-      return;
-    }
+    if (!f) { toast('找不到该文件记录'); return; }
     showModalHtml(`
-      <h2>获取原件</h2>
+      <h2>获取课件原件</h2>
       <p><strong>${E(f.name || f.filename)}</strong></p>
       <p class="meta">${E(courseCode(f))} · ${fmtSize(f.size)}</p>
       <form id="download-consent-form" data-key="${E(fileKey)}" class="settings-stack">
-        <label class="agenda-card"><input type="checkbox" name="consent" required> 确认联网获取该课件原件</label>
+        <label class="file-row"><span class="file-left"><input type="checkbox" name="consent" checked required> 确认联网获取该课件到本地</span></label>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary">获取</button>
           ${safeLink(f.source, 'Canvas 原页')}
@@ -1725,18 +1741,13 @@
   function guardDirtyAndRun(fn) {
     if (draftState?.dirty) {
       showModalHtml(`
-        <h2>放弃尚未保存的个人笔记修改？</h2>
-        <p class="meta">你在当前作业的「我的计划」里仍有未保存更改。</p>
+        <h2>放弃未保存的笔记？</h2>
         <div class="row-actions">
-          <button type="button" class="btn btn-danger" id="discard-draft-confirm">放弃并继续</button>
-          <button type="button" class="btn btn-primary" data-close-modal>留下继续编辑</button>
+          <button type="button" class="btn btn-danger" id="discard-draft-confirm">放弃</button>
+          <button type="button" class="btn btn-primary" data-close-modal>留下</button>
         </div>
       `);
-      $('#discard-draft-confirm').addEventListener('click', () => {
-        draftState = null;
-        closeModal();
-        fn();
-      }, { once: true });
+      $('#discard-draft-confirm').addEventListener('click', () => { draftState = null; closeModal(); fn(); }, { once: true });
       return;
     }
     fn();
@@ -1745,7 +1756,6 @@
   function openTask(key) {
     guardDirtyAndRun(() => {
       drawer = { kind: 'task', key };
-      drawerTab = 'read';
       draftState = { key, dirty: false };
       renderAll();
     });
@@ -1761,9 +1771,7 @@
           await api({ action: 'activity_read', key, read: true });
           await confirmLocalMutation();
           await refresh();
-        } catch {
-          // Non-blocking
-        }
+        } catch { /* 静默 */ }
       }
     });
   }
@@ -1776,9 +1784,18 @@
     }
     try {
       await api({ action: 'open_local_file', key });
-      toast(`正在请求系统打开 ${f.name || '本地文件'}`);
+      toast(`已请求打开 ${f.name || '本地文件'}`);
     } catch (err) {
-      toast(`打开文件失败：${err.message}`);
+      toast(`打开失败：${humanError(err)}`);
+    }
+  }
+
+  async function openCoursesFolder() {
+    try {
+      await api({ action: 'open_courses_folder' });
+      toast(`已在 ${revealAppName()} 打开本地课程文件夹`);
+    } catch (err) {
+      toast(`未能打开文件夹：${humanError(err)}`);
     }
   }
 
@@ -1808,42 +1825,20 @@
       lastSingleUndo = { key, title: t.title, patch: { status: prevStatus } };
       await confirmLocalMutation();
       await refresh();
-      toast(nextStatus === 'done' ? '已标记个人计划完成（Canvas 记录不受影响）' : '已恢复为待处理');
+      toast(nextStatus === 'done' ? '已标为已处理' : '已恢复待交');
     } catch (err) {
-      toast(`更新失败：${err.message}`);
+      toast(`更新失败：${humanError(err)}`);
     }
   }
 
-  async function postponeTomorrow(key) {
-    const t = tasks().find((x) => x.key === key);
-    if (!t) return;
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    tomorrow.setHours(18, 0, 0, 0);
-    const dueSec = Math.floor(tomorrow.getTime() / 1000);
-    try {
-      await saveTaskPatch(key, { personal_due: dueSec });
-      await confirmLocalMutation();
-      await refresh();
-      toast('已将个人目标顺延到明天 18:00（Canvas 官方截止保持不变）');
-    } catch (err) {
-      toast(`未能顺延：${err.message}`);
-    }
-  }
-
-  function applyPresetTarget(preset) {
-    const input = $('#personal-due-input');
-    if (!input) return;
-    if (preset === 'clear') {
-      input.value = '';
-    } else {
-      const d = new Date();
-      if (preset === 'tomorrow') d.setDate(d.getDate() + 1);
-      else if (preset === 'sunday') d.setDate(d.getDate() + ((7 - d.getDay()) % 7 || 7));
-      d.setHours(18, 0, 0, 0);
-      input.value = fmtDateInputValue(d.getTime());
-    }
-    markFormDirty();
+  function downloadCalendar(mode = 'both') {
+    const link = document.createElement('a');
+    link.href = `/api/calendar.ics?mode=${encodeURIComponent(mode)}`;
+    link.download = 'campuskeep-calendar.ics';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    toast('已导出日历 .ics');
   }
 
   function markFormDirty() {
@@ -1852,20 +1847,14 @@
     form.dataset.dirty = 'true';
     draftState = { key: form.dataset.key, dirty: true };
     const badge = $('#save-state');
-    if (badge) {
-      badge.className = 'save-badge is-dirty';
-      badge.textContent = '有未保存的编辑';
-    }
+    if (badge) { badge.className = 'save-badge is-dirty'; badge.textContent = '未保存'; }
   }
 
-  // ==================== Event Delegation ====================
+  // ==================== 事件委派 ====================
   document.addEventListener('click', async (e) => {
     const el = e.target;
 
-    if (el.closest('#theme-toggle')) {
-      toggleTheme();
-      return;
-    }
+    if (el.closest('#theme-toggle')) { toggleTheme(); return; }
 
     const setThemeBtn = el.closest('[data-set-theme]');
     if (setThemeBtn) {
@@ -1876,80 +1865,60 @@
         await api({ action: 'workspace_preferences', theme });
         await confirmLocalMutation();
         await refresh();
-        toast('外观偏好已保存');
-      } catch {
-        toast('已应用当前外观');
-      }
+      } catch { /* 静默 */ }
       return;
     }
 
-    if (el.closest('#refresh')) {
-      refresh();
-      return;
-    }
+    if (el.closest('#refresh')) { refresh(); return; }
 
     const goBtn = el.closest('[data-go]');
     if (goBtn) {
+      if (goBtn.hasAttribute('data-close-drawer')) { drawer = null; draftState = null; }
       location.hash = goBtn.dataset.go;
       return;
     }
 
-    if (el.closest('[data-close-modal]')) {
-      closeModal();
-      return;
-    }
+    if (el.closest('[data-close-modal]')) { closeModal(); return; }
 
     if (el.closest('[data-close-drawer]') || el.id === 'drawer-layer') {
-      guardDirtyAndRun(() => {
-        drawer = null;
-        draftState = null;
-        renderDrawer();
-      });
+      guardDirtyAndRun(() => { drawer = null; draftState = null; renderDrawer(); });
       return;
     }
 
-    const taskTrigger = el.closest('[data-task]');
-    if (taskTrigger) {
-      openTask(taskTrigger.dataset.task);
-      return;
-    }
-
-    const newsTrigger = el.closest('[data-news]');
-    if (newsTrigger) {
-      openNews(newsTrigger.dataset.news);
-      return;
-    }
-
-    const completeBtn = el.closest('[data-complete]');
-    if (completeBtn) {
-      completeBtn.disabled = true;
-      await togglePersonalComplete(completeBtn.dataset.complete);
-      if (completeBtn.isConnected) completeBtn.disabled = false;
-      return;
-    }
-
-    const postponeBtn = el.closest('[data-postpone-tomorrow]');
-    if (postponeBtn) {
-      await postponeTomorrow(postponeBtn.dataset.postponeTomorrow);
-      return;
-    }
-
+    // 附件按钮优先于整行点击
     const fileBtn = el.closest('[data-file],[data-download]');
     if (fileBtn) {
+      e.stopPropagation();
       await openFile(fileBtn.dataset.file || fileBtn.dataset.download);
       return;
     }
 
     const revealBtn = el.closest('[data-reveal]');
     if (revealBtn) {
+      e.stopPropagation();
       try {
         await api({ action: 'reveal_local_file', key: revealBtn.dataset.reveal });
-        toast(`已在 ${revealAppName()} 中定位文件`);
+        toast(`已在 ${revealAppName()} 中定位`);
       } catch (err) {
-        toast(`未能打开文件位置：${err.message}`);
+        toast(humanError(err));
       }
       return;
     }
+
+    const completeBtn = el.closest('[data-complete]');
+    if (completeBtn) {
+      e.stopPropagation();
+      completeBtn.disabled = true;
+      await togglePersonalComplete(completeBtn.dataset.complete);
+      if (completeBtn.isConnected) completeBtn.disabled = false;
+      return;
+    }
+
+    const taskTrigger = el.closest('[data-task]');
+    if (taskTrigger) { openTask(taskTrigger.dataset.task); return; }
+
+    const newsTrigger = el.closest('[data-news]');
+    if (newsTrigger) { openNews(newsTrigger.dataset.news); return; }
 
     const readBtn = el.closest('[data-read]');
     if (readBtn) {
@@ -1959,104 +1928,229 @@
         await api({ action: 'activity_read', key: k, read: item?.read !== true });
         await confirmLocalMutation();
         await refresh();
-      } catch (err) {
-        toast(`更新已读状态失败：${err.message}`);
-      }
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
     if (el.closest('#read-all-news')) {
-      const btn = el.closest('#read-all-news');
       const keys = activities().filter((n) => !n.read).map((n) => n.key);
-      if (btn) btn.disabled = true;
       try {
         await Promise.all(keys.map((k) => api({ action: 'activity_read', key: k, read: true })));
         await confirmLocalMutation();
         await refresh();
-        toast(`已将 ${keys.length} 条动态标为已读`);
-      } catch (err) {
-        toast(`批量标为已读失败：${err.message}`);
-      } finally {
-        if (btn?.isConnected) btn.disabled = false;
-      }
+        toast(`已标 ${keys.length} 条动态为已读`);
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
-    const undoBtn = el.closest('#undo-action');
-    if (undoBtn) {
+    if (el.closest('#undo-action') && lastSingleUndo) {
+      const item = lastSingleUndo;
+      lastSingleUndo = null;
       try {
-        if (undoBtn.dataset.singleUndo && lastSingleUndo) {
-          const item = lastSingleUndo;
-          lastSingleUndo = null;
-          await saveTaskPatch(item.key, item.patch);
-        } else {
-          await api({ action: 'undo_tasks', id: undoBtn.dataset.undoId });
-        }
+        await saveTaskPatch(item.key, item.patch);
         await confirmLocalMutation();
         await refresh();
-        toast('已撤销刚才的个人调整');
-      } catch (err) {
-        toast(`无法撤销：${err.message}`);
-      }
+        toast('已撤销');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    if (el.closest('#onboard-enable-auto-dl')) {
+      try {
+        await api({ action: 'workspace_preferences', welcome_dismissed: true, auto_download_files: true });
+        await confirmLocalMutation();
+        await refresh();
+        toast('已开启自动本地课件同步（已存在文件不会重复下载）');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    if (el.closest('#onboard-dismiss')) {
+      try {
+        await api({ action: 'workspace_preferences', welcome_dismissed: true });
+        await confirmLocalMutation();
+        await refresh();
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
     const newTaskTrigger = el.closest('[data-new-task]');
-    if (newTaskTrigger) {
-      openNewTaskModal(newTaskTrigger.dataset.newTask || '');
+    if (newTaskTrigger) { openNewTaskModal(newTaskTrigger.dataset.newTask || ''); return; }
+
+    if (el.closest('#manage-courses,[data-open-course-manager]')) { openCourseManagerModal(); return; }
+    if (el.closest('#open-canvas-setup')) { openCanvasSetupModal(); return; }
+    if (el.closest('#sync-open,#trigger-manual-sync-modal,[data-open-sync-modal]')) { openSyncModal(); return; }
+    if (el.closest('#open-courses-folder-btn')) { openCoursesFolder(); return; }
+
+    const icsBtn = el.closest('[data-download-ics]');
+    if (icsBtn) { downloadCalendar(icsBtn.dataset.downloadIcs || 'both'); return; }
+
+    // 待交页切换
+    if (el.closest('[data-scroll-overdue]')) {
+      dueTab = 'pending';
+      renderAll();
+      document.getElementById('overdue-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
 
-    if (el.closest('#manage-courses,[data-open-course-manager]')) {
-      openCourseManagerModal();
+    const dueTabBtn = el.closest('[data-due-tab]');
+    if (dueTabBtn) { dueTab = dueTabBtn.dataset.dueTab; renderAll(); return; }
+
+    const dueCourseBtn = el.closest('[data-due-course]');
+    if (dueCourseBtn) { dueCourseFilter = dueCourseBtn.dataset.dueCourse; renderAll(); return; }
+
+    // 资料页双栏切换
+    const fcBtn = el.closest('[data-file-course]');
+    if (fcBtn) {
+      fileCourseFilter = fcBtn.dataset.fileCourse;
+      fileFolderKey = '';
+      renderAll();
+      return;
+    }
+    const fCatBtn = el.closest('[data-file-cat]');
+    if (fCatBtn) {
+      fileCategory = fCatBtn.dataset.fileCat;
+      fileFolderKey = '';
+      renderAll();
+      return;
+    }
+    const fFolderBtn = el.closest('[data-file-folder]');
+    if (fFolderBtn) {
+      fileFolderKey = fFolderBtn.dataset.fileFolder;
+      fileCategory = 'all';
+      renderAll();
       return;
     }
 
-    if (el.closest('#open-canvas-setup')) {
-      openCanvasSetupModal();
+    // 批量下载缺失文件
+    const batchDlBtn = el.closest('#batch-download-missing,#sync-batch-download-all');
+    if (batchDlBtn) {
+      const payload = { action: 'download_course_files', consent: true };
+      if (batchDlBtn.dataset.batchScope) payload.scope = batchDlBtn.dataset.batchScope;
+      if (batchDlBtn.dataset.batchFolder) payload.folder_key = batchDlBtn.dataset.batchFolder;
+      try {
+        const res = await api(payload);
+        await refresh();
+        if (res.status === 'available') toast('当前范围内文件已全部在本地就绪');
+        else toast(`已启动批量下载（共 ${res.total || ''} 份，已有文件自动跳过）`);
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
-    if (el.closest('#sync-open,#trigger-manual-sync-modal,[data-open-sync-modal]')) {
-      openSyncModal();
+    // 动态筛选
+    const nfBtn = el.closest('[data-news-filter]');
+    if (nfBtn) { newsFilter = nfBtn.dataset.newsFilter; renderAll(); return; }
+
+    const ncBtn = el.closest('[data-news-course]');
+    if (ncBtn) { newsCourseFilter = ncBtn.dataset.newsCourse; renderAll(); return; }
+
+    // AI 操作
+    const quickAiBtn = el.closest('[data-ai-quick-enable]');
+    if (quickAiBtn) {
+      const key = quickAiBtn.dataset.aiQuickEnable;
+      try {
+        await api({ action: 'ai_settings', enabled: true, provider: 'mock', model: 'offline-extractive' });
+        await confirmLocalMutation();
+        await refresh();
+        await runAiSummarize(key, false);
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
+    const runAiBtn = el.closest('[data-run-ai]');
+    if (runAiBtn) {
+      await runAiSummarize(runAiBtn.dataset.runAi, runAiBtn.dataset.aiRetry === 'true');
+      return;
+    }
+
+    const clearAiBtn = el.closest('[data-clear-ai]');
+    if (clearAiBtn) {
+      try {
+        await api({ action: 'ai_clear', key: clearAiBtn.dataset.clearAi });
+        await confirmLocalMutation();
+        await refresh();
+        toast('已清除该条 AI 总结缓存');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    const presetAiBtn = el.closest('[data-ai-preset]');
+    if (presetAiBtn) {
+      const form = $('#ai-settings-form');
+      if (!form) return;
+      const presets = {
+        openai: { provider: 'compatible', base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+        deepseek: { provider: 'compatible', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+        gemini: { provider: 'compatible', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash' },
+        ollama: { provider: 'compatible', base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b' },
+        mock: { provider: 'mock', base_url: 'https://api.openai.com/v1', model: 'offline-extractive' },
+      };
+      const p = presets[presetAiBtn.dataset.aiPreset];
+      if (p) {
+        form.elements.enabled.checked = true;
+        form.elements.provider.value = p.provider;
+        form.elements.base_url.value = p.base_url;
+        form.elements.model.value = p.model;
+        toast('已填入预设，填写 API Key 后点击保存');
+      }
+      return;
+    }
+
+    const pickModelBtn = el.closest('[data-pick-ai-model]');
+    if (pickModelBtn) {
+      const inp = $('#ai-model');
+      if (inp) inp.value = pickModelBtn.dataset.pickAiModel;
+      return;
+    }
+
+    if (el.closest('#ai-test-btn')) {
+      aiTestBusy = true;
+      renderAll();
+      try {
+        const res = await api({ action: 'ai_test', consent: true });
+        await refresh();
+        toast(res?.ok ? 'AI 连接测试成功' : humanError(res?.ai_settings?.connection?.message || 'ai_connection_failed'));
+      } catch (err) {
+        toast(humanError(err));
+      } finally {
+        aiTestBusy = false;
+        renderAll();
+      }
+      return;
+    }
+
+    if (el.closest('#cloud-sync-run-btn')) {
+      try {
+        await api({ action: 'cloud_sync_run', consent: true });
+        await refresh();
+        toast('已启动云盘同步');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    // 同步中心按钮
     if (el.closest('#sync-run-live')) {
       const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
-      if (!selected.length) {
-        toast('请先在管理课程中勾选至少一门课程');
-        return;
-      }
+      if (!selected.length) { toast('请先勾选至少一门课程'); return; }
       try {
         await api({ action: 'manual_sync', mode: 'live', consent: true, courses: selected });
         await refresh();
         renderSyncModalInner();
-        toast('已启动作业与公告同步');
-      } catch (err) {
-        toast(humanError(err));
-      }
+        toast('已启动作业与动态同步');
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
     if (el.closest('#sync-run-files,#refresh-files-catalog')) {
-      if (S?.demo_semester) {
-        toast('演示模式不支持联网更新目录');
-        return;
-      }
+      if (S?.demo_semester) { toast('演示模式不联网更新目录'); return; }
       const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
-      if (!selected.length) {
-        toast('请先在管理课程中勾选至少一门课程');
-        return;
-      }
+      if (!selected.length) { toast('请先勾选至少一门课程'); return; }
       try {
         await api({ action: 'sync_files', consent: true, courses: selected });
         await refresh();
         renderSyncModalInner();
         toast('已启动课件目录更新');
-      } catch (err) {
-        toast(humanError(err));
-      }
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
@@ -2066,9 +2160,7 @@
         await refresh();
         renderSyncModalInner();
         toast('正在拉取 Canvas 课程清单…');
-      } catch (err) {
-        toast(humanError(err));
-      }
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
@@ -2077,10 +2169,8 @@
         await api({ action: 'reuse_canvas_connection', confirm: true });
         await refresh();
         if ($('#sync-modal-body')) renderSyncModalInner();
-        toast('已关联本机已有 Canvas 凭据');
-      } catch (err) {
-        toast(humanError(err));
-      }
+        toast('已关联本机已有凭据');
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
@@ -2089,123 +2179,13 @@
         await api({ action: 'authorize_canvas_access', confirm: true });
         await refresh();
         if ($('#sync-modal-body')) renderSyncModalInner();
-        toast('已获得钥匙串凭据读取授权');
-      } catch (err) {
-        toast(humanError(err));
-      }
+        toast('已获得钥匙串授权');
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
-    const tTabBtn = el.closest('[data-task-tab]');
-    if (tTabBtn) {
-      taskViewTab = tTabBtn.dataset.taskTab;
-      renderAll();
-      return;
-    }
-
-    const tcChip = el.closest('[data-task-course]');
-    if (tcChip) {
-      taskCourseFilter = tcChip.dataset.taskCourse;
-      renderAll();
-      return;
-    }
-
-    if (el.closest('#batch-toggle')) {
-      batchMode = !batchMode;
-      selectedTaskKeys.clear();
-      renderAll();
-      return;
-    }
-
-    const bulkBtn = el.closest('[data-bulk-status]');
-    if (bulkBtn && selectedTaskKeys.size) {
-      try {
-        await api({ action: 'bulk_tasks', keys: [...selectedTaskKeys], status: bulkBtn.dataset.bulkStatus });
-        selectedTaskKeys.clear();
-        batchMode = false;
-        await confirmLocalMutation();
-        await refresh();
-        toast('批量更新已生效，可随时撤销');
-      } catch (err) {
-        toast(`批量操作失败：${err.message}`);
-      }
-      return;
-    }
-
-    if (el.closest('#reset-task-filters')) {
-      taskSearch = '';
-      taskCourseFilter = '';
-      taskSourceFilter = 'all';
-      taskPersonalFilter = 'all';
-      taskViewTab = 'all';
-      renderAll();
-      return;
-    }
-
-    const nfBtn = el.closest('[data-news-filter]');
-    if (nfBtn) {
-      newsFilter = nfBtn.dataset.newsFilter;
-      renderAll();
-      return;
-    }
-
-    const fcBtn = el.closest('[data-file-course]');
-    if (fcBtn) {
-      fileCourseFilter = fcBtn.dataset.fileCourse;
-      renderAll();
-      return;
-    }
-
-    const dTab = el.closest('[data-drawer-tab]');
-    if (dTab) {
-      const next = dTab.dataset.drawerTab;
-      if (drawerTab !== next) {
-        drawerTab = next;
-        renderDrawer();
-      }
-      return;
-    }
-
-    const psBtn = el.closest('[data-plan-status]');
-    if (psBtn) {
-      const form = $('#task-edit');
-      if (form) {
-        form.elements.status.value = psBtn.dataset.planStatus;
-        form.querySelectorAll('[data-plan-status]').forEach((b) => b.classList.toggle('selected', b === psBtn));
-        markFormDirty();
-      }
-      return;
-    }
-
-    const presetBtn = el.closest('[data-target-preset]');
-    if (presetBtn) {
-      applyPresetTarget(presetBtn.dataset.targetPreset);
-      return;
-    }
-
-    const archBtn = el.closest('[data-archive-task]');
-    if (archBtn) {
-      const k = archBtn.dataset.archiveTask;
-      const t = tasks().find((x) => x.key === k);
-      if (t) {
-        try {
-          await saveTaskPatch(k, { status: t.status === 'archived' ? 'todo' : 'archived' });
-          draftState = null;
-          await confirmLocalMutation();
-          await refresh();
-          toast(t.status === 'archived' ? '已从归档恢复' : '已移至个人历史归档');
-        } catch (err) {
-          toast(`操作失败：${err.message}`);
-        }
-      }
-      return;
-    }
-
-    if (el.closest('#archive-refresh-preview')) {
-      await loadArchivePreview(true);
-      toast('档案预览统计已刷新');
-      return;
-    }
+    // 离线档案
+    if (el.closest('#archive-refresh-preview')) { await loadArchivePreview(true); toast('统计已刷新'); return; }
 
     if (el.closest('#archive-export-btn')) {
       archiveExportBusy = true;
@@ -2220,9 +2200,9 @@
           create_zip: archiveCreateZip,
         });
         archiveLastResult = res.archive || res.result || res;
-        toast(`离线学期档案已导出：${archiveLastResult.archive_id || ''}`);
+        toast(`已导出 ${archiveLastResult.archive_id || '离线档案'}`);
       } catch (err) {
-        toast(`导出失败：${err.message}`);
+        toast(`导出失败：${humanError(err)}`);
       } finally {
         archiveExportBusy = false;
         renderAll();
@@ -2234,80 +2214,8 @@
     if (revArchBtn) {
       try {
         await api({ action: 'reveal_archive_export', archive_id: revArchBtn.dataset.revealArchive });
-        toast(`已在 ${revealAppName()} 中打开离线档案目录`);
-      } catch (err) {
-        toast(`未能打开目录：${err.message}`);
-      }
-      return;
-    }
-
-    const pulseBtn = el.closest('[data-pulse-day]');
-    if (pulseBtn) {
-      const dk = pulseBtn.dataset.pulseDay;
-      selectedPulseDate = selectedPulseDate === dk ? '' : dk;
-      renderAll();
-      return;
-    }
-
-    if (el.closest('#pulse-clear')) {
-      selectedPulseDate = '';
-      renderAll();
-      return;
-    }
-
-    if (el.closest('#toggle-expand-plans')) {
-      expandTodayPlans = !expandTodayPlans;
-      renderAll();
-      return;
-    }
-
-    const layoutBtn = el.closest('[data-task-layout]');
-    if (layoutBtn) {
-      taskLayoutMode = layoutBtn.dataset.taskLayout;
-      renderAll();
-      return;
-    }
-
-    const moveBtn = el.closest('[data-move-task]');
-    if (moveBtn) {
-      const k = moveBtn.dataset.moveTask;
-      const nextSt = moveBtn.dataset.nextStatus;
-      try {
-        await saveTaskPatch(k, { status: nextSt });
-        await confirmLocalMutation();
-        await refresh();
-        toast(`已将个人进度流转至「${TASK_STATUS_LABELS[nextSt] || nextSt}」`);
-      } catch (err) {
-        toast(`流转失败：${err.message}`);
-      }
-      return;
-    }
-
-    const focusBtn = el.closest('[data-focus-task]');
-    if (focusBtn) {
-      startFocus(focusBtn.dataset.focusTask, 25);
-      return;
-    }
-
-    const presetFocusBtn = el.closest('[data-focus-min]');
-    if (presetFocusBtn) {
-      setFocusMinutes(Number(presetFocusBtn.dataset.focusMin));
-      return;
-    }
-
-    if (el.closest('#focus-toggle-run')) {
-      toggleFocusPause();
-      return;
-    }
-
-    if (el.closest('#focus-stop')) {
-      stopFocus();
-      return;
-    }
-
-    const icsBtn = el.closest('[data-download-ics]');
-    if (icsBtn) {
-      downloadCalendar(icsBtn.dataset.downloadIcs || 'both');
+        toast(`已在 ${revealAppName()} 打开档案目录`);
+      } catch (err) { toast(humanError(err)); }
       return;
     }
   });
@@ -2315,309 +2223,207 @@
   document.addEventListener('input', (e) => {
     const t = e.target;
     if (t.id === 'course-search') { renderSidebar(); return; }
-    if (t.id === 'task-search') {
-      taskSearch = t.value;
-      const reg = $('#tasks-list-region');
+    if (t.id === 'due-search') {
+      dueSearch = t.value;
+      const reg = $('#due-list-region');
       if (reg) {
-        const { base, rows } = computedTaskRows();
-        reg.innerHTML = renderTasksListInner(base, rows);
+        const view = renderDuePage();
+        const tmp = document.createElement('div');
+        tmp.innerHTML = view.html;
+        const nextReg = tmp.querySelector('#due-list-region');
+        if (nextReg) reg.innerHTML = nextReg.innerHTML;
       }
       return;
     }
     if (t.id === 'file-search') {
       fileSearch = t.value;
-      const reg = $('#files-list-region');
-      if (reg) reg.innerHTML = renderFilesListInner(filteredFilesList());
+      const reg = $('#files-pane-region');
+      if (reg) reg.innerHTML = renderTwoPaneFilesHtml();
       return;
     }
-    if (t.closest('#task-edit')) { markFormDirty(); }
+    if (t.closest('#task-edit')) markFormDirty();
   });
 
   document.addEventListener('change', async (e) => {
     const t = e.target;
-    if (t.id === 'task-source-filter') { taskSourceFilter = t.value; renderAll(); return; }
-    if (t.id === 'task-sort') { taskSort = t.value; renderAll(); return; }
     if (t.id === 'file-only-avail') { fileOnlyAvail = t.checked; renderAll(); return; }
-    if (t.id === 'batch-select-all') {
-      document.querySelectorAll('[data-select-task]').forEach((box) => {
-        if (t.checked) selectedTaskKeys.add(box.dataset.selectTask);
-        else selectedTaskKeys.delete(box.dataset.selectTask);
-      });
-      renderAll();
-      return;
-    }
-    if (t.dataset.selectTask) {
-      if (t.checked) selectedTaskKeys.add(t.dataset.selectTask);
-      else selectedTaskKeys.delete(t.dataset.selectTask);
-      renderAll();
-      return;
-    }
-    if (t.dataset.archiveScope) {
-      if (!archiveSelectedScopes) archiveSelectedScopes = new Set(courses().map((c) => scopeOf(c)));
-      if (t.checked) archiveSelectedScopes.add(t.dataset.archiveScope);
-      else archiveSelectedScopes.delete(t.dataset.archiveScope);
-      renderAll();
-      return;
-    }
     if (t.id === 'archive-opt-files') { archiveIncludeFiles = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-notes') { archiveIncludeNotes = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-zip') { archiveCreateZip = t.checked; renderAll(); return; }
-    if (t.id === 'task-home-priority' && drawer?.kind === 'task') {
+    if (t.id === 'pref-auto-dl') {
       try {
-        await api({ action: 'task_home_priority', key: drawer.key, value: t.value });
+        await api({ action: 'workspace_preferences', auto_download_files: t.checked, welcome_dismissed: true });
         await confirmLocalMutation();
         await refresh();
-        toast('首页展示偏好已保存');
-      } catch (err) {
-        toast(`保存偏好失败：${err.message}`);
-      }
+        toast(t.checked ? '已开启自动本地下载' : '已切换为手动按需下载');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+    if (t.dataset.aiPdfKey) {
+      const sk = t.dataset.aiPdfKey;
+      const set = aiSelectedPdfs.get(sk) || new Set();
+      if (t.checked) set.add(t.value); else set.delete(t.value);
+      aiSelectedPdfs.set(sk, set);
+      renderDrawer();
     }
   });
 
   document.addEventListener('submit', async (e) => {
     const f = e.target;
+
     if (f.id === 'task-edit') {
       e.preventDefault();
       const key = f.dataset.key;
       const dueStr = f.elements.personal_due.value;
       const parsedMs = dueStr ? Date.parse(dueStr) : null;
-      if (dueStr && !Number.isFinite(parsedMs)) {
-        toast('请填写有效的个人目标日期');
-        return;
-      }
       const dueSec = parsedMs ? Math.floor(parsedMs / 1000) : null;
-      const patch = {
-        status: f.elements.status.value,
-        personal_due: dueSec,
-        note: f.elements.note.value,
-      };
       try {
-        await saveTaskPatch(key, patch);
+        await saveTaskPatch(key, { status: f.elements.status.value, personal_due: dueSec, note: f.elements.note.value });
         draftState = null;
         await confirmLocalMutation();
         await refresh();
-        toast('个人计划已保存到本机');
-      } catch (err) {
-        toast(`保存失败：${err.message}`);
-      }
+        toast('已保存到本机');
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
     if (f.id === 'new-task-form') {
       e.preventDefault();
-      const fd = new FormData(f);
-      const dueVal = fd.get('personal_due');
-      const sc = String(fd.get('course_scope') || '');
-      const courseRec = courses().find((c) => scopeOf(c) === sc);
+      const dueStr = f.elements.personal_due.value;
+      const parsedMs = dueStr ? Date.parse(dueStr) : null;
       try {
         await api({
           action: 'add_task',
-          title: String(fd.get('title') || '').trim(),
-          course: courseRec ? courseCode(courseRec) : '个人',
-          course_scope: sc,
-          scope: sc,
-          due_at: dueVal ? new Date(String(dueVal)).toISOString() : null,
-          note: String(fd.get('note') || ''),
+          title: f.elements.title.value.trim(),
+          course: f.elements.course_scope.value || '',
+          due_epoch: parsedMs ? Math.floor(parsedMs / 1000) : null,
+          note: f.elements.note.value.trim(),
         });
         closeModal();
         await confirmLocalMutation();
         await refresh();
-        toast('个人待办已创建');
-      } catch (err) {
-        toast(`创建失败：${err.message}`);
-      }
-      return;
-    }
-
-    if (f.id === 'course-select-form') {
-      e.preventDefault();
-      const selected = new FormData(f).getAll('selected_course').map(Number);
-      try {
-        await api({ action: 'select_courses', courses: selected });
-        closeModal();
-        await confirmLocalMutation();
-        await refresh();
-        toast('课程勾选已更新');
-      } catch (err) {
-        toast(`更新失败：${err.message}`);
-      }
-      return;
-    }
-
-    if (f.id === 'canvas-setup-form') {
-      e.preventDefault();
-      const fd = new FormData(f);
-      const origin = String(fd.get('origin') || '').trim();
-      const token = String(fd.get('token') || '').trim();
-      const existingOrigin = S?.desktop_sync?.origin || '';
-      try {
-        if (origin && !(S?.desktop_sync?.available && existingOrigin === origin)) {
-          await api({ action: 'setup_canvas', origin, confirm: true });
-        }
-        if (token) await api({ action: 'canvas_credential', token });
-        closeModal();
-        await refresh();
-        toast('Canvas 配置已保存');
-      } catch (err) {
-        toast(`配置保存失败：${humanError(err)}`);
-      }
+        toast('已新建待办');
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
     if (f.id === 'download-consent-form') {
       e.preventDefault();
-      const key = f.dataset.key;
       try {
-        await api({ action: 'download_file', key, consent: true });
+        await api({ action: 'download_file', key: f.dataset.key, consent: true });
         closeModal();
         await refresh();
-        toast('已开始下载');
-      } catch (err) {
-        toast(`获取文件失败：${humanError(err)}`);
-      }
+        toast('已开始下载课件到本地');
+      } catch (err) { toast(humanError(err)); }
+      return;
     }
-  });
 
-  window.addEventListener('hashchange', () => {
-    if (drawer) {
-      guardDirtyAndRun(() => {
-        drawer = null;
-        draftState = null;
-        renderAll();
-      });
-    } else {
+    if (f.id === 'course-select-form') {
+      e.preventDefault();
+      const ids = [...f.querySelectorAll('input[name="selected_course"]:checked')].map((i) => Number(i.value)).filter(Boolean);
+      try {
+        await api({ action: 'select_courses', courses: ids });
+        closeModal();
+        await confirmLocalMutation();
+        await refresh();
+        toast('课程范围已更新');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    if (f.id === 'canvas-setup-form') {
+      e.preventDefault();
+      const origin = f.elements.origin.value.trim();
+      const token = f.elements.token.value.trim();
+      try {
+        if (origin && !f.elements.origin.readOnly) {
+          await api({ action: 'setup_canvas', origin, consent: true });
+        }
+        if (token) {
+          await api({ action: 'canvas_credential', token });
+        }
+        closeModal();
+        await confirmLocalMutation();
+        await refresh();
+        toast('Canvas 连接配置已保存');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    if (f.id === 'ai-settings-form') {
+      e.preventDefault();
+      aiSaveBusy = true;
       renderAll();
+      try {
+        const body = {
+          action: 'ai_settings',
+          enabled: f.elements.enabled.checked,
+          provider: f.elements.provider.value,
+          base_url: f.elements.base_url.value.trim(),
+          model: f.elements.model.value.trim(),
+        };
+        const apiKey = f.elements.api_key.value.trim();
+        if (apiKey) body.api_key = apiKey;
+        await api(body);
+        await confirmLocalMutation();
+        await refresh();
+        toast('AI 设置已保存');
+      } catch (err) {
+        toast(humanError(err));
+      } finally {
+        aiSaveBusy = false;
+        renderAll();
+      }
+      return;
+    }
+
+    if (f.id === 'cloud-settings-form') {
+      e.preventDefault();
+      cloudSaveBusy = true;
+      renderAll();
+      try {
+        await api({
+          action: 'cloud_sync_settings',
+          type: f.elements.type.value,
+          remote: f.elements.remote.value.trim(),
+          folder: f.elements.folder.value.trim(),
+          rclone_bin: f.elements.rclone_bin.value.trim(),
+        });
+        await confirmLocalMutation();
+        await refresh();
+        toast('云盘同步设置已保存');
+      } catch (err) {
+        toast(humanError(err));
+      } finally {
+        cloudSaveBusy = false;
+        renderAll();
+      }
+      return;
     }
   });
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && drawer && !$('#modal')?.open && !$('#cmdk-dialog')?.open) {
-      guardDirtyAndRun(() => {
-        drawer = null;
-        draftState = null;
-        renderDrawer();
-      });
+      guardDirtyAndRun(() => { drawer = null; draftState = null; renderDrawer(); });
     }
   });
 
-  // ==================== Focus Pomodoro & ICS Export ====================
-  function fmtClock(sec) {
-    const s = Math.max(0, Math.floor(sec));
-    const m = Math.floor(s / 60);
-    const rem = s % 60;
-    return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
-  }
-
-  function renderFocusDock() {
-    const dock = $('#focus-dock');
-    if (!dock) return;
-    if (!focusSession) {
-      dock.hidden = true;
-      dock.innerHTML = '';
-      return;
-    }
-    dock.hidden = false;
-    dock.innerHTML = `
-      <div class="focus-dock-top">
-        <span class="focus-dock-label">专注 · ${E(focusSession.course)}</span>
-        <button type="button" id="focus-stop" class="focus-dock-close" aria-label="关闭专注时钟">✕</button>
-      </div>
-      <button type="button" class="focus-dock-task" data-task="${E(focusSession.key)}">${E(focusSession.title)}</button>
-      <div class="focus-dock-timer-row">
-        <strong id="focus-clock-val" class="focus-clock">${fmtClock(focusSession.remainingSec)}</strong>
-        <div class="focus-presets">
-          ${[15, 25, 45].map((m) => `<button type="button" class="focus-preset-btn${focusSession.minutes === m ? ' selected' : ''}" data-focus-min="${m}">${m}m</button>`).join('')}
-        </div>
-      </div>
-      <div class="focus-dock-actions">
-        <button type="button" id="focus-toggle-run" class="focus-act-btn primary">${focusSession.running ? '暂停' : '继续'}</button>
-        <button type="button" class="focus-act-btn" data-task="${E(focusSession.key)}">要求</button>
-      </div>
-    `;
-  }
-
-  function startFocus(key, minutes = 25) {
-    const t = tasks().find((x) => x.key === key);
-    if (!t) return;
-    if (focusSession?.timer) clearInterval(focusSession.timer);
-    focusSession = {
-      key: t.key,
-      title: t.title || '专注任务',
-      course: courseCode(t),
-      minutes,
-      remainingSec: minutes * 60,
-      endAt: Date.now() + minutes * 60 * 1000,
-      running: true,
-      timer: null,
-    };
-    focusSession.timer = setInterval(() => {
-      if (!focusSession || !focusSession.running) return;
-      focusSession.remainingSec = Math.max(0, Math.round((focusSession.endAt - Date.now()) / 1000));
-      const clockEl = $('#focus-clock-val');
-      if (clockEl) clockEl.textContent = fmtClock(focusSession.remainingSec);
-      if (focusSession.remainingSec === 0) {
-        clearInterval(focusSession.timer);
-        focusSession.timer = null;
-        focusSession.running = false;
-        toast(`「${focusSession.title}」本轮专注完成！`);
-        renderFocusDock();
-      }
-    }, 500);
-    renderFocusDock();
-    toast(`已启动 ${minutes} 分钟沉浸专注：${focusSession.title}`);
-  }
-
-  function toggleFocusPause() {
-    if (!focusSession) return;
-    focusSession.running = !focusSession.running;
-    if (focusSession.running) {
-      focusSession.endAt = Date.now() + focusSession.remainingSec * 1000;
-    }
-    renderFocusDock();
-  }
-
-  function setFocusMinutes(minutes) {
-    if (!focusSession) return;
-    startFocus(focusSession.key, minutes);
-  }
-
-  function stopFocus() {
-    if (focusSession?.timer) clearInterval(focusSession.timer);
-    focusSession = null;
-    renderFocusDock();
-  }
-
-  async function downloadCalendar(mode = 'both') {
-    try {
-      const resp = await fetch(`/api/calendar.ics?mode=${encodeURIComponent(mode)}`, { cache: 'no-store' });
-      if (!resp.ok) throw Error('ics_export_failed');
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `campuskeep-${mode}.ics`;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      toast('已生成标准 .ics 日历文件，可直接导入 Apple/Google 日历');
-    } catch (err) {
-      toast(`日历导出失败：${err.message}`);
-    }
-  }
+  window.addEventListener('hashchange', () => { if (S) renderAll(); });
+  window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
+    if (currentThemeChoice() === 'system') applyTheme('system');
+  });
 
   window.CK = {
     state: () => S,
     isWindowsPlatform,
-    refresh,
+    openNewTask: openNewTaskModal,
     openTask,
     openNews,
     openFile,
-    openNewTask: () => openNewTaskModal(),
-    openTasksBoard: () => { taskLayoutMode = 'board'; location.hash = 'tasks'; renderAll(); },
-    startFocus,
-    downloadCalendar,
+    openCoursesFolder,
     toggleTheme,
+    downloadCalendar,
+    refresh,
   };
 
   refresh();

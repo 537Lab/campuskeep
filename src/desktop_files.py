@@ -85,6 +85,7 @@ class DesktopDownload:
     Successful bodies use the existing downloads table and versioned file tree.
     """
     MAX_BYTES = 256 * 1024 * 1024
+    MAX_BATCH_FILES = 50
 
     def __init__(self, wb, desktop, directories):
         self.wb, self.desktop, self.directories = wb, desktop, directories
@@ -125,6 +126,216 @@ class DesktopDownload:
             self.save(state)
             self.thread = threading.Thread(target=self.run, args=(entry,), daemon=True); self.thread.start()
         return {'ok': True, 'status': 'running'}
+
+    def start_batch(self, body):
+        """批量顺序获取当前已选课程内未下载的课件文件（单批上限 50 份，需显式同意）。"""
+        if set(body) - {'action', 'scope', 'folder_key', 'keys', 'consent'} or body.get('consent') is not True:
+            raise ValueError('download_consent_required')
+        with self.guard:
+            if self.state().get('status') == 'running' or self.desktop.state().get('status') == 'running' or self.directories.state().get('status') == 'running':
+                raise ValueError('sync_already_running')
+            from local_files import Catalog
+            allowed_scopes = {'course_' + str(cid) for cid in self.desktop.state()['course_scope']}
+            catalog = Catalog(self.wb.root, self.desktop.config['canvas_url'])
+            if catalog.status != 'READY':
+                raise ValueError('local_files_unavailable')
+            candidates = [
+                e for e in catalog.entries
+                if e['scope'] in allowed_scopes
+                and e['status'] not in ('AVAILABLE', 'AMBIGUOUS', 'UNSAFE_PATH')
+            ]
+            if body.get('keys') is not None:
+                req_keys = body.get('keys')
+                if not isinstance(req_keys, list) or not req_keys or any(not isinstance(k, str) for k in req_keys):
+                    raise ValueError('download_file_unavailable')
+                want = set(req_keys)
+                candidates = [e for e in candidates if e['key'] in want]
+            else:
+                scope = body.get('scope')
+                if scope:
+                    if scope not in allowed_scopes:
+                        raise ValueError('download_file_unavailable')
+                    candidates = [e for e in candidates if e['scope'] == scope]
+                folder_key = body.get('folder_key')
+                if folder_key:
+                    candidates = [e for e in candidates if e.get('folder_key') == folder_key]
+            entries = candidates[:self.MAX_BATCH_FILES]
+            if not entries:
+                return {'ok': True, 'status': 'available', 'total': 0}
+            state = self.state()
+            state.update(
+                status='running',
+                key=entries[0]['key'],
+                started_at=now(),
+                requests=0,
+                bytes=0,
+                batch={'total': len(entries), 'done': 0, 'failed': 0, 'current_name': entries[0]['name']},
+                message=f'准备批量获取 {len(entries)} 份文件…',
+            )
+            for e in entries:
+                state.setdefault('files', {})[e['key']] = {'status': 'queued', 'message': '排队获取中'}
+            self.save(state)
+            self.thread = threading.Thread(target=self.run_batch, args=(entries,), daemon=True)
+            self.thread.start()
+        return {'ok': True, 'status': 'running', 'total': len(entries)}
+
+    def _download_single(self, entry, client, transport, principal, publish, deadline):
+        """使用既有客户端、PinnedTransport 与 SHA-256 校验安全下载单个文件。"""
+        import hashlib, os, time
+        from urllib.parse import urlsplit
+        from urllib.request import Request
+        from local_files import version, Catalog
+        from sync import safe
+        from c1_redirects import checked_url
+        from rc_runtime import manual_network
+        tmp = None
+        def check():
+            if time.monotonic() >= deadline:
+                raise ValueError('download_expired')
+        try:
+            meta = client.get('/api/v1/courses/' + entry['scope'][7:] + '/files/' + entry['file_id'])['data']
+            if (type(meta) is not dict or str(meta.get('id')) != entry['file_id'] or meta.get('locked_for_user') is True
+                    or meta.get('hidden_for_user') is True and not entry.get('reference_sources')):
+                raise ValueError('download_access_denied')
+            if meta.get('course_id') not in (None, int(entry['scope'][7:])) or meta.get('context_id') not in (None, int(entry['scope'][7:])):
+                raise ValueError('download_file_unavailable')
+            size = meta.get('size')
+            if type(size) is not int or size < 0:
+                raise ValueError('download_file_unavailable')
+            if size > self.MAX_BYTES:
+                raise ValueError('download_too_large')
+            revision = version(meta)
+            if entry.get('version') is not None and entry['version'] != revision:
+                raise ValueError('download_version_changed')
+            target = self.wb.root / 'courses' / entry['scope'] / 'files' / entry['file_id'] / revision / safe(meta.get('display_name') or meta.get('filename') or 'file')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + '.part-' + uuid.uuid4().hex)
+            url, host = checked_url(meta.get('url'))
+            if urlsplit(url).netloc != urlsplit(client.origin).netloc:
+                raise ValueError('download_file_unavailable')
+            seen = set(); digest = hashlib.sha256(); count = 0; magic = b''
+            publish('正在获取 ' + entry['name'] + '…')
+            for hop in range(7):
+                check()
+                if url in seen:
+                    raise ValueError('download_redirect_limit')
+                seen.add(url)
+                if client.used >= client.budget - 1:
+                    raise ValueError('read_scope_exhausted')
+                client.used += 1
+                req = client.api.request(url, boundary=lambda req: req) if hop == 0 else Request(url, headers={'User-Agent': 'CampusKeep/1.0'})
+                with manual_network(), transport.open(req, timeout=10) as response:
+                    if response.status in (301, 302, 303, 307, 308):
+                        url, host = checked_url(response.headers.get('Location'), url)
+                        continue
+                    if response.status == 401:
+                        raise ValueError('canvas_auth_failed')
+                    if response.status in (403, 404):
+                        raise ValueError('download_access_denied')
+                    if response.status == 429:
+                        raise ValueError('canvas_rate_limited')
+                    if response.status != 200:
+                        raise ValueError('canvas_read_failed')
+                    if 'text/html' in response.headers.get('Content-Type', '').lower() and 'text/html' not in str(meta.get('content-type', '')):
+                        raise ValueError('download_content_invalid')
+                    with tmp.open('xb') as output:
+                        while True:
+                            check(); block = response.read(65536)
+                            if not block:
+                                break
+                            count += len(block)
+                            if count > size or count > self.MAX_BYTES:
+                                raise ValueError('download_size_mismatch')
+                            magic = (magic + block)[:8]; digest.update(block); output.write(block)
+                        output.flush(); os.fsync(output.fileno())
+                    if count != size:
+                        raise ValueError('download_size_mismatch')
+                    if str(meta.get('filename', '')).lower().endswith('.pdf') and not magic.startswith(b'%PDF-'):
+                        raise ValueError('download_content_invalid')
+                    break
+            else:
+                raise ValueError('download_redirect_limit')
+            check()
+            if client.get('/api/v1/users/self/profile')['data'].get('id') != principal:
+                raise ValueError('account_changed')
+            with self.wb.lock:
+                if target.exists():
+                    target = target.with_name(target.name + '.recovered-' + str(time.time_ns()))
+                os.replace(tmp, target); tmp = None
+                store = Store(self.wb.root)
+                try:
+                    store.db.execute('BEGIN IMMEDIATE')
+                    store.ingest(entry['scope'], 'files', [meta], 'file-' + uuid.uuid4().hex, observed_at=now(), complete=False, commit=False)
+                    store.db.execute('INSERT OR REPLACE INTO downloads VALUES(?,?,?,?,?)', (entry['scope'], entry['file_id'], revision, str(target), digest.hexdigest()))
+                    store.db.commit()
+                except BaseException:
+                    store.db.rollback(); raise
+                finally:
+                    store.db.close()
+                catalog = Catalog(self.wb.root, client.origin)
+                if catalog.status != 'READY':
+                    raise ValueError('local_files_unavailable')
+                current = next((e for e in catalog.entries if e['scope'] == entry['scope'] and e['file_id'] == entry['file_id']), None)
+                if current is None:
+                    raise ValueError('local_file_not_found')
+                with Catalog(self.wb.root, client.origin).open_verified(current['key']):
+                    pass
+            return current['key'], count
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+    def run_batch(self, entries, client=None, transport=None):
+        """后台顺序执行批量文件下载，单文件受限时继续下一个，鉴权/限流异常立即中止。"""
+        import time
+        from c1_redirects import PinnedTransport
+        state = self.state()
+        client = client or self.desktop.read_client(budget=max(20, len(entries) * 6 + 10))
+        transport = transport or PinnedTransport()
+        done = 0; failed = 0; total_bytes = 0
+        try:
+            principal = client.get('/api/v1/users/self/profile')['data'].get('id')
+            if type(principal) is not int:
+                raise ValueError('invalid_profile')
+            for idx, entry in enumerate(entries, 1):
+                state['key'] = entry['key']
+                state['batch'] = {'total': len(entries), 'done': done, 'failed': failed, 'current_name': entry['name']}
+                state.setdefault('files', {})[entry['key']] = {'status': 'running', 'message': f'正在获取 ({idx}/{len(entries)})'}
+                def publish(msg, _idx=idx):
+                    state.update(message=f'[{_idx}/{len(entries)}] {msg}', requests=client.used, bytes=total_bytes)
+                    self.save(state)
+                publish(f'准备获取 {entry["name"]}…')
+                try:
+                    file_key, count = self._download_single(entry, client, transport, principal, publish, time.monotonic() + 120)
+                    done += 1; total_bytes += count
+                    state['files'][entry['key']] = {'status': 'success', 'file_key': file_key, 'message': '已保存到本机'}
+                except Exception as err:
+                    code = str(err)
+                    failed += 1
+                    state['files'][entry['key']] = {'status': 'failed', 'message': self.failure(err)}
+                    if code in ('canvas_auth_failed', 'canvas_rate_limited', 'account_changed', 'read_scope_exhausted'):
+                        raise
+                state['batch'] = {'total': len(entries), 'done': done, 'failed': failed, 'current_name': entry['name']}
+                self.save(state)
+            state.update(
+                status='success' if failed == 0 else ('partial' if done > 0 else 'failed'),
+                bytes=total_bytes,
+                finished_at=now(),
+                batch={'total': len(entries), 'done': done, 'failed': failed, 'current_name': ''},
+                message=f'批量下载完成：成功 {done} 份' + (f'，{failed} 份未获取' if failed else '，已全部可离线打开。'),
+            )
+            self.save(state)
+        except Exception as err:
+            state.update(
+                status='partial' if done > 0 else 'failed',
+                bytes=total_bytes,
+                finished_at=now(),
+                batch={'total': len(entries), 'done': done, 'failed': failed, 'current_name': ''},
+                message=f'已保存 {done} 份后中止：{self.failure(err)}' if done > 0 else self.failure(err),
+            )
+            self.save(state)
+        finally:
+            client.close()
 
     @staticmethod
     def failure(error):

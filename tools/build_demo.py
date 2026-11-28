@@ -45,7 +45,11 @@ def seed(root):
         cid = course['id']; scope = 'course_' + str(cid); assignments = []
         for j, title in enumerate(names):
             aid = cid * 100 + j + 1
-            due = clock.replace(hour=23, minute=59, second=0, microsecond=0) + dt.timedelta(days=j + 1)
+            # 第 1 门课的第 2 项设为已过截止 1 天且未提交，演示漏交醒目提醒
+            if cid == 1 and j == 1:
+                due = clock.replace(hour=23, minute=59, second=0, microsecond=0) - dt.timedelta(days=1)
+            else:
+                due = clock.replace(hour=23, minute=59, second=0, microsecond=0) + dt.timedelta(days=j + 1)
             workflow = 'submitted' if j in (2, 5) else 'graded' if j == 4 else 'unsubmitted'
             needs_resubmission = (cid == 2 and j == 3)
             submission = {
@@ -81,9 +85,18 @@ def seed(root):
         before[0]['due_at'] = iso(dt.datetime.fromisoformat(assignments[0]['due_at']) - dt.timedelta(days=2))
         store.ingest(scope, 'assignments', before, 'demo-before', observed_at=iso(clock - dt.timedelta(hours=2)))
         store.ingest(scope, 'assignments', assignments, 'demo-after', observed_at=iso(clock - dt.timedelta(minutes=30)))
+        folders = [
+            {'id': cid * 100 + 1, 'name': 'course files', 'parent_folder_id': None, 'context_id': cid, 'context_type': 'Course'},
+            {'id': cid * 100 + 2, 'name': 'Lectures', 'parent_folder_id': cid * 100 + 1, 'context_id': cid, 'context_type': 'Course'},
+            {'id': cid * 100 + 3, 'name': 'Week 1', 'parent_folder_id': cid * 100 + 2, 'context_id': cid, 'context_type': 'Course'},
+            {'id': cid * 100 + 4, 'name': 'Assignments', 'parent_folder_id': cid * 100 + 1, 'context_id': cid, 'context_type': 'Course'},
+        ]
+        store.ingest(scope, 'folders', folders, 'demo-folders', observed_at=iso(clock))
         files = []
-        for fid, filename, content_type in [(cid * 1000 + 1, '本周讲义.pdf', 'application/pdf'),
-                                             (cid * 1000 + 2, '实验检查清单.md', 'text/markdown')]:
+        for fid, filename, content_type, folder_id in [
+            (cid * 1000 + 1, 'Week1_Lecture_Slides.pdf', 'application/pdf', cid * 100 + 3),
+            (cid * 1000 + 2, 'Lab1_Assignment_Checklist.md', 'text/markdown', cid * 100 + 4),
+        ]:
             if filename.endswith('.pdf'):
                 text = f'DEMO10{cid} - Synthetic course material. Read, experiment, reflect.'
                 stream = f'BT /F1 14 Tf 50 720 Td ({text}) Tj ET'.encode()
@@ -100,7 +113,7 @@ def seed(root):
                 data = b''.join(chunks)
             else:
                 data = '# 合成演示 · 实验检查清单\n\n- 说明输入与预期输出\n- 保留实验参数与复现方法\n- 对照要求复查结果\n'.encode()
-            body = {'id': fid, 'course_id': cid, 'filename': filename, 'display_name': filename,
+            body = {'id': fid, 'course_id': cid, 'folder_id': folder_id, 'filename': filename, 'display_name': filename,
                     'content-type': content_type, 'size': len(data), 'updated_at': iso(clock - dt.timedelta(days=1)),
                     'url': f'https://canvas.example.invalid/courses/{cid}/files/{fid}/download'}
             revision = version(body); path = root / 'courses' / scope / 'files' / str(fid) / revision / filename
