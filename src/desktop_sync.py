@@ -393,6 +393,16 @@ class DesktopSync:
                     if getattr(client, 'terminal', True) or str(error) not in recoverable:
                         raise
             client.progress = None
+            # 顺带拉取已选课程的 Canvas 官方日历事件（如上课/实验/考试安排），合计仅 1 次只读请求，失败不影响主流程
+            calendar_events = []
+            if batches:
+                try:
+                    ctx_qs = '&'.join('context_codes[]=course_' + str(b['course']['id']) for b in batches)
+                    cal_raw = client.list(f'/api/v1/calendar_events?type=event&all_events=1&{ctx_qs}&per_page=100')
+                    if isinstance(cal_raw, list):
+                        calendar_events = [ev for ev in cal_raw if isinstance(ev, dict) and ev.get('id') is not None]
+                except Exception:
+                    calendar_events = []
             publish('正在确认账户并保存已完整读取的课程…')
             post = client.get('/api/v1/users/self/profile')['data']
             if type(post) is not dict or post.get('id') != profile['id']:
@@ -420,6 +430,17 @@ class DesktopSync:
                     result.update(status='failed', failure_code=err_code[:80],
                                   message='这门课程暂时未能保存，上次数据和个人进度已保留。')
                 publish(result['code'] + ' · ' + result['message'])
+            # 落盘 Canvas 官方日历事件（如有），供课表页展示
+            if calendar_events:
+                try:
+                    with self.wb.lock:
+                        cal_store = Store(self.wb.root)
+                        try:
+                            cal_store.ingest('account', 'calendar_events', calendar_events, run_id, complete=True, observed_at=now(), commit=True)
+                        finally:
+                            cal_store.db.close()
+                except Exception:
+                    pass
             # 全部课程落盘后仅重建一次 Portal 索引，避免 6 门课循环重复全盘扫描
             if any(results[str(c)]['status'] == 'success' for c in courses):
                 publish('正在刷新本地课程索引…')

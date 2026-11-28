@@ -119,7 +119,28 @@ class Workbench:
                              read_count=sum(e['read'] for e in events),
                              unread_count=sum(not e['read'] for e in events)))
         return rows
+    def _overview_fingerprint(self):
+        parts = [canvas_url()]
+        for rel in ('assistant_shared/STUDY_INDEX.json', 'history.sqlite3', 'history.sqlite3-wal',
+                    'workbench.sqlite3', 'workbench.sqlite3-wal', 'LAST_COMPLETED_RUN.json', 'SOURCE_GENERATION.json'):
+            p = self.root / rel
+            try:
+                st = p.stat()
+                parts.append((rel, st.st_mtime_ns, st.st_size))
+            except OSError:
+                parts.append((rel, 0, 0))
+        return tuple(parts)
+
     def overview(self):
+        fp = self._overview_fingerprint()
+        cached_ov = getattr(self, '_overview_cache', None)
+        if cached_ov is not None and cached_ov[0] == fp and (time.monotonic() - cached_ov[1]) < 15.0:
+            # 返回浅拷贝并更新当前时间与运行态任务列表，避免每次轮询重跑全量 HTML 解析与 2634 文件扫描
+            base = dict(cached_ov[2])
+            base['now'] = iso(time.time())
+            base['jobs'] = self.jobs()
+            base['briefs_status'] = self.briefs.status()
+            return base
         index,index_status=source_index(self.root/'assistant_shared/STUDY_INDEX.json')
         recordings=self.recordings_snapshot()
         priorities=self.store.setting('content_priorities',{});checks=self.store.setting('content_step_checks',{})
@@ -158,13 +179,26 @@ class Workbench:
                     timeline=build_timeline(connection,announcements,news,set(self.store.setting('seen_news',[])))
             except (sqlite3.Error,OSError,ValueError,KeyError,TypeError):
                 news_status={'status':'UNAVAILABLE','note':'时间索引暂时不可读取，数量与时间未知；来源和个人数据保留。 / Timeline unavailable; source and personal data retained.'}
-        files=Catalog(self.root,canvas_url())
+        # 同一 Workbench 进程内若 history.sqlite3 未变且在 4 秒窗口内，复用只读 Catalog 快照，避免高频轮询重复全盘 lstat
+        hist_db = self.root / 'history.sqlite3'
+        try:
+            hst = hist_db.stat()
+            cat_sig = (hst.st_mtime_ns, hst.st_size, canvas_url())
+        except OSError:
+            cat_sig = None
+        cached_cat = getattr(self, '_catalog_cache', None)
+        if cat_sig is not None and cached_cat and cached_cat[0] == cat_sig and (time.monotonic() - cached_cat[1]) < 4.0:
+            files = cached_cat[2]
+        else:
+            files = Catalog(self.root, canvas_url())
+            if cat_sig is not None and files.status == 'READY':
+                self._catalog_cache = (cat_sig, time.monotonic(), files)
         for row in tasks:row['local_files']=files.association(row.get('source_key',row['key']),items.get(row.get('source_key',row['key'])))
         for row in items.values():row['local_files']=files.association(row['key'],row)
         for row in news:row['local_files']=files.association(row.get('key'),items.get(row.get('key')))
         for row in timeline:row['local_files']=files.association(row.get('key'),items.get(row.get('key')))
         project_assignment_workflow(self.root,items,tasks,news,timeline,canvas_url(),files)
-        return {'source_index_status':index_status,'local_files':files.view(),'news_status':news_status,'news_timeline':timeline,'tasks':tasks,'news':news,'announcements':announcements,
+        result = {'source_index_status':index_status,'local_files':files.view(),'news_status':news_status,'news_timeline':timeline,'tasks':tasks,'news':news,'announcements':announcements,
                 'candidates':self.store.candidates(),'decks':index.get('decks',[]),'courses':index.get('courses',[]),
                 'lectures':recordings['rows'],'lecture_error':recordings['error'],'lecture_state':recordings['state'],'jobs':self.jobs(),'now':iso(time.time()),
                 'health':{k:load(self.root/(k+'.json')) for k in ['RUN_RESULT','LAST_COMPLETED_RUN','SOURCE_GENERATION','CLOUD_RESULT','SCHEDULE_STATE','SYNC_PROGRESS','NOTIFICATION_STATUS','RETRY_STATE']},
@@ -172,6 +206,9 @@ class Workbench:
                 'source_health':index.get('source_health',[]),'trust_coverage':coverage(index.get('source_health',[]),completed_source_generation(self.root),stale_hours=STALE_HOURS),'native_available':Path(self.bridge.binary).is_file(),'reminders':self.store.setting('reminders_status',{}),'desktop':self.store.setting('desktop_status',{}),'desktop_native':self.store.setting('desktop_native_status',{}),
                 'background_error':self.store.setting('background_error'),'token':self.token,'version':1,
                 'runtime':{'pid':os.getpid(),'parent_pid':os.getppid(),'server_sha256':RUNNING_SHA},'briefs_status':self.briefs.status()}
+        if index_status.get('status') == 'AVAILABLE' and files.status == 'READY':
+            self._overview_cache = (fp, time.monotonic(), result)
+        return dict(result)
     def deck_file(self,key):
         index=load(self.root/'assistant_shared/STUDY_INDEX.json')
         deck=next((x for x in index.get('decks',[]) if x['key']==key),None)
@@ -383,8 +420,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def valid_host(self):return self.headers.get('Host') in ('127.0.0.1:'+str(self.server.server_port),'localhost:'+str(self.server.server_port))
     def reply(self,status,value,mime='application/json; charset=utf-8'):
         payload=json.dumps(value,ensure_ascii=False).encode() if not isinstance(value,bytes) else value
+        use_gzip = len(payload) > 4096 and 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
+        if use_gzip:
+            import gzip
+            payload = gzip.compress(payload, compresslevel=4)
         try:
             self.send_response(status);self.send_header('Content-Type',mime);self.send_header('Content-Length',str(len(payload)))
+            if use_gzip:
+                self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Vary', 'Accept-Encoding')
             self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer')
             self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
             self.end_headers();self.wfile.write(payload)

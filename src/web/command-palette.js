@@ -55,6 +55,7 @@
 
     const quickActions = [
       { id: 'act:new-task', group: '快捷操作', title: '新建个人待办', meta: '', kbd: 'N', run: () => window.CK.openNewTask() },
+      { id: 'act:timetable', group: '快捷操作', title: '打开周课表', meta: '', kbd: 'C', run: () => { location.hash = 'timetable'; } },
       { id: 'act:ics', group: '快捷操作', title: '导出到系统日历', meta: '', kbd: 'I', run: () => window.CK.downloadCalendar('both') },
       { id: 'act:theme', group: '快捷操作', title: document.documentElement.dataset.theme === 'dark' ? '切换浅色外观' : '切换深色外观', meta: '', kbd: 'T', run: () => window.CK.toggleTheme() },
       { id: 'act:settings', group: '快捷操作', title: '打开设置', meta: '', kbd: '4', run: () => { location.hash = 'settings'; } },

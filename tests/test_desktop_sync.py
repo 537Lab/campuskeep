@@ -88,6 +88,8 @@ class DesktopFlows(unittest.TestCase):
                          'description': '<p>Read and submit a PDF.</p>', 'due_at': '2026-10-25T12:00:00Z'}]
                 if revision[0]: rows.append(dict(rows[0], id=2, name='New assignment'))
                 return rows
+            if '/calendar_events?' in url:
+                return [{'id': 9001, 'context_code': 'course_88', 'title': 'CS88 Lecture', 'start_at': '2026-10-26T01:00:00Z', 'end_at': '2026-10-26T02:50:00Z', 'location_name': 'LT-1'}]
             if '/assignment_groups?' in url:
                 return [{'id': 100 + cid, 'name': 'Assignments', 'group_weight': 100.0, 'position': 1}]
             return [{'id': 10, 'course_id': cid, 'title': 'Notice', 'message': '<p>Read this.</p>',
@@ -119,7 +121,7 @@ class DesktopFlows(unittest.TestCase):
                     release.set(); self.sync.thread.join(10)
                 else: self.sync.run('live', [88,89], client=client)
             self.assertEqual(self.sync.state()['status'], 'success')
-            self.assertEqual(self.sync.state()['requests'], 9)
+            self.assertEqual(self.sync.state()['requests'], 10)
         run()
         key = 'course_88/assignments/1'
         self.wb.action({'action': 'task', 'key': key, 'patch': {'status': 'doing', 'note': 'Keep my note', 'personal_due': 1793000000}})

@@ -330,7 +330,7 @@ class Catalog:
             rows=[entry] if entry else []
             return {'status':'CURRENT_FILE' if rows else 'NO_EXACT_REFERENCES','entries':rows,'note':'当前保留版本；不是历史变化时的版本。 / Current retained version, not historical change version.'}
         return {'status':'NO_EXACT_REFERENCES','entries':[],'note':'没有精确的当前原文附件关联 / No exact current-source attachment mapping'}
-    def open_verified(self,key):
+    def open_verified(self,key,verify_fresh=True):
         if self.status!='READY':raise ValueError('local_files_unavailable')
         entry=next((e for e in self.entries if e['key']==key),None)
         if not entry:raise ValueError('local_file_not_found')
@@ -347,8 +347,9 @@ class Catalog:
             after=os.fstat(stream.fileno());fields=('st_dev','st_ino','st_nlink','st_size','st_mtime_ns','st_ctime_ns')
             signature=lambda info:tuple(getattr(info,k) for k in fields)
             if signature(opened)!=signature(after) or digest.hexdigest()!=binding['hash']:raise ValueError('local_file_changed')
-            fresh=Catalog(self.root,self.origin)
-            if fresh.status!='READY' or fresh.bindings.get(key)!=binding or fresh.fingerprints.get(key)!=self.fingerprints.get(key):raise ValueError('local_file_binding_changed')
+            if verify_fresh:
+                fresh=Catalog(self.root,self.origin)
+                if fresh.status!='READY' or fresh.bindings.get(key)!=binding or fresh.fingerprints.get(key)!=self.fingerprints.get(key):raise ValueError('local_file_binding_changed')
             checked_path(self.root,binding)
             with anchored_stream(path) as current:
                 if signature(os.fstat(current.fileno()))!=signature(after):raise ValueError('local_file_changed')

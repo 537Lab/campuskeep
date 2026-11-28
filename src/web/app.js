@@ -29,9 +29,15 @@
   let aiBusyKey = '';
   let aiPreviewCache = new Map(); // key -> { id, documents, selection }
   let aiSelectedPdfs = new Map(); // key -> Set(file_key)
+  let aiOnceOverrides = new Map(); // key -> { content_mode?, model?, reasoning_effort?, service_tier? }
+  let aiOnceOpenKey = '';
   let aiTestBusy = false;
   let aiSaveBusy = false;
   let aiAuthTab = ''; // '' (auto) | 'oauth' | 'apikey'
+  let ttWeekOffset = 0; // 0 = 本周
+  let seenNotifIds = new Set();
+  let autoDlBackfillAttempted = false;
+  let fileSearchTimer = null;
   let cloudSaveBusy = false;
   let cloudDetectedFolders = null; // null | Array<{provider,label,folder,exists}>
   let cloudDetectBusy = false;
@@ -123,6 +129,13 @@
     cloud_folder_unavailable: '指定的本地云盘文件夹不存在',
     cloud_remote_missing: '请填写 rclone 远端目标（例如 cityu:CityU-Study-Library）',
     rclone_not_installed: '本机未找到 rclone 可执行文件，请在设置中指定路径',
+    task_revision_conflict: '笔记刚有新版本，已自动为你同步最新状态',
+    timetable_title_required: '请填写课程名称',
+    timetable_invalid_weekday: '请选择有效的星期（周一至周日）',
+    timetable_invalid_time: '请输入有效时间（如 09:00）',
+    timetable_invalid_time_range: '下课时间须晚于上课时间',
+    timetable_ics_invalid: '课表文件无效或体积过大',
+    timetable_ics_empty: '未在 .ics 文件中找到有效课程日程',
   };
 
   function humanError(err) {
@@ -280,6 +293,12 @@
     rootEl.querySelectorAll('[data-progress-pct]').forEach((node) => {
       const pct = Math.max(0, Math.min(100, Number(node.getAttribute('data-progress-pct') || 0)));
       node.style.width = `${pct}%`;
+    });
+    rootEl.querySelectorAll('[data-tt-top]').forEach((node) => {
+      const top = Number(node.getAttribute('data-tt-top') || 0);
+      const height = Number(node.getAttribute('data-tt-height') || 44);
+      node.style.top = `${top}px`;
+      node.style.height = `${Math.max(26, height)}px`;
     });
   }
 
@@ -803,9 +822,30 @@
         if (!response.ok) throw Error(value?.error || 'state_failed');
         S = value;
         startupRenderFailed = false;
+        // 检查后台刚刚触发的到期个人提醒并同步弹出提示
+        const recNotifs = Array.isArray(S?.notifications?.recent) ? S.notifications.recent : [];
+        for (const nf of recNotifs) {
+          if (nf?.id && !seenNotifIds.has(nf.id)) {
+            seenNotifIds.add(nf.id);
+            if (seenNotifIds.size > 1 || (Date.now() / 1000 - Number(nf.at || 0)) < 90) {
+              toast(nf.body || nf.title || '个人提醒时间已到');
+            }
+          }
+        }
         applyTheme();
         renderAll();
         pageDidRender();
+        // 若已开启自动下载且检测到少量新课件尚未缓存，静默启动增量下载补齐（例如 2631/2634）
+        if (!autoDlBackfillAttempted && !S?.demo_semester && S?.workspace_preferences?.auto_download_files !== false
+            && S?.desktop_sync?.status !== 'running' && S?.file_sync?.status !== 'running' && S?.file_download?.status !== 'running') {
+          const allEntries = fileEntries();
+          const missingCount = allEntries.filter((f) => f.status !== 'AVAILABLE').length;
+          const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
+          if (missingCount > 0 && missingCount <= 30 && selected.length) {
+            autoDlBackfillAttempted = true;
+            api({ action: 'download_course_files', consent: true, courses: selected }).catch(() => {});
+          }
+        }
       } catch (err) {
         if (err?.message === 'superseded_local_state') return;
         startupRenderFailed = !S;
@@ -1867,6 +1907,7 @@
       const mode = S?.auto_sync?.mode || 'manual';
       const iv = Number(S?.auto_sync?.interval || 120);
       const isPer = (m) => mode === 'periodic' && iv === m;
+      const notifyOn = S?.notifications?.enabled !== false;
       paneHtml = `
         <section class="section-card">
           <div class="section-head">
@@ -1888,6 +1929,10 @@
               <input type="checkbox" id="pref-auto-dl" ${autoDl ? 'checked' : ''} hidden>
               ${autoDl ? '✓ ' : ''}自动下载新课件到本地
             </label>
+            <label class="filter-chip${notifyOn ? ' selected' : ''}">
+              <input type="checkbox" id="pref-notify-on" ${notifyOn ? 'checked' : ''} hidden>
+              ${notifyOn ? '✓ ' : ''}个人提醒到期系统通知
+            </label>
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-primary" id="quick-full-sync-btn" ${S?.demo_semester ? 'disabled' : ''}>立即同步</button>
@@ -1895,6 +1940,7 @@
             <button type="button" class="btn btn-soft" id="open-canvas-setup">Canvas 凭据</button>
             <button type="button" class="btn btn-soft" id="trigger-manual-sync-modal">同步中心</button>
             <button type="button" class="btn btn-soft" data-download-ics="both">导出到系统日历</button>
+            <button type="button" class="btn btn-ghost" id="test-notify-btn">测试通知</button>
           </div>
         </section>
       `;
@@ -1945,12 +1991,21 @@
                   activeProv === cc.id
                   || (!activeProv && cCfg.type === 'rclone' && String(cCfg.remote || '').toLowerCase().includes(cc.id === 'google_drive' ? 'drive' : cc.id))
                 );
-                return `<button type="button" class="provider-card is-clickable${isActive ? ' is-active' : ''}" data-quick-oauth="${cc.id}" ${qcBusy || cloudSaveBusy ? 'disabled' : ''}>
+                if (isActive) {
+                  return `<button type="button" class="provider-card is-active is-static" data-active-cloud-card="${E(cc.name)}">
+                    <span class="provider-card-copy">
+                      <strong>${E(cc.name)}</strong>
+                      <small>${E(cc.tags)}</small>
+                    </span>
+                    <span class="pill is-good">已授权</span>
+                  </button>`;
+                }
+                return `<button type="button" class="provider-card is-clickable" data-quick-oauth="${cc.id}" ${qcBusy || cloudSaveBusy ? 'disabled' : ''}>
                   <span class="provider-card-copy">
                     <strong>${E(cc.name)}</strong>
                     <small>${E(cc.tags)}</small>
                   </span>
-                  <span class="pill ${isActive ? 'is-good' : ''}">${isActive ? '已授权' : '授权'}</span>
+                  <span class="pill">授权</span>
                 </button>`;
               }).join('')}
             </div>
@@ -2077,7 +2132,7 @@
                       <button type="button" class="btn btn-xs btn-ghost" data-ai-oauth-disconnect="${pid}">断开</button>
                     ` : `
                       ${info.local_available ? `<button type="button" class="btn btn-xs btn-primary" data-ai-oauth-import="${pid}" ${oauthBusy || S?.demo_semester ? 'disabled' : ''}>导入本机</button>` : ''}
-                      ${info.supports_login ? `<button type="button" class="btn btn-xs ${info.local_available ? 'btn-soft' : 'btn-primary'}" data-ai-oauth-login="${pid}" ${oauthBusy || S?.demo_semester ? 'disabled' : ''}>登录</button>` : ''}
+                      ${info.supports_login ? `<button type="button" class="btn btn-xs ${info.local_available ? 'btn-soft' : 'btn-primary'}" data-ai-oauth-login="${pid}" ${oauthBusy || S?.demo_semester ? 'disabled' : ''}>登录</button>` : (!info.local_available ? '<span class="meta">本机 CLI</span>' : '')}
                     `}
                   </div>
                 </div>`;
@@ -2139,6 +2194,32 @@
             ${modelChips.length ? `<div class="chip-strip">
               ${modelChips.map((m) => `<button type="button" class="filter-chip${ai.model === m ? ' selected' : ''}" data-pick-ai-model="${E(m)}">${E(m)}</button>`).join('')}
             </div>` : ''}
+
+            ${(() => {
+              const eff = ai.reasoning_effort || 'auto';
+              const tier = ai.service_tier || 'default';
+              const effOpts = [
+                ['auto', '自动'], ['none', '关闭'], ['low', '低'],
+                ['medium', '中'], ['high', '高'], ['xhigh', '极高'],
+              ];
+              return `
+                <div class="field-group">
+                  <label>思考强度</label>
+                  <input type="hidden" name="reasoning_effort" value="${E(eff)}">
+                  <div class="option-grid-6">
+                    ${effOpts.map(([v, lbl]) => `<button type="button" class="option-card${eff === v ? ' selected' : ''}" data-ai-effort="${v}"><span>${lbl}</span></button>`).join('')}
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label>推理速度</label>
+                  <input type="hidden" name="service_tier" value="${E(tier)}">
+                  <div class="option-grid-2">
+                    <button type="button" class="option-card${tier === 'default' ? ' selected' : ''}" data-ai-tier="default"><span>标准</span>${tier === 'default' ? '<span>✓</span>' : ''}</button>
+                    <button type="button" class="option-card${tier === 'fast' ? ' selected' : ''}" data-ai-tier="fast"><span>Fast 极速</span>${tier === 'fast' ? '<span>✓</span>' : ''}</button>
+                  </div>
+                </div>
+              `;
+            })()}
 
             <div class="field-group">
               <label>输出内容</label>
@@ -2260,7 +2341,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.9.0'}` },
+      contextBadge: { text: `v${appInfo.version || '6.10.0'}` },
       html: `
         <div class="settings-layout">
           <nav class="settings-subnav" aria-label="设置分类">
@@ -2288,9 +2369,18 @@
       ? [['translation', '全文中文译文'], ['summary', '中文摘要'], ['deliverables', '需提交内容'], ['constraints', '限制与格式'], ['steps', '执行步骤'], ['submission', '提交方式']]
       : [['translation', '全文中文译文'], ['summary', '中文核心摘要'], ['actions', '需要做的事'], ['dates', '关键日期'], ['materials', '关联材料']];
     const aiRealOn = Boolean(aiCfg.enabled && aiCfg.provider !== 'mock');
-    const enSum = aiCfg.enable_summary !== false;
-    const enTr = aiCfg.enable_translate !== false;
-    const runBtnLabel = (enSum && enTr) ? '一键总结 + 翻译' : (enTr ? '一键中文翻译' : '一键要点总结');
+    const once = aiOnceOverrides.get(sourceKey) || {};
+    const defContentMode = (aiCfg.enable_summary !== false && aiCfg.enable_translate !== false)
+      ? 'both' : (aiCfg.enable_translate !== false ? 'translate' : 'summary');
+    const curContentMode = once.content_mode || defContentMode;
+    const curModel = once.model || '';
+    const curEffort = once.reasoning_effort || (aiCfg.reasoning_effort || 'auto');
+    const curTier = once.service_tier || (aiCfg.service_tier || 'default');
+    const runBtnLabel = curContentMode === 'both' ? '一键总结 + 翻译' : (curContentMode === 'translate' ? '一键仅翻译' : '一键仅总结');
+    const oauthMeta = aiCfg.oauth?.providers?.[aiCfg.provider];
+    const availModels = (oauthMeta?.models?.length ? oauthMeta.models : (aiCfg.connection?.models || [])).slice(0, 20);
+    const optsOpen = aiOnceOpenKey === sourceKey;
+    const hasCustomOnce = Boolean(once.content_mode || once.model || once.reasoning_effort || once.service_tier);
 
     let bodyHtml = '';
     if (summary.status === 'ready' && summary.result) {
@@ -2325,14 +2415,43 @@
         </div>`
       : '';
 
+    const oncePanelHtml = (optsOpen && aiRealOn && !S?.demo_semester) ? `
+      <div class="ai-opts-panel" data-ai-once-panel="${E(sourceKey)}">
+        <div class="ai-opts-row">
+          <span class="ai-opts-label">本次内容</span>
+          ${[['both', '总结 + 翻译'], ['summary', '仅总结'], ['translate', '仅翻译']].map(([val, lbl]) =>
+            `<button type="button" class="filter-chip${curContentMode === val ? ' selected' : ''}" data-ai-once-key="${E(sourceKey)}" data-ai-once-field="content_mode" data-ai-once-val="${val}">${lbl}</button>`
+          ).join('')}
+        </div>
+        <div class="ai-opts-row">
+          <span class="ai-opts-label">模型</span>
+          <select class="ai-opt-select" data-ai-once-select="${E(sourceKey)}" data-ai-once-field="model">
+            <option value="">默认（${E(aiCfg.model || '自动')}）</option>
+            ${availModels.map((m) => `<option value="${E(m)}"${curModel === m ? ' selected' : ''}>${E(m)}</option>`).join('')}
+          </select>
+          <select class="ai-opt-select" data-ai-once-select="${E(sourceKey)}" data-ai-once-field="reasoning_effort">
+            ${[['auto', '思考：自动'], ['none', '思考：关闭'], ['low', '思考：低'], ['medium', '思考：中'], ['high', '思考：高'], ['xhigh', '思考：极高']].map(([v, l]) =>
+              `<option value="${v}"${curEffort === v ? ' selected' : ''}>${l}</option>`
+            ).join('')}
+          </select>
+          <button type="button" class="filter-chip${curTier === 'fast' ? ' selected' : ''}" data-ai-once-key="${E(sourceKey)}" data-ai-once-field="service_tier" data-ai-once-val="${curTier === 'fast' ? 'default' : 'fast'}">Fast 极速</button>
+        </div>
+      </div>
+    ` : '';
+
     return `<section class="ai-panel" aria-label="AI 总结与翻译">
       <div class="ai-panel-head">
-        <strong>AI 总结与翻译</strong>
         <div class="row-actions">
-          ${aiRealOn && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-ai" data-run-ai="${E(sourceKey)}" data-ai-retry="${summary.status === 'ready' ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>${busy ? '处理中…' : (summary.status === 'ready' ? '重新生成' : runBtnLabel)}</button>` : ''}
+          <strong>AI 总结与翻译</strong>
+          ${summary.status === 'ready' && summary.model ? `<span class="meta">${E(summary.model)}</span>` : ''}
+        </div>
+        <div class="row-actions">
+          ${aiRealOn && !S?.demo_semester ? `<button type="button" class="btn btn-xs ${optsOpen || hasCustomOnce ? 'btn-primary' : 'btn-ghost'}" data-toggle-ai-opts="${E(sourceKey)}" title="本次调用参数">本次选项</button>` : ''}
+          ${aiRealOn && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-ai" data-run-ai="${E(sourceKey)}" data-ai-retry="${summary.status === 'ready' || hasCustomOnce ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>${busy ? '处理中…' : (summary.status === 'ready' && !hasCustomOnce ? '重新生成' : runBtnLabel)}</button>` : ''}
           ${summary.status === 'ready' && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-ghost" data-clear-ai="${E(sourceKey)}">清除</button>` : ''}
         </div>
       </div>
+      ${oncePanelHtml}
       ${pdfSelectorHtml}
       ${bodyHtml}
     </section>`;
@@ -2344,10 +2463,20 @@
     renderDrawer();
     try {
       const pdfs = [...(aiSelectedPdfs.get(sourceKey) || [])];
-      const prev = await api({ action: 'ai_preview', key: sourceKey, pdfs });
+      const once = aiOnceOverrides.get(sourceKey) || {};
+      const override = {};
+      if (once.model) override.model = once.model;
+      if (once.reasoning_effort) override.reasoning_effort = once.reasoning_effort;
+      if (once.service_tier) override.service_tier = once.service_tier;
+      if (once.content_mode) {
+        override.enable_summary = once.content_mode === 'both' || once.content_mode === 'summary';
+        override.enable_translate = once.content_mode === 'both' || once.content_mode === 'translate';
+      }
+      const hasOv = Object.keys(override).length > 0;
+      const prev = await api({ action: 'ai_preview', key: sourceKey, pdfs, ...(hasOv ? { override } : {}) });
       const previewId = prev?.ai_preview?.id;
       if (!previewId) throw Error('ai_preview_expired');
-      const res = await api({ action: 'ai_summarize', key: sourceKey, consent: true, preview_id: previewId, pdfs, retry });
+      const res = await api({ action: 'ai_summarize', key: sourceKey, consent: true, preview_id: previewId, pdfs, retry: Boolean(retry || hasOv), ...(hasOv ? { override } : {}) });
       await confirmLocalMutation();
       await refresh();
       toast(res?.ok ? 'AI 中文总结已生成' : humanError(res?.ai_summary?.error || 'ai_generation_failed'));
@@ -2490,6 +2619,7 @@
             <div class="row-actions">
               <button type="submit" class="btn btn-primary">保存笔记</button>
               <button type="button" class="btn btn-soft" data-complete="${E(t.key)}">${t.status === 'done' ? '恢复待交' : '标为已处理'}</button>
+              <button type="button" class="btn btn-ghost" data-add-task-cal="${E(t.key)}">${isWindowsPlatform() ? '加入系统日历' : '加入 Apple 日历'}</button>
             </div>
           </form>
         </div>
@@ -2539,6 +2669,219 @@
     applyCustomVisualProps(layer);
   }
 
+  // ==================== 周课表页面 ====================
+  function renderTimetablePage() {
+    const tt = S?.timetable || { entries: [], canvas_events: [] };
+    const entries = Array.isArray(tt.entries) ? tt.entries : [];
+    const canvasEvents = Array.isArray(tt.canvas_events) ? tt.canvas_events : [];
+
+    // 计算当前显示周的周一到周日日期
+    const today = new Date();
+    const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    const dow = today.getDay() === 0 ? 7 : today.getDay();
+    const monday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (dow - 1) + ttWeekOffset * 7);
+    const weekDays = Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i);
+      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      return {
+        weekday: i + 1,
+        label: ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][i],
+        shortDate: `${d.getMonth() + 1}/${d.getDate()}`,
+        iso,
+        isToday: iso === todayIso,
+      };
+    });
+    const weekStartMs = monday.getTime();
+    const weekEndMs = weekStartMs + 7 * 86400 * 1000;
+    const rangeLabel = `${weekDays[0].shortDate} – ${weekDays[6].shortDate}`;
+
+    const START_HOUR = 8;
+    const END_HOUR = 22;
+    const HOUR_PX = 52;
+    const parseMin = (hhmm) => {
+      const [h, m] = String(hhmm || '09:00').split(':').map(Number);
+      return (Number.isFinite(h) ? h : 9) * 60 + (Number.isFinite(m) ? m : 0);
+    };
+
+    const byDay = new Map(weekDays.map((d) => [d.weekday, []]));
+    for (const item of entries) {
+      const wd = Number(item.weekday);
+      if (!byDay.has(wd)) continue;
+      const sMin = parseMin(item.start_time);
+      const eMin = Math.max(sMin + 30, parseMin(item.end_time));
+      const top = Math.max(0, ((sMin - START_HOUR * 60) / 60) * HOUR_PX);
+      const height = Math.max(30, ((eMin - sMin) / 60) * HOUR_PX - 2);
+      const cObj = item.course_scope ? courses().find((c) => scopeOf(c) === item.course_scope) : null;
+      byDay.get(wd).push({
+        kind: 'entry',
+        id: item.id,
+        title: item.title,
+        time: `${item.start_time}–${item.end_time}`,
+        location: item.location || '',
+        course_scope: item.course_scope || '',
+        tone: cObj ? toneFor(cObj) : '0',
+        top,
+        height,
+      });
+    }
+
+    // 合并落在本周的 Canvas 官方日历事件
+    for (const ev of canvasEvents) {
+      const sMs = Date.parse(ev.start_at);
+      if (!Number.isFinite(sMs) || sMs < weekStartMs || sMs >= weekEndMs) continue;
+      const sDate = new Date(sMs);
+      const eMs = Date.parse(ev.end_at || ev.start_at);
+      const eDate = new Date(Number.isFinite(eMs) && eMs > sMs ? eMs : sMs + 50 * 60000);
+      const wd = sDate.getDay() === 0 ? 7 : sDate.getDay();
+      const sMin = sDate.getHours() * 60 + sDate.getMinutes();
+      const eMin = Math.max(sMin + 35, eDate.getHours() * 60 + eDate.getMinutes());
+      const top = Math.max(0, ((sMin - START_HOUR * 60) / 60) * HOUR_PX);
+      const height = Math.max(30, ((eMin - sMin) / 60) * HOUR_PX - 2);
+      const cObj = ev.course_scope ? courses().find((c) => scopeOf(c) === ev.course_scope) : null;
+      const fmtHm = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      byDay.get(wd)?.push({
+        kind: 'canvas',
+        id: ev.id,
+        title: ev.title,
+        time: `${fmtHm(sDate)}–${fmtHm(eDate)}`,
+        location: ev.location || 'Canvas 日历',
+        course_scope: ev.course_scope || '',
+        tone: cObj ? toneFor(cObj) : '4',
+        top,
+        height,
+      });
+    }
+
+    const hours = Array.from({ length: END_HOUR - START_HOUR + 1 }, (_, i) => START_HOUR + i);
+    const totalCount = entries.length + canvasEvents.length;
+
+    return {
+      title: '课表',
+      contextBadge: totalCount ? { text: `${entries.length} 节固定课` } : null,
+      actionsHtml: `
+        <button type="button" class="btn btn-soft btn-sm" id="tt-import-ics-btn">导入 .ics</button>
+        <button type="button" class="btn btn-primary btn-sm" id="tt-add-btn">+ 添加课程</button>
+      `,
+      html: `
+        <div class="tt-toolbar">
+          <div class="tt-week-nav">
+            <button type="button" class="btn btn-xs btn-soft" data-tt-week="-1">‹ 上周</button>
+            <span class="tt-week-label">${E(rangeLabel)}${ttWeekOffset === 0 ? ' · 本周' : ''}</span>
+            <button type="button" class="btn btn-xs btn-soft" data-tt-week="1">下周 ›</button>
+            ${ttWeekOffset !== 0 ? '<button type="button" class="btn btn-xs btn-ghost" data-tt-week="0">回本周</button>' : ''}
+          </div>
+          ${canvasEvents.length ? `<span class="meta">已同步 ${canvasEvents.length} 条 Canvas 日程</span>` : ''}
+        </div>
+
+        ${totalCount === 0 ? `
+          <div class="tt-empty-hint">
+            <span>暂未检测到 Canvas 课程表日程，可导入学校教务 .ics 课表或手动添加每周上课时间。</span>
+            <div class="row-actions">
+              <button type="button" class="btn btn-xs btn-primary" id="tt-import-ics-inline">导入 .ics 课表</button>
+              <button type="button" class="btn btn-xs btn-soft" id="tt-add-inline">手动添加</button>
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="tt-board">
+          <div class="tt-head-row">
+            <div class="tt-head-cell"></div>
+            ${weekDays.map((d) => `<div class="tt-head-cell${d.isToday ? ' is-today' : ''}"><strong>${d.label}</strong><span>${d.shortDate}</span></div>`).join('')}
+          </div>
+          <div class="tt-body">
+            <div class="tt-axis">
+              ${hours.slice(0, -1).map((h, idx) => `<div class="tt-hour-label" data-tt-top="${idx * HOUR_PX}" data-tt-height="16">${String(h).padStart(2, '0')}:00</div>`).join('')}
+            </div>
+            ${weekDays.map((d) => {
+              const items = byDay.get(d.weekday) || [];
+              return `<div class="tt-day-col${d.isToday ? ' is-today' : ''}">
+                ${items.map((b) => `<button type="button" class="tt-block" data-tone="${E(b.tone)}" data-tt-top="${Math.round(b.top)}" data-tt-height="${Math.round(b.height)}" ${b.kind === 'entry' ? `data-tt-edit="${E(b.id)}"` : (b.course_scope ? `data-go="course?id=${encodeURIComponent(b.course_scope)}"` : '')}>
+                  <span class="tt-block-title">${E(b.title)}</span>
+                  <span class="tt-block-meta">${E(b.time)}${b.location ? ' · ' + E(b.location) : ''}</span>
+                </button>`).join('')}
+              </div>`;
+            }).join('')}
+          </div>
+        </div>
+      `,
+    };
+  }
+
+  function openTimetableEditModal(entry = null) {
+    const isEdit = Boolean(entry?.id);
+    const curScope = entry?.course_scope || '';
+    const wd = Number(entry?.weekday || 1);
+    showModalHtml(isEdit ? '编辑课程安排' : '添加课程安排', `
+      <form id="tt-entry-form" class="settings-stack">
+        <input type="hidden" name="id" value="${E(entry?.id || '')}">
+        <div class="field-group">
+          <label for="tt-course-scope">关联课程（自动同步主题色）</label>
+          <select id="tt-course-scope" name="course_scope" class="field-input">
+            <option value="">不关联 / 自定义</option>
+            ${courses().map((c) => {
+              const sc = scopeOf(c);
+              return `<option value="${E(sc)}"${curScope === sc ? ' selected' : ''}>${E(courseCode(c))} · ${E(courseFullTitle(c))}</option>`;
+            }).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="tt-title">课程名称</label>
+          <input id="tt-title" name="title" class="field-input" required value="${E(entry?.title || '')}" placeholder="例如 CS5187 Lecture">
+        </div>
+        <div class="form-grid-2">
+          <div class="field-group">
+            <label for="tt-weekday">星期</label>
+            <select id="tt-weekday" name="weekday" class="field-input">
+              ${['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map((lbl, idx) =>
+                `<option value="${idx + 1}"${wd === idx + 1 ? ' selected' : ''}>${lbl}</option>`
+              ).join('')}
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="tt-location">教室 / 地点</label>
+            <input id="tt-location" name="location" class="field-input" value="${E(entry?.location || '')}" placeholder="例如 YEUNG LT-12">
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="field-group">
+            <label for="tt-start">上课时间</label>
+            <input id="tt-start" name="start_time" type="time" class="field-input" required value="${E(entry?.start_time || '09:00')}">
+          </div>
+          <div class="field-group">
+            <label for="tt-end">下课时间</label>
+            <input id="tt-end" name="end_time" type="time" class="field-input" required value="${E(entry?.end_time || '11:50')}">
+          </div>
+        </div>
+        <div class="row-actions">
+          <button type="submit" class="btn btn-primary">保存</button>
+          ${isEdit ? `<button type="button" class="btn btn-danger" id="tt-delete-btn" data-tt-delete="${E(entry.id)}">删除</button>` : ''}
+          ${curScope ? `<button type="button" class="btn btn-soft" data-go="course?id=${encodeURIComponent(curScope)}" data-close-modal>进入课程</button>` : ''}
+        </div>
+      </form>
+    `);
+  }
+
+  function openTimetableImportModal() {
+    showModalHtml('导入 .ics 课表', `
+      <form id="tt-import-form" class="settings-stack">
+        <div class="field-group">
+          <label for="tt-ics-file">选择学校教务导出的 .ics 文件</label>
+          <input id="tt-ics-file" type="file" accept=".ics,text/calendar" class="field-input">
+        </div>
+        <div class="field-group">
+          <label for="tt-ics-text">或直接粘贴 .ics 内容</label>
+          <textarea id="tt-ics-text" name="ics_text" class="field-textarea" rows="5" placeholder="BEGIN:VCALENDAR&#10;..."></textarea>
+        </div>
+        <label class="filter-chip">
+          <input type="checkbox" name="replace_ics" value="1"> 覆盖此前导入的 .ics 课表
+        </label>
+        <div class="row-actions">
+          <button type="submit" class="btn btn-primary">导入课表</button>
+        </div>
+      </form>
+    `);
+  }
+
   function renderAll() {
     if (!S) return;
     routeState = parseRoute();
@@ -2547,6 +2890,7 @@
     let view;
     if (routeState.page === 'files') view = renderFilesPage();
     else if (routeState.page === 'news') view = renderNewsPage();
+    else if (routeState.page === 'timetable') view = renderTimetablePage();
     else if (routeState.page === 'course') view = renderCoursePage(routeState);
     else if (routeState.page === 'settings') view = renderSettingsPage();
     else view = renderDuePage();
@@ -2591,7 +2935,10 @@
       }, 3000);
     }
 
-    renderDrawer();
+    // 若用户正在作业抽屉内编辑未保存的笔记/提醒时间，后台轮询刷新时不覆写抽屉输入框
+    if (!(drawer?.kind === 'task' && draftState?.dirty && $('#task-edit'))) {
+      renderDrawer();
+    }
     applyCustomVisualProps(document);
   }
 
@@ -2864,13 +3211,21 @@
     return out.slice(0, 32);
   }
 
-  async function saveTaskPatch(key, patch) {
+  async function saveTaskPatch(key, patch, retried = false) {
     const t = tasks().find((x) => x.key === key);
     const body = { action: 'task', key, operation_id: genOperationId(), patch };
     if (typeof t?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(t.personal_revision)) {
       body.expected_revision = t.personal_revision;
     }
-    return api(body);
+    try {
+      return await api(body);
+    } catch (err) {
+      if (!retried && err?.message === 'task_revision_conflict') {
+        await refresh();
+        return saveTaskPatch(key, patch, true);
+      }
+      throw err;
+    }
   }
 
   async function togglePersonalComplete(key) {
@@ -3424,24 +3779,186 @@
 
     const pickModelBtn = el.closest('[data-pick-ai-model]');
     if (pickModelBtn) {
+      const m = pickModelBtn.dataset.pickAiModel;
+      const form = $('#ai-settings-form');
       const inp = $('#ai-model');
-      if (inp) inp.value = pickModelBtn.dataset.pickAiModel;
+      if (inp) inp.value = m;
+      if (form) {
+        form.querySelectorAll('[data-pick-ai-model]').forEach((b) => {
+          b.classList.toggle('selected', b.dataset.pickAiModel === m);
+        });
+      }
+      return;
+    }
+
+    const aiEffortBtn = el.closest('[data-ai-effort]');
+    if (aiEffortBtn) {
+      const form = $('#ai-settings-form');
+      if (form?.elements.reasoning_effort) {
+        const eff = aiEffortBtn.dataset.aiEffort;
+        form.elements.reasoning_effort.value = eff;
+        form.querySelectorAll('[data-ai-effort]').forEach((b) => {
+          b.classList.toggle('selected', b.dataset.aiEffort === eff);
+        });
+      }
+      return;
+    }
+
+    const aiTierBtn = el.closest('[data-ai-tier]');
+    if (aiTierBtn) {
+      const form = $('#ai-settings-form');
+      if (form?.elements.service_tier) {
+        const tier = aiTierBtn.dataset.aiTier;
+        form.elements.service_tier.value = tier;
+        form.querySelectorAll('[data-ai-tier]').forEach((b) => {
+          const on = b.dataset.aiTier === tier;
+          b.classList.toggle('selected', on);
+          const spans = b.querySelectorAll('span');
+          if (spans.length > 1) spans[1].remove();
+          if (on) b.insertAdjacentHTML('beforeend', '<span>✓</span>');
+        });
+      }
+      return;
+    }
+
+    const toggleAiOptsBtn = el.closest('[data-toggle-ai-opts]');
+    if (toggleAiOptsBtn) {
+      const sk = toggleAiOptsBtn.dataset.toggleAiOpts;
+      aiOnceOpenKey = aiOnceOpenKey === sk ? '' : sk;
+      renderDrawer();
+      return;
+    }
+
+    const aiOnceBtn = el.closest('[data-ai-once-key]');
+    if (aiOnceBtn) {
+      const sk = aiOnceBtn.dataset.aiOnceKey;
+      const field = aiOnceBtn.dataset.aiOnceField;
+      const val = aiOnceBtn.dataset.aiOnceVal;
+      const next = { ...(aiOnceOverrides.get(sk) || {}), [field]: val };
+      aiOnceOverrides.set(sk, next);
+      renderDrawer();
       return;
     }
 
     if (el.closest('#ai-test-btn')) {
+      if (aiTestBusy) return;
+      const testBtn = $('#ai-test-btn');
+      const form = $('#ai-settings-form');
       aiTestBusy = true;
-      renderAll();
+      if (testBtn) { testBtn.disabled = true; testBtn.textContent = '测试中…'; }
       try {
-        const res = await api({ action: 'ai_test', consent: true });
+        // 先读取表单最新选择并保存，防止测试后弹回旧模型或测的不是刚选的模型
+        const testBody = { action: 'ai_test', consent: true };
+        if (form) {
+          const cm = form.elements.content_mode?.value || 'both';
+          const prov = form.elements.provider?.value || 'compatible';
+          const enabledVal = form.elements.enabled?.type === 'checkbox'
+            ? form.elements.enabled.checked
+            : (form.elements.enabled?.value === 'true');
+          const curModel = (form.elements.model?.value || '').trim();
+          const curEffort = form.elements.reasoning_effort?.value || 'auto';
+          const curTier = form.elements.service_tier?.value || 'default';
+          const saveBody = {
+            action: 'ai_settings',
+            enabled: enabledVal,
+            provider: prov,
+            summary_mode: form.elements.summary_mode?.value || 'manual_single',
+            enable_summary: cm === 'both' || cm === 'summary',
+            enable_translate: cm === 'both' || cm === 'translate',
+            reasoning_effort: curEffort,
+            service_tier: curTier,
+            base_url: (form.elements.base_url?.value || '').trim(),
+            model: curModel,
+          };
+          const apiKey = (form.elements.api_key?.value || '').trim();
+          if (apiKey && prov === 'compatible') saveBody.api_key = apiKey;
+          if (enabledVal) {
+            await api(saveBody);
+          }
+          if (curModel) testBody.model = curModel;
+          testBody.reasoning_effort = curEffort;
+          testBody.service_tier = curTier;
+        }
+        const res = await api(testBody);
         await refresh();
-        toast(res?.ok ? 'AI 连接测试成功' : humanError(res?.ai_settings?.connection?.message || 'ai_connection_failed'));
+        toast(res?.ok ? `连接成功（${res?.ai_settings?.model || ''}）` : humanError(res?.ai_settings?.connection?.message || 'ai_connection_failed'));
       } catch (err) {
         toast(humanError(err));
       } finally {
         aiTestBusy = false;
         renderAll();
       }
+      return;
+    }
+
+    const activeCloudBtn = el.closest('[data-active-cloud-card]');
+    if (activeCloudBtn) {
+      toast(`${activeCloudBtn.dataset.activeCloudCard || '该云盘'} 已授权并生效；如需更换账号请先点上方「关闭」`);
+      return;
+    }
+
+    const addTaskCalBtn = el.closest('[data-add-task-cal]');
+    if (addTaskCalBtn) {
+      const key = addTaskCalBtn.dataset.addTaskCal;
+      const form = $('#task-edit');
+      const dueStr = form?.elements?.personal_due?.value || '';
+      const parsedMs = dueStr ? Date.parse(dueStr) : null;
+      const note = form?.elements?.note?.value;
+      try {
+        await api({
+          action: 'add_task_to_apple_calendar',
+          key,
+          ...(parsedMs ? { personal_due: Math.floor(parsedMs / 1000) } : {}),
+          ...(note !== undefined ? { note } : {}),
+        });
+        toast(isWindowsPlatform() ? '已生成日程并唤起系统日历' : '已生成日程并打开 Apple 日历');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    if (el.closest('#test-notify-btn')) {
+      try {
+        await api({ action: 'test_notification' });
+        toast('已发送一条系统原生测试通知');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    const ttWeekBtn = el.closest('[data-tt-week]');
+    if (ttWeekBtn) {
+      const delta = Number(ttWeekBtn.dataset.ttWeek);
+      ttWeekOffset = delta === 0 ? 0 : (ttWeekOffset + delta);
+      renderAll();
+      return;
+    }
+
+    if (el.closest('#tt-add-btn,#tt-add-inline')) {
+      openTimetableEditModal(null);
+      return;
+    }
+
+    if (el.closest('#tt-import-ics-btn,#tt-import-ics-inline')) {
+      openTimetableImportModal();
+      return;
+    }
+
+    const ttEditBtn = el.closest('[data-tt-edit]');
+    if (ttEditBtn) {
+      const id = ttEditBtn.dataset.ttEdit;
+      const found = (S?.timetable?.entries || []).find((r) => r.id === id);
+      if (found) openTimetableEditModal(found);
+      return;
+    }
+
+    const ttDelBtn = el.closest('[data-tt-delete]');
+    if (ttDelBtn) {
+      try {
+        await api({ action: 'timetable_delete', id: ttDelBtn.dataset.ttDelete });
+        closeModal();
+        await confirmLocalMutation();
+        await refresh();
+        toast('已删除该课程安排');
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
@@ -3694,8 +4211,11 @@
     }
     if (t.id === 'file-search') {
       fileSearch = t.value;
-      const reg = $('#files-pane-region');
-      if (reg) reg.innerHTML = renderTwoPaneFilesHtml();
+      clearTimeout(fileSearchTimer);
+      fileSearchTimer = setTimeout(() => {
+        const reg = $('#files-pane-region');
+        if (reg) reg.innerHTML = renderTwoPaneFilesHtml();
+      }, 120);
       return;
     }
     if (t.closest('#task-edit')) markFormDirty();
@@ -3714,6 +4234,40 @@
         await refresh();
         toast(t.checked ? '已开启自动本地下载' : '已切换为手动按需下载');
       } catch (err) { toast(humanError(err)); }
+      return;
+    }
+    if (t.id === 'pref-notify-on') {
+      try {
+        await api({ action: 'notification_settings', enabled: t.checked });
+        await confirmLocalMutation();
+        await refresh();
+        toast(t.checked ? '已开启到期系统通知' : '已关闭到期系统通知');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+    if (t.dataset.aiOnceSelect) {
+      const sk = t.dataset.aiOnceSelect;
+      const field = t.dataset.aiOnceField;
+      const next = { ...(aiOnceOverrides.get(sk) || {}), [field]: t.value };
+      if (!t.value) delete next[field];
+      aiOnceOverrides.set(sk, next);
+      renderDrawer();
+      return;
+    }
+    if (t.id === 'tt-course-scope') {
+      const titleInp = $('#tt-title');
+      if (titleInp && !titleInp.value.trim() && t.value) {
+        const cObj = courses().find((c) => scopeOf(c) === t.value);
+        if (cObj) titleInp.value = `${courseCode(cObj)} ${courseFullTitle(cObj)}`.trim();
+      }
+      return;
+    }
+    if (t.id === 'tt-ics-file' && t.files?.[0]) {
+      try {
+        const txt = await t.files[0].text();
+        const area = $('#tt-ics-text');
+        if (area) area.value = txt;
+      } catch { toast('读取 .ics 文件失败'); }
       return;
     }
     if (t.dataset.customCourseTone) {
@@ -3849,6 +4403,8 @@
           summary_mode: f.elements.summary_mode?.value || 'manual_single',
           enable_summary: cm === 'both' || cm === 'summary',
           enable_translate: cm === 'both' || cm === 'translate',
+          reasoning_effort: f.elements.reasoning_effort?.value || 'auto',
+          service_tier: f.elements.service_tier?.value || 'default',
           base_url: (f.elements.base_url?.value || '').trim(),
           model: (f.elements.model?.value || '').trim(),
         };
@@ -3864,6 +4420,45 @@
         aiSaveBusy = false;
         renderAll();
       }
+      return;
+    }
+
+    if (f.id === 'tt-entry-form') {
+      e.preventDefault();
+      try {
+        await api({
+          action: 'timetable_save',
+          id: f.elements.id.value || undefined,
+          course_scope: f.elements.course_scope.value || '',
+          title: f.elements.title.value.trim(),
+          weekday: Number(f.elements.weekday.value),
+          start_time: f.elements.start_time.value,
+          end_time: f.elements.end_time.value,
+          location: f.elements.location.value.trim(),
+        });
+        closeModal();
+        await confirmLocalMutation();
+        await refresh();
+        toast('课程安排已保存');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    if (f.id === 'tt-import-form') {
+      e.preventDefault();
+      const text = (f.elements.ics_text?.value || '').trim();
+      if (!text) { toast('请先选择或粘贴 .ics 课表内容'); return; }
+      try {
+        const res = await api({
+          action: 'timetable_import_ics',
+          ics_text: text,
+          replace_ics: Boolean(f.elements.replace_ics?.checked),
+        });
+        closeModal();
+        await confirmLocalMutation();
+        await refresh();
+        toast(`已导入 ${res?.imported ?? 0} 节课程安排`);
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 

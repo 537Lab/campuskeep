@@ -32,8 +32,11 @@ MAX_RESPONSE_BYTES = 65536
 MAX_RESULT_BYTES = 24000
 TIMEOUT_SECONDS = 35
 SUMMARY_MODES = ('manual_single', 'manual_batch', 'auto_announcements', 'auto_all')
+REASONING_EFFORTS = ('auto', 'none', 'low', 'medium', 'high', 'xhigh')
+SERVICE_TIERS = ('default', 'fast')
 DEFAULTS = {'enabled': False, 'provider': 'compatible', 'summary_mode': 'manual_single',
             'enable_summary': True, 'enable_translate': True,
+            'reasoning_effort': 'auto', 'service_tier': 'default',
             'base_url': 'https://api.openai.com/v1', 'model': '',
             'credential_status': 'not_checked', 'connection': {'status': 'untested'}}
 SECTIONS = {'announcements': ('translation', 'summary', 'actions', 'dates', 'materials'),
@@ -413,13 +416,18 @@ class Organizer:
 
     def save(self, body):
         allowed_providers = ('compatible', 'mock', *OAUTH_PROVIDERS.keys())
-        if (set(body) - {'action', 'enabled', 'provider', 'summary_mode', 'enable_summary', 'enable_translate', 'base_url', 'model', 'api_key'}
+        if (set(body) - {'action', 'enabled', 'provider', 'summary_mode', 'enable_summary', 'enable_translate',
+                         'reasoning_effort', 'service_tier', 'base_url', 'model', 'api_key'}
                 or type(body.get('enabled')) is not bool or body.get('provider', 'compatible') not in allowed_providers):
             raise ValueError('ai_invalid_settings')
         config = self.snapshot()
         provider = body.get('provider') or 'compatible'
         summary_mode = body.get('summary_mode') or config.get('summary_mode') or 'manual_single'
         if summary_mode not in SUMMARY_MODES:
+            raise ValueError('ai_invalid_settings')
+        reasoning_effort = body.get('reasoning_effort', config.get('reasoning_effort', 'auto')) or 'auto'
+        service_tier = body.get('service_tier', config.get('service_tier', 'default')) or 'default'
+        if reasoning_effort not in REASONING_EFFORTS or service_tier not in SERVICE_TIERS:
             raise ValueError('ai_invalid_settings')
         enable_summary = body.get('enable_summary', config.get('enable_summary', True))
         enable_translate = body.get('enable_translate', config.get('enable_translate', True))
@@ -447,6 +455,8 @@ class Organizer:
             summary_mode=summary_mode,
             enable_summary=enable_summary,
             enable_translate=enable_translate,
+            reasoning_effort=reasoning_effort,
+            service_tier=service_tier,
             base_url=base_url,
             model=model,
         )
@@ -494,18 +504,32 @@ class Organizer:
             raise ValueError('ai_key_unavailable') from None
 
     def test(self, body):
-        if set(body) != {'action', 'consent'} or body.get('consent') is not True:
+        if set(body) - {'action', 'consent', 'model', 'reasoning_effort', 'service_tier'} or body.get('consent') is not True:
             raise ValueError('ai_consent_required')
         with self.exclusive():
             config = self.snapshot()
             if not config['enabled']:
                 raise ValueError('ai_disabled')
+            # 若测试请求携带表单刚选中的模型/思考强度/加速模式，优先按用户最新选择测试并落盘
+            req_model = str(body.get('model') or '').strip()
+            if req_model and len(req_model) <= 200 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/@+-]*', req_model):
+                config['model'] = req_model
+            req_effort = body.get('reasoning_effort')
+            if req_effort in REASONING_EFFORTS:
+                config['reasoning_effort'] = req_effort
+            req_tier = body.get('service_tier')
+            if req_tier in SERVICE_TIERS:
+                config['service_tier'] = req_tier
             try:
                 if config['provider'] == 'mock':
                     connection = {'status': 'simulation', 'models': ['offline-extractive'], 'at': now(),
                                   'message': '离线模拟；未发送网络请求。 / Offline simulation; no network requests.'}
                 elif config['provider'] in OAUTH_PROVIDERS:
-                    info = self.oauth.test_connection(config['provider'], config.get('model') or '')
+                    info = self.oauth.test_connection(
+                        config['provider'],
+                        config.get('model') or '',
+                        service_tier=config.get('service_tier') or 'default',
+                    )
                     if info.get('model'):
                         config['model'] = info['model']
                     connection = {'status': 'connected', 'models': info['models'], 'at': now(),
@@ -546,11 +570,45 @@ class Organizer:
         origin = getattr(getattr(self.wb, 'desktop_sync', None), 'config', {}).get('canvas_url', '')
         return enrich(source(self.wb.root, key), self.wb.root, origin, pdfs)
 
+    def _apply_override(self, base_config, override):
+        """将单次调用覆盖参数安全合入临时配置，不改动全局默认设置。"""
+        cfg = dict(base_config)
+        if not isinstance(override, dict) or not override:
+            return cfg
+        allowed = {'model', 'reasoning_effort', 'service_tier', 'enable_summary', 'enable_translate'}
+        if set(override) - allowed:
+            raise ValueError('ai_invalid_settings')
+        if 'model' in override and override['model'] is not None:
+            m = str(override['model']).strip()
+            if m:
+                if len(m) > 200 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/@+-]*', m):
+                    raise ValueError('ai_invalid_model')
+                cfg['model'] = m
+        if 'reasoning_effort' in override and override['reasoning_effort'] is not None:
+            if override['reasoning_effort'] not in REASONING_EFFORTS:
+                raise ValueError('ai_invalid_settings')
+            cfg['reasoning_effort'] = override['reasoning_effort']
+        if 'service_tier' in override and override['service_tier'] is not None:
+            if override['service_tier'] not in SERVICE_TIERS:
+                raise ValueError('ai_invalid_settings')
+            cfg['service_tier'] = override['service_tier']
+        if 'enable_summary' in override and override['enable_summary'] is not None:
+            if type(override['enable_summary']) is not bool:
+                raise ValueError('ai_invalid_settings')
+            cfg['enable_summary'] = override['enable_summary']
+        if 'enable_translate' in override and override['enable_translate'] is not None:
+            if type(override['enable_translate']) is not bool:
+                raise ValueError('ai_invalid_settings')
+            cfg['enable_translate'] = override['enable_translate']
+        if not cfg.get('enable_summary', True) and not cfg.get('enable_translate', True):
+            cfg['enable_summary'] = True
+        return cfg
+
     def preview(self, body):
-        if set(body) - {'action', 'key', 'pdfs'}:
+        if set(body) - {'action', 'key', 'pdfs', 'override'}:
             raise ValueError('ai_pdf_selection_invalid')
         item = self.prepare(body.get('key'), body.get('pdfs', []))
-        config = self.snapshot()
+        config = self._apply_override(self.snapshot(), body.get('override'))
         # Per-call capability: source+provider binding, short lifetime, consumed
         # before any key read or dispatch. Closing/restarting never authorizes a call.
         token = uuid.uuid4().hex
@@ -616,10 +674,10 @@ class Organizer:
         return {'status': 'idle' if config['enabled'] else 'disabled'}
 
     def summarize(self, body):
-        if set(body) - {'action', 'key', 'consent', 'retry', 'pdfs', 'preview_id'} or body.get('consent') is not True or type(body.get('retry', False)) is not bool:
+        if set(body) - {'action', 'key', 'consent', 'retry', 'pdfs', 'preview_id', 'override'} or body.get('consent') is not True or type(body.get('retry', False)) is not bool:
             raise ValueError('ai_consent_required')
         with self.exclusive():
-            config = self.snapshot()
+            config = self._apply_override(self.snapshot(), body.get('override'))
             if not config['enabled']:
                 raise ValueError('ai_disabled')
             if config['provider'] == 'compatible' and not config['model']:
@@ -668,7 +726,14 @@ class Organizer:
                                               'sections': list(SECTIONS[item['kind']]),
                                               'requested_sections': active_sections}, ensure_ascii=False)
                     if config['provider'] in OAUTH_PROVIDERS:
-                        parsed_obj = self.oauth.complete_json(config['provider'], config['model'], system_prompt, user_prompt)
+                        parsed_obj = self.oauth.complete_json(
+                            config['provider'],
+                            config['model'],
+                            system_prompt,
+                            user_prompt,
+                            reasoning_effort=config.get('reasoning_effort') or 'auto',
+                            service_tier=config.get('service_tier') or 'default',
+                        )
                         organized = validate(parsed_obj, item)
                     else:
                         payload = {'model': config['model'], 'messages': [
@@ -676,7 +741,20 @@ class Organizer:
                             {'role': 'user', 'content': user_prompt}]}
                         token_field = 'max_completion_tokens' if re.match(r'^(?:o[134](?:-|$)|gpt-[56](?:[.-]|$))', config['model']) else 'max_tokens'
                         payload[token_field] = 6000 if token_field == 'max_completion_tokens' else 4000
-                        raw = request_json(config, '/chat/completions', self.secret(config), payload)
+                        effort = config.get('reasoning_effort') or 'auto'
+                        if effort in ('none', 'low', 'medium', 'high', 'xhigh'):
+                            payload['reasoning_effort'] = effort
+                        if config.get('service_tier') == 'fast':
+                            payload['service_tier'] = 'priority'
+                        try:
+                            raw = request_json(config, '/chat/completions', self.secret(config), payload)
+                        except ValueError as req_err:
+                            if str(req_err) == 'ai_invalid_request' and ('reasoning_effort' in payload or 'service_tier' in payload):
+                                payload.pop('reasoning_effort', None)
+                                payload.pop('service_tier', None)
+                                raw = request_json(config, '/chat/completions', self.secret(config), payload)
+                            else:
+                                raise
                         organized = validate(parse_completion(raw), item)
                 result.update(status='ready', result=organized)
                 if 'edited_text' in cached:
@@ -765,19 +843,26 @@ class Organizer:
     def project(self, view):
         config = self.snapshot()
         view['ai_settings'] = dict(config, batch=self.batch_snapshot(), oauth=self.oauth.status())
-        cached = {}
-        saved=self.wb.store.setting(CACHE_KEY,{})
-        saved_keys={value.get('key') for value in saved.values() if isinstance(value,dict) and value.get('key')}
+        saved = self.wb.store.setting(CACHE_KEY, {})
+        # /api/state 热路径直接基于已落盘缓存投影，绝不重复实例化 Catalog 与 pypdf 拆解 PDF（预览/生成时仍完整核验）
+        latest_by_key = {}
+        for value in saved.values():
+            if not isinstance(value, dict):
+                continue
+            k = value.get('key')
+            if not k or value.get('status') not in ('ready', 'failed'):
+                continue
+            prev = latest_by_key.get(k)
+            if prev is None or (value.get('status') == 'ready' and prev.get('status') != 'ready') or (
+                value.get('status') == prev.get('status') and str(value.get('at') or '') > str(prev.get('at') or '')
+            ):
+                latest_by_key[k] = value
         for family in ('tasks', 'activities', 'announcements', 'news', 'news_timeline'):
             for row in view.get(family, []):
                 key = row.get('source_key') or row.get('key')
-                # File activity is not an AI assignment/announcement input. Empty
-                # caches need no repeated source/PDF preparation during navigation.
-                supported=bool(re.fullmatch(r'course_[1-9][0-9]*/(?:assignments|announcements)/[1-9][0-9]*',str(key)))
-                if not supported or not saved_keys or key not in saved_keys:
-                    row['ai_summary']={'status':'idle' if config['enabled'] and supported else 'disabled'}
+                supported = bool(re.fullmatch(r'course_[1-9][0-9]*/(?:assignments|announcements)/[1-9][0-9]*', str(key)))
+                if not supported or key not in latest_by_key:
+                    row['ai_summary'] = {'status': 'idle' if config['enabled'] and supported else 'disabled'}
                     continue
-                if key not in cached:
-                    cached[key] = self.cached(key, config)
-                row['ai_summary'] = cached[key]
+                row['ai_summary'] = latest_by_key[key]
         return view

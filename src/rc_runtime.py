@@ -150,9 +150,15 @@ def detect_cloud_folders():
     return results
 
 
+_RCLONE_PROVIDER_CACHE = {}
+
+
 def detect_active_cloud_provider(cfg, private_root=None):
     """只读识别当前启用的云盘厂商（绝不读取或暴露任何凭据 token）。"""
     ctype = (cfg or {}).get("type")
+    explicit = str((cfg or {}).get("provider") or "").strip().lower()
+    if ctype in ("folder", "rclone") and explicit in ("google_drive", "onedrive", "dropbox", "box"):
+        return explicit
     if ctype == "folder":
         fp = str(cfg.get("folder") or "").lower()
         if "googledrive" in fp or "google drive" in fp:
@@ -203,6 +209,38 @@ def detect_active_cloud_provider(cfg, private_root=None):
                             return mapped
         except OSError:
             continue
+    # 针对加密 rclone 配置（如包装脚本），通过进程内缓存执行一次只读 listremotes --long（仅输出 remote 名与类型，不含任何凭据）
+    rclone_bin = str(cfg.get("rclone_bin") or "").strip()
+    if rclone_bin:
+        cache_key = (rclone_bin, str(cfg.get("rclone_config") or ""), remote_name)
+        if cache_key in _RCLONE_PROVIDER_CACHE:
+            return _RCLONE_PROVIDER_CACHE[cache_key]
+        detected = ""
+        try:
+            bin_path = Path(rclone_bin).expanduser()
+            if bin_path.is_file() and os.access(bin_path, os.X_OK):
+                cmd = [str(bin_path), "listremotes", "--long"]
+                if cfg.get("rclone_config"):
+                    cmd[1:1] = ["--config", str(Path(str(cfg["rclone_config"])).expanduser())]
+                prev_bin = getattr(_launch, "cloud_rclone_bin", None)
+                _launch.cloud_rclone_bin = str(bin_path)
+                try:
+                    proc = subprocess.run(cmd, input="", capture_output=True, text=True, timeout=5, check=False)
+                finally:
+                    _launch.cloud_rclone_bin = prev_bin
+                if proc.returncode == 0:
+                    prefix = f"{remote_name}:"
+                    for raw_line in (proc.stdout or "").splitlines():
+                        line = raw_line.strip()
+                        if line.startswith(prefix):
+                            rtype = line[len(prefix):].strip().split()[0].lower() if line[len(prefix):].strip() else ""
+                            detected = type_map.get(rtype, "")
+                            break
+        except Exception:
+            detected = ""
+        _RCLONE_PROVIDER_CACHE[cache_key] = detected
+        if detected:
+            return detected
     low = remote_full.lower()
     for hint, pid in (("gdrive", "google_drive"), ("drive", "google_drive"), ("onedrive", "onedrive"), ("dropbox", "dropbox"), ("box", "box")):
         if hint in low:
@@ -269,6 +307,10 @@ def check_launch(executable, argv):
             tmp_root = (Path(settings.base_dir()) / "tmp").resolve()
             if expected_script.is_relative_to(tmp_root) and expected_script.is_file():
                 return
+    if getattr(_launch, "osascript_notify_argv", None):
+        expected_argv = tuple(_launch.osascript_notify_argv)
+        if executable == "/usr/bin/osascript" and tuple(argv) == expected_argv and len(expected_argv) == 3 and expected_argv[1] == "-e" and str(expected_argv[2]).startswith("display notification "):
+            return
     if not capability or executable != "/usr/bin/open" or tuple(argv) != capability[0]:
         raise PermissionError("rc_process_disabled")
     verified = capability[1]
@@ -360,18 +402,29 @@ def dispatch_archive_reveal(target):
         _launch.archive_mode = False
 
 
-def dispatch_calendar_reveal(target):
-    """仅允许揭示 exports 目录内刚导出的 .ics 日历文件。"""
+@contextmanager
+def allow_os_notification(argv):
+    """线程局部放行受限的 macOS 原生通知 osascript 调用。"""
+    prev = getattr(_launch, "osascript_notify_argv", None)
+    _launch.osascript_notify_argv = tuple(argv)
+    try:
+        yield
+    finally:
+        _launch.osascript_notify_argv = prev
+
+
+def dispatch_calendar_reveal(target, open_app=False):
+    """仅允许揭示或用系统日历打开 exports 目录内刚导出的 .ics 日历文件。"""
     from platform_compat import is_reparse_or_symlink, open_path_native, verify_safe_tree_windows
     resolved = Path(target).resolve()
     if resolved.suffix.lower() != ".ics" or is_reparse_or_symlink(resolved) or not resolved.is_file():
         return False
     if sys.platform == "win32":
         verify_safe_tree_windows(resolved)
-        return bool(open_path_native(resolved, reveal=True))
+        return bool(open_path_native(resolved, reveal=not open_app))
     if sys.platform != "darwin":
-        return bool(open_path_native(resolved, reveal=True))
-    argv = ["/usr/bin/open", "-R", str(resolved)]
+        return bool(open_path_native(resolved, reveal=not open_app))
+    argv = ["/usr/bin/open", str(resolved)] if open_app else ["/usr/bin/open", "-R", str(resolved)]
     _launch.capability = (tuple(argv), resolved)
     _launch.calendar_export_mode = True
     try:
@@ -519,6 +572,10 @@ def configure(wb):
     from daily_driver import DailyDriver
     daily = DailyDriver(wb, desktop, files, download)
     wb.daily_driver=daily
+    from notifier import ReminderNotifier
+    notifier = ReminderNotifier(wb, launch_guard=allow_os_notification)
+    if not DEMO:
+        notifier.start()
     from legacy_import import LegacyImporter
     legacy = LegacyImporter(wb.root)
     from ai_organizer import Organizer
@@ -588,7 +645,7 @@ def configure(wb):
                         progress = raw_prog
             except (OSError, ValueError):
                 progress = None
-        safe_cfg = {k: cfg.get(k) for k in ('type', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile', 'auto_upload') if cfg.get(k) is not None}
+        safe_cfg = {k: cfg.get(k) for k in ('type', 'provider', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile', 'auto_upload') if cfg.get(k) is not None}
         if 'type' not in safe_cfg:
             safe_cfg['type'] = 'disabled'
         if 'auto_upload' not in safe_cfg:
@@ -756,6 +813,23 @@ def configure(wb):
                 if isinstance(view.get('news_timeline'), list) and len(view['news_timeline']) > 120:
                     view['news_timeline'] = view['news_timeline'][:120]
             from demo_semester import project as demo_project
+            from timetable import project_timetable
+            # 读取已同步的 Canvas 官方日历事件（如有），与本机周课表合并透出
+            try:
+                import sqlite3 as _sq
+                hist_db = wb.root / 'history.sqlite3'
+                cal_rows = []
+                if hist_db.is_file():
+                    with _sq.connect('file:' + str(hist_db) + '?mode=ro', uri=True) as _cdb:
+                        for (raw_body,) in _cdb.execute("select body from objects where kind='calendar_events' order by id limit 400"):
+                            obj = json.loads(raw_body)
+                            if isinstance(obj, dict):
+                                cal_rows.append(obj)
+                view['calendar_events'] = cal_rows
+            except Exception:
+                view['calendar_events'] = []
+            view['timetable'] = project_timetable(wb, view)
+            view['notifications'] = {'enabled': notifier.enabled(), 'recent': notifier.recent_events()}
             # 不在 /api/state 热路径同步阻塞解析全量 PDF（防止有大量本地课件时阻塞 15s+ 触发启动超时）；
             # PDF 解析与 AI 整理按需在用户点击具体作业/操作时执行。
             return demo_project(wb.ai_organizer.project(view), wb.root)
@@ -772,14 +846,50 @@ def configure(wb):
     original = wb.action
 
     def action(body):
+        # 任何写入/状态变更操作前先使只读概览底盘缓存失效，保证紧随其后的 /api/state 100% 反映最新结果
+        wb._overview_cache = None
         name = body.get('action')
         if DEMO and name not in {'task','task_save_status','add_task','new_task','bulk_tasks','undo_tasks',
                                 'activity_read','activity_priority','favorite_file','task_home_priority',
                                 'workspace_preferences','open_local_file','reveal_local_file','open_courses_folder',
                                 'preview_local_file','preview_item','read_text','reminders_preferences',
                                 'read_changes','semester_archive_preview','semester_archive_export','reveal_archive_export',
-                                'export_calendar_ics'}:
+                                'export_calendar_ics','timetable_save','timetable_delete','timetable_import_ics'}:
             raise ValueError('demo_external_capability_disabled')
+        if name == 'timetable_save':
+            from timetable import save_entry
+            return save_entry(wb, body)
+        if name == 'timetable_delete':
+            from timetable import delete_entry
+            return delete_entry(wb, body.get('id'))
+        if name == 'timetable_import_ics':
+            from timetable import import_ics
+            return import_ics(wb, body.get('ics_text', ''), courses=wb.overview().get('courses', []), replace_ics=bool(body.get('replace_ics')))
+        if name == 'notification_settings':
+            return notifier.set_enabled(bool(body.get('enabled', True)))
+        if name == 'test_notification':
+            from notifier import send_os_notification
+            ok = send_os_notification('CampusKeep 通知测试', '原生桌面提醒已就绪，到期任务将准时提示你。', launch_guard=allow_os_notification)
+            return {'ok': True, 'delivered': bool(ok)}
+        if name == 'add_task_to_apple_calendar':
+            import settings
+            from notifier import build_single_task_ics
+            key = str(body.get('key') or '').strip()
+            task = next((t for t in wb.store.tasks() if t.get('key') == key), None)
+            if not task:
+                raise ValueError('task_not_found')
+            if body.get('personal_due') is not None:
+                task = dict(task, personal_due=body.get('personal_due'))
+            if body.get('note') is not None:
+                task = dict(task, note=body.get('note'))
+            payload = build_single_task_ics(task)
+            base_root = wb.root.parent if wb.root.name == 'data' else Path(settings.base_dir())
+            export_dir = base_root / 'exports'
+            export_dir.mkdir(parents=True, exist_ok=True)
+            out_path = export_dir / 'CampusKeep-提醒日程.ics'
+            out_path.write_bytes(payload)
+            opened = bool(dispatch_calendar_reveal(out_path, open_app=True))
+            return {'ok': True, 'path': str(out_path), 'opened': opened}
         if name == 'export_calendar_ics':
             import settings
             from calendar_export import export_ics_bytes
@@ -917,11 +1027,11 @@ def configure(wb):
             ctype = body.get('type')
             if ctype not in ('disabled', 'folder', 'rclone'):
                 raise ValueError('unsupported_cloud_adapter')
-            allowed = {'action', 'type', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile', 'auto_upload'}
+            allowed = {'action', 'type', 'provider', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile', 'auto_upload'}
             if set(body) - allowed:
                 raise ValueError('invalid_preferences')
             cfg = {'type': ctype}
-            for k in ('folder', 'remote', 'rclone_bin', 'rclone_config', 'rclone_profile'):
+            for k in ('provider', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'rclone_profile'):
                 v = body.get(k)
                 if isinstance(v, str) and v.strip():
                     cfg[k] = v.strip()

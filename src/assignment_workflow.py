@@ -281,6 +281,9 @@ def bound_sources(root, items):
     return result
 
 
+_ATTACHMENT_REQ_CACHE = {}
+
+
 def attachment_requirements(root, attachments, origin, catalog=None):
     """Existing slide/PDF text index is derived, hash-bound to the exact local file.
 
@@ -296,25 +299,63 @@ def attachment_requirements(root, attachments, origin, catalog=None):
         try:
             index=Path(root)/'assistant_shared'/'slides'/f"{entry['scope']}_{entry['file_id']}_{entry['version'][:12]}.json"
             if not index.is_file():continue
-            with catalog.open_verified(entry['key']) as verified:
+            binding = catalog.bindings.get(entry['key'])
+            cache_key = None
+            if binding and binding.get('path'):
+                try:
+                    idx_st = index.lstat()
+                    file_st = Path(binding['path']).lstat()
+                    cache_key = (
+                        str(root), entry['key'], entry['version'], binding.get('hash'),
+                        idx_st.st_mtime_ns, idx_st.st_size,
+                        file_st.st_mtime_ns, file_st.st_size, file_st.st_ino,
+                    )
+                except OSError:
+                    cache_key = None
+            if cache_key is not None and cache_key in _ATTACHMENT_REQ_CACHE:
+                cached_item = _ATTACHMENT_REQ_CACHE[cache_key]
+                if cached_item is not None:
+                    result.append(cached_item)
+                continue
+            # 先轻量读取索引头，若 schema 或 version 不匹配直接短路跳过，无需昂贵的 open_verified 与 pypdf 重解析
+            with anchored_stream(index) as stream:
+                raw=stream.read(5_000_001)
+            if len(raw)>5_000_000:
+                if cache_key is not None: _ATTACHMENT_REQ_CACHE[cache_key] = None
+                continue
+            cached=json.loads(raw)
+            if cached.get('index_schema')!=INDEX_SCHEMA or cached.get('source_version')!=entry['version']:
+                if cache_key is not None: _ATTACHMENT_REQ_CACHE[cache_key] = None
+                continue
+            pages=cached.get('slides')
+            if not isinstance(pages,list) or not 0<len(pages)<=100:
+                if cache_key is not None: _ATTACHMENT_REQ_CACHE[cache_key] = None
+                continue
+            if any(not isinstance(p,dict) or type(p.get('ordinal')) is not int or not isinstance(p.get('text'),str) for p in pages):
+                if cache_key is not None: _ATTACHMENT_REQ_CACHE[cache_key] = None
+                continue
+            with catalog.open_verified(entry['key'], verify_fresh=False) as verified:
                 sha=hashlib.sha256(verified.stream.read()).hexdigest()
-                with anchored_stream(index) as stream:
-                    raw=stream.read(5_000_001)
-                if len(raw)>5_000_000:continue
-                cached=json.loads(raw)
-                if (cached.get('index_schema')!=INDEX_SCHEMA or cached.get('source_version')!=entry['version']
-                    or cached.get('source_sha256')!=sha or not verified.unchanged()):continue
-                pages=cached['slides']
-                if not isinstance(pages,list) or not 0<len(pages)<=100:continue
-                if any(not isinstance(p,dict) or type(p.get('ordinal')) is not int or not isinstance(p.get('text'),str) for p in pages):continue
+                if cached.get('source_sha256')!=sha or not verified.unchanged():
+                    if cache_key is not None: _ATTACHMENT_REQ_CACHE[cache_key] = None
+                    continue
                 # A claimed source hash alone cannot authenticate derived text.
                 verified.stream.seek(0)
                 actual=pdf_pages(verified.stream)
-                if [(p['ordinal'],p['text']) for p in actual]!=[(p['ordinal'],p['text']) for p in pages] or not verified.unchanged():continue
-                result.append(dict(file_key=entry['key'],filename=entry['filename'],role='SOURCE_TEXT_NOT_INFERRED_DELIVERABLE',
+                if [(p['ordinal'],p['text']) for p in actual]!=[(p['ordinal'],p['text']) for p in pages] or not verified.unchanged():
+                    if cache_key is not None: _ATTACHMENT_REQ_CACHE[cache_key] = None
+                    continue
+                item_res = dict(file_key=entry['key'],filename=entry['filename'],role='SOURCE_TEXT_NOT_INFERRED_DELIVERABLE',
                     source_sha256=sha,source_version=entry['version'],status='VERIFIED_LOCAL_TEXT',
-                    pages=[dict(page=p['ordinal'],text=p['text'],requirements=requirements(p['text'])) for p in pages]))
+                    pages=[dict(page=p['ordinal'],text=p['text'],requirements=requirements(p['text'])) for p in pages])
+                if cache_key is not None:
+                    if len(_ATTACHMENT_REQ_CACHE) > 256:
+                        _ATTACHMENT_REQ_CACHE.clear()
+                    _ATTACHMENT_REQ_CACHE[cache_key] = item_res
+                result.append(item_res)
         except Exception:
+            if cache_key is not None:
+                _ATTACHMENT_REQ_CACHE[cache_key] = None
             # Optional/corrupt derived text must never break task or file access.
             continue
     return result

@@ -1137,15 +1137,25 @@ class OAuthManager:
         return headers
 
     def _call_codex_responses(self, token: str, base_url: str, model: str,
-                              system_prompt: str, user_prompt: str, timeout: float = 55.0) -> str:
+                              system_prompt: str, user_prompt: str, timeout: float = 55.0,
+                              reasoning_effort: str = "auto", service_tier: str = "default") -> str:
         url = base_url.rstrip("/") + "/responses"
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "instructions": system_prompt,
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
             "store": False,
             "stream": True,
         }
+        if reasoning_effort in ("none", "low", "medium", "high", "xhigh"):
+            payload["reasoning"] = {"effort": reasoning_effort}
+        if service_tier == "fast":
+            payload["service_tier"] = "priority"
+        has_optional = "reasoning" in payload or "service_tier" in payload
+        return self._stream_codex_responses(token, url, payload, timeout=timeout, allow_fallback=has_optional)
+
+    def _stream_codex_responses(self, token: str, url: str, payload: dict[str, Any],
+                                timeout: float = 55.0, allow_fallback: bool = False) -> str:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=self._openai_codex_headers(token), method="POST")
         from rc_runtime import manual_network
@@ -1188,14 +1198,18 @@ class OAuthManager:
                     elif etype in ("response.failed", "error"):
                         raise ValueError("ai_generation_failed")
         except urllib.error.HTTPError as err:
-            code = {401: "ai_auth_failed", 403: "ai_auth_failed", 429: "ai_rate_limited",
-                    400: "ai_invalid_request", 404: "ai_model_or_endpoint_unavailable"}.get(
-                err.code, "ai_service_unavailable" if err.code >= 500 else "ai_connection_failed"
-            )
             try:
                 err.close()
             except Exception:
                 pass
+            if err.code == 400 and allow_fallback:
+                # 若所选模型不支持 reasoning / service_tier 参数，自动剥离可选参数重试
+                stripped = {k: v for k, v in payload.items() if k not in ("reasoning", "service_tier")}
+                return self._stream_codex_responses(token, url, stripped, timeout=timeout, allow_fallback=False)
+            code = {401: "ai_auth_failed", 403: "ai_auth_failed", 429: "ai_rate_limited",
+                    400: "ai_invalid_request", 404: "ai_model_or_endpoint_unavailable"}.get(
+                err.code, "ai_service_unavailable" if err.code >= 500 else "ai_connection_failed"
+            )
             raise ValueError(code) from None
         except TimeoutError:
             raise ValueError("ai_timeout") from None
@@ -1230,7 +1244,7 @@ class OAuthManager:
             pass
         return []
 
-    def test_connection(self, provider: str, model: str = "") -> dict[str, Any]:
+    def test_connection(self, provider: str, model: str = "", service_tier: str = "default") -> dict[str, Any]:
         meta = OAUTH_PROVIDERS.get(provider)
         if not meta:
             raise ValueError("ai_invalid_settings")
@@ -1253,17 +1267,20 @@ class OAuthManager:
                 self._set_provider_record(provider, rec)
                 if use_model not in live_models:
                     use_model = live_models[0]
+            # 连通测试固定采用低思考强度与 22 秒限时，避免推理模型因单次 ping 长时间等待
             try:
                 reply = self._call_codex_responses(
                     token, base_url, use_model,
-                    "Reply with exactly: OK", "ping", timeout=35.0,
+                    "Reply with exactly: OK", "ping", timeout=22.0,
+                    reasoning_effort="low", service_tier=service_tier,
                 )
             except ValueError as err:
                 if str(err) == "ai_auth_failed":
                     token, rec = self._resolve_bearer(provider, force_refresh=True)
                     reply = self._call_codex_responses(
                         token, base_url, use_model,
-                        "Reply with exactly: OK", "ping", timeout=35.0,
+                        "Reply with exactly: OK", "ping", timeout=22.0,
+                        reasoning_effort="low", service_tier=service_tier,
                     )
                 else:
                     raise
@@ -1295,7 +1312,8 @@ class OAuthManager:
         models = [str(r["id"]) for r in data if isinstance(r, dict) and isinstance(r.get("id"), str)][:80]
         return {"models": models or list(meta["models"]), "model": use_model}
 
-    def complete_json(self, provider: str, model: str, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+    def complete_json(self, provider: str, model: str, system_prompt: str, user_prompt: str,
+                      reasoning_effort: str = "auto", service_tier: str = "default") -> dict[str, Any]:
         meta = OAUTH_PROVIDERS.get(provider)
         if not meta:
             raise ValueError("ai_invalid_settings")
@@ -1305,11 +1323,17 @@ class OAuthManager:
 
         if provider == "openai_oauth":
             try:
-                text = self._call_codex_responses(token, base_url, use_model, system_prompt, user_prompt)
+                text = self._call_codex_responses(
+                    token, base_url, use_model, system_prompt, user_prompt,
+                    reasoning_effort=reasoning_effort, service_tier=service_tier,
+                )
             except ValueError as err:
                 if str(err) == "ai_auth_failed":
                     token, rec = self._resolve_bearer(provider, force_refresh=True)
-                    text = self._call_codex_responses(token, base_url, use_model, system_prompt, user_prompt)
+                    text = self._call_codex_responses(
+                        token, base_url, use_model, system_prompt, user_prompt,
+                        reasoning_effort=reasoning_effort, service_tier=service_tier,
+                    )
                 elif str(err) in ("ai_invalid_request", "ai_model_or_endpoint_unavailable"):
                     live_models = self._fetch_openai_models(token, base_url)
                     if live_models and use_model not in live_models:
@@ -1317,7 +1341,10 @@ class OAuthManager:
                         rec["models"] = live_models
                         rec["default_model"] = use_model
                         self._set_provider_record(provider, rec)
-                        text = self._call_codex_responses(token, base_url, use_model, system_prompt, user_prompt)
+                        text = self._call_codex_responses(
+                            token, base_url, use_model, system_prompt, user_prompt,
+                            reasoning_effort=reasoning_effort, service_tier=service_tier,
+                        )
                     else:
                         raise
                 else:
@@ -1333,7 +1360,7 @@ class OAuthManager:
         # 标准 OpenAI 兼容 /chat/completions
         from ai_organizer import request_json, parse_completion
         cfg = {"base_url": base_url, "model": use_model}
-        payload = {
+        payload: dict[str, Any] = {
             "model": use_model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -1341,11 +1368,19 @@ class OAuthManager:
             ],
             "max_tokens": 4000,
         }
+        if reasoning_effort in ("none", "low", "medium", "high", "xhigh"):
+            payload["reasoning_effort"] = reasoning_effort
+        if service_tier == "fast":
+            payload["service_tier"] = "priority"
         try:
             raw = request_json(cfg, "/chat/completions", token, payload)
         except ValueError as err:
             if str(err) == "ai_auth_failed":
                 token, rec = self._resolve_bearer(provider, force_refresh=True)
+                raw = request_json(cfg, "/chat/completions", token, payload)
+            elif str(err) == "ai_invalid_request" and ("reasoning_effort" in payload or "service_tier" in payload):
+                payload.pop("reasoning_effort", None)
+                payload.pop("service_tier", None)
                 raw = request_json(cfg, "/chat/completions", token, payload)
             else:
                 raise

@@ -28,8 +28,20 @@ def iso(value):
 def load(path,default=None):
     try:return json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError,ValueError):return {} if default is None else default
+_SOURCE_INDEX_CACHE = {}
+
 def source_index(path):
     """Typed local-index projection; readable records never prove completeness."""
+    p = Path(path)
+    sig = None
+    try:
+        st = p.stat()
+        sig = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+        cached = _SOURCE_INDEX_CACHE.get(sig)
+        if cached is not None:
+            return cached[0], cached[1]
+    except OSError:
+        sig = None
     data=read_object(path);invalid=not isinstance(data.get('items'),list)
     result=dict(data)
     for name in ('items','courses','decks','source_health'):
@@ -54,7 +66,12 @@ def source_index(path):
             if not valid:invalid=True;continue
             rows.append(row)
         result[name]=rows
-    return result,{'status':'UNAVAILABLE' if invalid else 'AVAILABLE','scope':'LOCAL_INDEX_RECORDS_ONLY','note':'来源索引未能完整读取；Canvas 任务与公告数量未知，个人待办仍可使用。 / Source index unavailable; Canvas task/announcement counts unknown. Personal tasks remain usable.' if invalid else '已读取本地索引记录；不证明全部课程、任务或公告已收录。 / Local index records readable; no global completeness claim.'}
+    status = {'status':'UNAVAILABLE' if invalid else 'AVAILABLE','scope':'LOCAL_INDEX_RECORDS_ONLY','note':'来源索引未能完整读取；Canvas 任务与公告数量未知，个人待办仍可使用。 / Source index unavailable; Canvas task/announcement counts unknown. Personal tasks remain usable.' if invalid else '已读取本地索引记录；不证明全部课程、任务或公告已收录。 / Local index records readable; no global completeness claim.'}
+    if sig is not None and not invalid:
+        if len(_SOURCE_INDEX_CACHE) > 8:
+            _SOURCE_INDEX_CACHE.clear()
+        _SOURCE_INDEX_CACHE[sig] = (result, status)
+    return result, status
 def short_course(code):
     import re
     found=re.search(r'[A-Z]{2,5}\d{4,6}',code or '')

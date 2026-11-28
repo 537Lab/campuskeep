@@ -13,16 +13,17 @@ A free, open-source, local-first academic workspace for university students usin
 
 ## Key Features
 
-1. **Due Dates, Assignment Tracking & Course Grades**
+1. **Due Dates, Course Grades & Visual Weekly Timetable**
    - Consolidates upcoming Canvas deadlines, submission states, and **graded items** in one view, surfacing silent instructor due-date changes.
    - Built-in **Course Grades** tab pulls official Canvas assignment groups & weights to show your current weighted score and grade breakdown.
-   - Strictly separates official Canvas submission status from your personal study progress — checking off a personal task never fakes an official submission.
+   - **Visual Weekly Timetable** merges Canvas calendar events with school `.ics` timetable imports and manual slots, color-matched to your course colors.
+   - Includes **native desktop due reminders** and **one-click add to Apple / System Calendar**, strictly separating official Canvas status from personal progress.
 2. **Official Folder Library & Incremental Local Downloads**
-   - Preserves the exact Canvas multi-level folder structure with fast filtering by course, folder, or category, and one-click local reveal/preview.
+   - Preserves the exact Canvas multi-level folder structure with fast debounced search by course, folder, or category, and one-click local reveal/preview.
    - Automatically downloads missing course files incrementally by default without re-downloading existing files.
 3. **Key Activity Digest & Built-In AI Summary / Translation (OAuth Supported)**
    - Distills course announcements and assignment updates; supports **one-click OAuth sign-in for ChatGPT, OpenRouter, xAI Grok, MiniMax, and Qwen**, plus any OpenAI-compatible API or local Ollama.
-   - 3 content modes (**Summary + Translation**, **Summary Only**, **Translation Only**) and 4 trigger policies (single manual / batch manual / auto announcements / auto all).
+   - Supports **Reasoning Effort** and **Fast Mode** both globally and via a **per-call override menu** on every assignment or announcement card (Summary + Translation / Summary Only / Translation Only / Model / Effort / Fast).
 4. **4 AI-Ready Cloud Drives (One-Click Sign-In) & Major External AI Tools**
    - One-click sign-in for **Google Drive**, **OneDrive**, **Dropbox**, and **Box**, with clear authorization status and one-click disable anytime.
    - Direct connector shortcuts for **ChatGPT, Claude, Gemini, NotebookLM, Perplexity, Grok, and Notion AI**, plus one-click local folder reveal for **WorkBuddy / Claude Desktop / Cursor / Obsidian**.

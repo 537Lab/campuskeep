@@ -330,6 +330,7 @@ class CloudQuickConnect:
 
                 saved_cfg = {
                     "type": "rclone",
+                    "provider": provider,
                     "remote": remote_spec,
                     "rclone_bin": str(rclone_bin),
                     "rclone_config": str(cfg_file),

@@ -205,6 +205,32 @@ class V68UpgradesTest(unittest.TestCase):
                 "onedrive",
             )
             self.assertEqual(detect_active_cloud_provider({"type": "disabled", "remote": "cityu:X", "rclone_config": str(conf)}), "")
+            self.assertEqual(detect_active_cloud_provider({"type": "rclone", "provider": "google_drive", "remote": "cityu:X"}), "google_drive")
+
+    def test_timetable_ics_import_and_single_task_ics(self):
+        from timetable import parse_ics_timetable, normalize_entry
+        from notifier import build_single_task_ics
+
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            "DTSTART:20260907T010000Z\r\nDTEND:20260907T035000Z\r\n"
+            "RRULE:FREQ=WEEKLY;BYDAY=MO,WE\r\n"
+            "SUMMARY:CS5187 Vision Lecture\r\nLOCATION:YEUNG LT-12\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        courses = [{"scope": "course_70588", "course": "202609CS5187"}]
+        parsed = parse_ics_timetable(ics, courses=courses)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual([r["weekday"] for r in parsed], [1, 3])
+        self.assertEqual(parsed[0]["course_scope"], "course_70588")
+        self.assertEqual(parsed[0]["location"], "YEUNG LT-12")
+        ent = normalize_entry({"title": "CS5489 Lab", "weekday": 5, "start_time": "14:00", "end_time": "15:50"})
+        self.assertEqual(ent["weekday"], 5)
+        raw_ics = build_single_task_ics({"key": "course_70588/assignments/1", "course": "CS5187", "title": "HW2", "personal_due": 1796000000})
+        text_ics = raw_ics.decode("utf-8")
+        self.assertIn("BEGIN:VCALENDAR", text_ics)
+        self.assertIn("BEGIN:VALARM", text_ics)
+        self.assertIn("[CS5187] HW2", text_ics)
 
 
 if __name__ == "__main__":
