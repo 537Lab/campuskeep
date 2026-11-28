@@ -31,10 +31,13 @@ def build(output_dir: Path):
         hidden_args.extend(['--hidden-import', mod])
 
     sep = ';'
+    icon_path = ROOT / 'windows' / 'CampusKeep.ico'
+    icon_args = ['--icon', str(icon_path)] if icon_path.is_file() else []
     cmd = [
         sys.executable, '-m', 'PyInstaller',
         '--noconfirm', '--clean', '--windowed',
         '--name', 'CampusKeep',
+        *icon_args,
         '--paths', str(ROOT / 'src'),
         '--paths', str(ROOT),
         '--add-data', f'{ROOT / "src" / "web"}{sep}src/web',

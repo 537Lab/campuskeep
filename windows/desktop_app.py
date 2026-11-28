@@ -52,14 +52,14 @@ def ensure_workspace(base_dir: Path, demo: bool = False):
     cfg_path = private / 'config.json'
     if not cfg_path.is_file():
         cfg = {
-            'canvas_url': 'https://canvas.example.invalid' if demo else 'https://canvas.cityu.edu.hk',
+            'canvas_url': 'https://canvas.example.invalid' if demo else '',
             'data_root': str(data),
             'recordings_root': str(recordings),
             'timezone': 'Asia/Shanghai',
             'cloud_adapter': {'type': 'disabled'},
             'app_channel': 'stable',
             'rc_offline': True,
-            'rc2_desktop': False,
+            'rc2_desktop': not bool(demo),
             'rc41': True,
             'rc52': True,
             'rc53': True,
@@ -120,7 +120,7 @@ def main(argv=None):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', port), workbench_server.Handler)
         server.wb = wb
         server.no_background = True
-        url = f'http://127.0.0.1:{port}/#overview'
+        url = f'http://127.0.0.1:{port}/#due'
         print(json.dumps({'ok': True, 'url': url, 'data_root': str(data), 'demo': args.demo}, ensure_ascii=False), flush=True)
 
         thread = threading.Thread(target=server.serve_forever, daemon=True)

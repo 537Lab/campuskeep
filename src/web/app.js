@@ -2386,7 +2386,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.10.2'}` },
+      contextBadge: { text: `v${appInfo.version || '6.10.3'}` },
       html: `
         <div class="settings-layout">
           <nav class="settings-subnav" aria-label="设置分类">
