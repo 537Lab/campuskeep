@@ -1710,7 +1710,7 @@
             <div class="folder-grid">
               ${subFolders.map((sub) => {
                 const subMeta = sub.isBulk
-                  ? `含 ${sub.totalCount.toLocaleString()} 份文件${fileCountMode !== 'raw' ? ' · 统计计 1 项' : ''}`
+                  ? `含 ${sub.totalCount.toLocaleString()} 份${fileCountMode !== 'raw' ? ' · 计 1 项' : ''}`
                   : (fileCountMode !== 'raw' && sub.bulkGroupCount > 0
                     ? `${sub.displayCount} 项（含 ${sub.bulkGroupCount} 组数据，共 ${sub.totalCount.toLocaleString()} 份）${sub.children?.length ? ` · ${sub.children.length} 个子目录` : ''}`
                     : `${sub.displayCount} 份文件${sub.children?.length ? ` · ${sub.children.length} 个子目录` : ''}`);
@@ -2563,7 +2563,7 @@
               const curTone = toneMap.get(sc) || '0';
               const isCustomHex = curTone.startsWith('#');
               return `<div class="tone-picker-row">
-                <span><strong>${E(courseCode(c))}</strong> <span class="meta">${E(courseFullTitle(c))}</span></span>
+                <span class="tone-picker-label"><strong>${E(courseCode(c))}</strong><span class="meta" title="${E(courseFullTitle(c))}">${E(courseFullTitle(c))}</span></span>
                 <div class="tone-dots">
                   ${TONE_LABELS.map((lbl, idx) => `<button type="button" class="tone-dot-btn${curTone === String(idx) ? ' selected' : ''}" data-tone="${idx}" data-set-course-tone="${idx}" data-tone-scope="${E(sc)}" title="${E(lbl)}" aria-label="${E(lbl)}"></button>`).join('')}
                   <label class="tone-custom-wrap${isCustomHex ? ' selected' : ''}" ${isCustomHex ? `data-tone="${E(curTone)}"` : ''} title="自定义颜色">

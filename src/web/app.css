@@ -1433,21 +1433,40 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  padding: 12px 14px;
+  gap: 16px;
+  padding: 11px 14px;
   border-radius: var(--ck-radius-sm);
   background: var(--ck-subtle-bg);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+}
+.tone-picker-label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+.tone-picker-label strong {
+  flex: none;
+  font-size: 13.5px;
+}
+.tone-picker-label .meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .tone-dots {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 7px;
+  flex: none;
+  flex-wrap: nowrap;
 }
 .tone-dot-btn {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   border-radius: 999px;
   border: 2px solid transparent;
   background: var(--tone-color);
@@ -1461,8 +1480,8 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
 }
 .tone-custom-wrap {
   position: relative;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: 999px;
   border: 1.5px dashed var(--ck-line-strong);
   display: inline-flex;
