@@ -730,7 +730,7 @@ a { color: inherit; text-decoration: none; }
 .folder-item.depth-2 { padding-left: 30px; }
 .folder-item.depth-3 { padding-left: 42px; }
 
-.files-main-pane { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.files-main-pane { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .files-pane-head {
   display: flex;
   align-items: center;
@@ -738,7 +738,74 @@ a { color: inherit; text-decoration: none; }
   gap: 10px;
   flex-wrap: wrap;
 }
-.files-breadcrumb { font-size: 13.5px; font-weight: 700; color: var(--ck-ink); }
+.files-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ck-ink);
+}
+.crumb-btn {
+  background: transparent;
+  border: none;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--ck-muted);
+  font-weight: 600;
+}
+.crumb-btn:hover { background: var(--ck-subtle-bg); color: var(--ck-ink); }
+.crumb-btn.is-current { color: var(--ck-ink); font-weight: 700; cursor: default; }
+.crumb-sep { color: var(--ck-faint); font-size: 12px; }
+
+.folder-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+}
+.folder-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--ck-radius-sm);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-card-bg);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.folder-card:hover { border-color: var(--ck-primary); background: var(--ck-primary-soft); }
+.folder-card-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.folder-card-left .ico { color: var(--ck-primary); width: 18px; height: 18px; }
+.folder-card-copy { display: flex; flex-direction: column; min-width: 0; }
+.folder-card-copy strong { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-card-copy small { font-size: 11.5px; color: var(--ck-muted); }
+
+.course-folder-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+}
+.course-folder-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: var(--ck-radius-md);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-card-bg);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.course-folder-card:hover { border-color: var(--tone-color); background: var(--tone-soft); }
+.course-folder-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.course-folder-title { font-size: 14px; font-weight: 600; color: var(--ck-ink); }
+.course-folder-meta { font-size: 12px; color: var(--ck-muted); }
 
 .files-list { display: flex; flex-direction: column; gap: 6px; }
 .file-row {
@@ -1075,7 +1142,8 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   .main-nav a { flex: 1; justify-content: center; }
   .sidebar-group { display: none; }
   .files-layout { grid-template-columns: 1fr; }
-  .folder-pane { max-height: 220px; }
+  .folder-pane { display: none; }
+  .folder-grid, .course-folder-grid { grid-template-columns: 1fr; }
   .summary-strip { grid-template-columns: 1fr; }
   .archive-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .form-grid-2 { grid-template-columns: 1fr; }

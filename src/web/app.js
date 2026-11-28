@@ -52,6 +52,9 @@
   let lastSingleUndo = null;
   let syncPollTimer = null;
 
+  // 同步串联队列状态（作业/动态 -> 官方文件夹目录 -> 可选自动下载缺失课件）
+  let syncChainNext = null; // null | 'files' | 'download'
+
   const ERROR_LABELS = {
     sync_mode_invalid: '请先在同步中心选择课程',
     sync_consent_required: '联网同步需要确认',
@@ -70,6 +73,10 @@
     file_consent_required: '更新目录需先选择课程并确认',
     download_consent_required: '获取课件需要确认',
     download_file_unavailable: '该文件不在当前已选课程范围内或不可获取',
+    local_file_executable_blocked: '为防误执行，该类型可执行文件请点「定位」在文件管理器中查看',
+    rc_verified_pdf_required: '当前版本不支持直接打开该文件类型，请点「定位」查看',
+    invalid_sync_mode: '同步频率选项无效',
+    automatic_consent_required: '开启自动同步需要你的确认',
     demo_external_capability_disabled: '演示模式不连接外部网络',
     missing_workbench_token: '本机服务尚未就绪，请重连后再试',
     ai_disabled: '请先在设置页启用 AI 总结',
@@ -217,12 +224,18 @@
     return t.source_due_at || t.recorded_source_due_at || t.source_due || null;
   }
 
+  function isOptionalTask(t) {
+    const title = String(t?.title || '');
+    return /\[optional\]|\(optional\)|\boptional\b|可选|选做/i.test(title);
+  }
+
   function classifyTask(t) {
     const c = t.canvas_status || {};
     const st = String(c.state || '').toLowerCase();
     const isManual = t.kind === 'manual';
     const isSubmitted = !isManual && (['submitted', 'graded', 'excused'].includes(st) || t.task_view?.received === true) && !c.needs_resubmission;
     const isDismissed = t.status === 'done' || t.status === 'archived';
+    const optional = !isManual && isOptionalTask(t);
     const dueMs = ts(rawDueOf(t));
     const now = Date.now();
     const isOverdue = dueMs !== null && dueMs < now;
@@ -238,15 +251,15 @@
         pillCls: 'is-good',
       };
     }
-    if (isDismissed) {
+    if (isDismissed || (optional && isOverdue)) {
       return {
         bucket: 'handled',
         dueMs,
         isSubmitted: false,
         isOverdue,
         isDismissed: true,
-        pillText: t.status === 'archived' ? '已归档' : '已处理',
-        pillCls: 'is-good',
+        pillText: optional && isOverdue ? '可选 · 已截止' : (t.status === 'archived' ? '已归档' : '已处理'),
+        pillCls: optional && isOverdue ? '' : 'is-good',
       };
     }
     if (isOverdue) {
@@ -266,8 +279,8 @@
       isSubmitted: false,
       isOverdue: false,
       isDismissed: false,
-      pillText: isManual ? '个人待办' : (c.needs_resubmission ? '需重新提交' : '待提交'),
-      pillCls: isManual ? 'is-plan' : 'is-primary',
+      pillText: isManual ? '个人待办' : (optional ? '可选提交' : (c.needs_resubmission ? '需重新提交' : '待提交')),
+      pillCls: isManual ? 'is-plan' : (optional ? '' : 'is-primary'),
     };
   }
 
@@ -293,6 +306,92 @@
 
   function attachmentsFor(item) {
     return (item?.local_files?.entries || []).filter((f) => f.key && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
+  }
+
+  /**
+   * 通用作业配套文件匹配器：
+   * 许多 Canvas 课程老师不在作业正文内嵌文件链接，而是直接上传到课程的 Assignment / Lab / Week 文件夹中。
+   * 本函数在同课程官方目录与文件中按编号和关键词进行透明打分匹配，绝不跨课程猜测。
+   */
+  function matchRelatedCourseFiles(task) {
+    const sc = scopeOf(task);
+    if (!sc || task.kind === 'manual') return { files: [], assignmentFolderKey: '' };
+    const directKeys = new Set(attachmentsFor(task).map((f) => f.key));
+    const pool = fileEntries().filter((f) => scopeOf(f) === sc && !directKeys.has(f.key) && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
+    if (!pool.length) return { files: [], assignmentFolderKey: '' };
+
+    const title = String(task.title || '').replace(/phsae/gi, 'phase');
+    const titleLow = title.toLowerCase();
+
+    // 提取强编号特征（如 assignment 1, phase 2, lab 4, tutorial 6, problem set 4, hw 2, quiz 1, week 5）
+    const numTags = [];
+    const tagRe = /\b(assignment|assign|phase|lab|tutorial|tut|problem\s*set|ps|homework|hw|quiz|week|project|part|report)\s*#?\s*(\d{1,2})\b/gi;
+    let m;
+    while ((m = tagRe.exec(titleLow)) !== null) {
+      const kind = m[1].replace(/\s+/g, '');
+      const num = m[2];
+      numTags.push({ kind, num, compact: `${kind}${num}`, spaced: `${kind} ${num}` });
+    }
+
+    const stop = new Set([
+      'assignment', 'assignments', 'optional', 'additional', 'document', 'documents',
+      'file', 'files', 'format', 'summary', 'submission', 'submit', 'upload', 'report',
+      'program', 'code', 'video', 'demo', 'zip', 'pdf', 'markdown', 'repo', 'your',
+      'with', 'from', 'that', 'this', 'into', 'click', 'late', 'phase', 'part', 'for', 'and', 'the',
+    ]);
+    const words = (titleLow.match(/[a-z]{4,}|[\u4e00-\u9fa5]{2,}/g) || []).filter((w) => !stop.has(w));
+    const wantsAssignDir = /(assign|homework|hw|project|phase|lab|problem\s*set|tutorial|quiz|report|作业|实验)/i.test(titleLow);
+    const docExtRe = /\.(pdf|docx?|pptx?|md|txt|ipynb|zip|xlsx?|csv)$/i;
+
+    const scored = [];
+    for (const f of pool) {
+      const nameLow = String(f.name || f.filename || '').toLowerCase();
+      const pathLow = String(f.folder_path || '').toLowerCase();
+      const combined = `${pathLow} ${nameLow}`;
+      let score = 0;
+
+      // 1. 强编号匹配（支持 lab4 / lab 4 / lab_4 等变体）
+      for (const tg of numTags) {
+        const re = new RegExp(`(?:^|[^a-z0-9])${tg.kind}[\\s_\\-]*0?${tg.num}(?:$|[^0-9])`, 'i');
+        if (re.test(combined)) score += 10;
+        else if (tg.kind === 'phase' && new RegExp(`(?:^|[^a-z0-9])p${tg.num}(?:$|[^0-9])`, 'i').test(nameLow)) score += 6;
+      }
+
+      // 2. 专有关键词匹配
+      for (const w of words) {
+        if (nameLow.includes(w)) score += 6;
+        else if (pathLow.includes(w)) score += 4;
+      }
+
+      // 3. 官方作业目录加权（老师专门建了 assignment / Assignment1 / Homework&Projects 目录）
+      const inAssignFolder = /(?:^|\/|\s)(assignments?|homework|hw\d*|homework&projects|projects?|problem\s*sets?)(?:$|\/|\s|\d)/i.test(pathLow);
+      if (wantsAssignDir && inAssignFolder) {
+        score += 4;
+        if (docExtRe.test(nameLow)) score += 2;
+      }
+
+      // 优先文档型说明文件（而非成百上千张数据集图片）
+      if (/\.(png|jpe?g|gif|bmp|npy|pkl|pyc)$/i.test(nameLow)) score -= 6;
+      if (docExtRe.test(nameLow) && score > 0) score += 1;
+
+      if (score >= 5) {
+        scored.push({ file: f, score });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score || (b.file.status === 'AVAILABLE' ? 1 : 0) - (a.file.status === 'AVAILABLE' ? 1 : 0) || String(a.file.name || '').localeCompare(String(b.file.name || ''), 'zh-Hans-CN', { numeric: true }));
+
+    // 找到该课程最典型的官方作业目录，方便详情抽屉一键直达
+    const courseFolders = fileFolders().filter((fd) => fd.scope === sc);
+    const assignFolder = courseFolders.find((fd) => /^(assignments?|homework|homework&projects|assignment\s*\d+|projects?)$/i.test(String(fd.name || '').trim()))
+      || courseFolders.find((fd) => /(assign|homework|lab|project)/i.test(String(fd.name || '')));
+
+    return {
+      files: scored.slice(0, 8).map((x) => x.file),
+      topScore: scored[0]?.score || 0,
+      assignmentFolderKey: assignFolder?.key || '',
+      assignmentFolderName: assignFolder?.name || '',
+    };
   }
 
   // ==================== 资料智能分类与真实文件夹树 ====================
@@ -566,6 +665,19 @@
       clearInterval(syncPollTimer);
       syncPollTimer = null;
       if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
+      // 串联全量同步：作业同步完自动更新官方目录，目录更新完若开启了自动下载则下载新增缺失课件
+      if (syncChainNext === 'files' && S?.desktop_sync?.status === 'success') {
+        syncChainNext = S?.workspace_preferences?.auto_download_files ? 'download' : null;
+        const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
+        if (selected.length) {
+          api({ action: 'sync_files', consent: true, courses: selected }).then(() => refresh()).catch(() => { syncChainNext = null; });
+        }
+      } else if (syncChainNext === 'download' && S?.file_sync?.status === 'success') {
+        syncChainNext = null;
+        api({ action: 'download_course_files', consent: true }).then(() => refresh()).catch(() => {});
+      } else {
+        syncChainNext = null;
+      }
     }
   }
 
@@ -665,6 +777,8 @@
     const tone = toneFor(t);
     const cd = countdownBadge(t, info);
     const atts = attachmentsFor(t);
+    const related = atts.length ? { files: [] } : matchRelatedCourseFiles(t);
+    const inlineFiles = atts.length ? atts.slice(0, 3) : (related.topScore >= 6 ? related.files.slice(0, 2) : []);
     const isSel = drawer?.kind === 'task' && drawer.key === t.key;
     const dueStr = info.dueMs !== null ? fmtDate(info.dueMs) : '无截止日期';
 
@@ -681,8 +795,8 @@
           <span>${E(dueStr)}</span>
           ${t.note ? `<span>· ${E(t.note.slice(0, 48))}</span>` : ''}
         </div>
-        ${atts.length ? `<div class="attach-row">
-          ${atts.slice(0, 3).map((f) => `<button type="button" class="attach-chip" data-file="${E(f.key)}" title="${E(f.name)}">
+        ${inlineFiles.length ? `<div class="attach-row">
+          ${inlineFiles.map((f) => `<button type="button" class="attach-chip" data-file="${E(f.key)}" title="${E(f.name)}">
             <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
             <span>${E(f.name)}</span>
           </button>`).join('')}
@@ -713,6 +827,29 @@
         <button type="button" class="btn btn-xs btn-primary" id="onboard-enable-auto-dl">开启自动本地下载</button>
         <button type="button" class="btn btn-xs btn-soft" data-go="settings">配置云盘</button>
         <button type="button" class="btn btn-xs btn-ghost" id="onboard-dismiss">暂不</button>
+      </div>
+    </div>`;
+  }
+
+  function renderStaleSyncBanner() {
+    if (S?.demo_semester) return '';
+    const ds = S?.desktop_sync || {};
+    const fs = S?.file_sync || {};
+    const fd = S?.file_download || {};
+    if (!ds.available) return '';
+    if (ds.status === 'running' || fs.status === 'running' || fd.status === 'running') {
+      const msg = fd.status === 'running' ? fd.message : (fs.status === 'running' ? fs.message : ds.message);
+      return `<div class="notice-banner is-plan"><span>${E(msg || '正在同步最新 Canvas 数据…')}</span></div>`;
+    }
+    const lastMs = ts(ds.last_success_at || ds.last_live_success_at);
+    const stale = lastMs === null || (Date.now() - lastMs) > 6 * 3600 * 1000;
+    if (!stale) return '';
+    const autoMode = S?.auto_sync?.mode || 'manual';
+    return `<div class="notice-banner is-warn" id="stale-sync-bar">
+      <span>${lastMs ? `上次同步于 ${fmtDate(lastMs)}，提交状态与新课件可能已更新` : '尚未完成首次同步，点击拉取最新作业与课件'}</span>
+      <div class="row-actions">
+        <button type="button" class="btn btn-xs btn-primary" id="quick-full-sync-btn">立即同步最新</button>
+        ${autoMode === 'manual' ? '<button type="button" class="btn btn-xs btn-soft" id="enable-launch-sync-btn">开启打开自动同步</button>' : ''}
       </div>
     </div>`;
   }
@@ -789,6 +926,7 @@
       contextBadge: S?.demo_semester ? { text: '演示模式' } : null,
       actionsHtml: `<button type="button" class="btn btn-soft" data-download-ics="both">导出 .ics</button><button type="button" class="btn btn-primary" data-new-task>+ 待办</button>`,
       html: `
+        ${renderStaleSyncBanner()}
         ${renderOnboardingBanner()}
         ${renderUndoBanner()}
         <section class="summary-strip" aria-label="关键统计">
@@ -893,12 +1031,60 @@
     return { scoped, rows, tree };
   }
 
+  function folderBreadcrumb(folderKey, byKey) {
+    const chain = [];
+    const seen = new Set();
+    let cur = byKey.get(folderKey);
+    while (cur && !seen.has(cur.key)) {
+      seen.add(cur.key);
+      const isShell = !cur.parent_key && /^(course files|课程文件)$/i.test(String(cur.name || '').trim());
+      if (!isShell) chain.unshift(cur);
+      cur = cur.parent_key ? byKey.get(cur.parent_key) : null;
+    }
+    return chain;
+  }
+
+  function directDirectoryContent(scope, activeFolderKey, tree) {
+    const entries = fileEntries().filter((f) => scopeOf(f) === scope && (!fileOnlyAvail || f.status === 'AVAILABLE'));
+    // 识别该课程顶层官方目录（自动穿透唯一的 "course files" 外壳）
+    const roots = [...tree.byKey.values()].filter((n) => !n.parent_key || !tree.byKey.has(n.parent_key));
+    const shell = roots.find((n) => /^(course files|课程文件)$/i.test(String(n.name || '').trim()) && n.children.length > 0);
+    let subFolders = [];
+    let directFiles = [];
+    let parentKey = '';
+
+    if (!activeFolderKey) {
+      if (shell) {
+        subFolders = shell.children.filter((c) => c.totalCount > 0);
+        const otherRoots = roots.filter((r) => r.key !== shell.key && r.totalCount > 0);
+        subFolders = [...subFolders, ...otherRoots];
+        directFiles = entries.filter((f) => f.folder_key === shell.key);
+      } else {
+        subFolders = roots.filter((r) => r.totalCount > 0);
+        directFiles = entries.filter((f) => !tree.byKey.has(f.folder_key));
+      }
+    } else {
+      const cur = tree.byKey.get(activeFolderKey);
+      if (cur) {
+        subFolders = (cur.children || []).filter((c) => c.totalCount > 0);
+        directFiles = entries.filter((f) => f.folder_key === cur.key);
+        const p = cur.parent_key ? tree.byKey.get(cur.parent_key) : null;
+        parentKey = (p && (!shell || p.key !== shell.key)) ? p.key : '';
+      }
+    }
+
+    subFolders.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
+    directFiles.sort((a, b) => (b.status === 'AVAILABLE' ? 1 : 0) - (a.status === 'AVAILABLE' ? 1 : 0) || String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
+    return { subFolders, directFiles, parentKey, shellKey: shell?.key || '' };
+  }
+
   function renderTwoPaneFilesHtml(overrideScope = null) {
     const scope = overrideScope !== null ? overrideScope : fileCourseFilter;
     const { scoped, rows, tree } = filteredFiles(overrideScope);
-    const missingInView = rows.filter((f) => f.status !== 'AVAILABLE' && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
     const fd = S?.file_download || {};
     const dlRunning = fd.status === 'running';
+    const q = fileSearch.trim();
+    const isSearchOrCategory = Boolean(q || fileCategory !== 'all');
 
     const catCounts = {
       all: scoped.length,
@@ -906,30 +1092,110 @@
       assignments: scoped.filter((f) => classifyFileCategory(f) === 'assignments').length,
       exams: scoped.filter((f) => classifyFileCategory(f) === 'exams').length,
     };
-
     const categories = [
-      ['all', '全部文件', catCounts.all],
+      ['all', '按官方目录浏览', catCounts.all],
       ['lectures', '课件讲义', catCounts.lectures],
       ['assignments', '作业与实验', catCounts.assignments],
       ['exams', '考试与模拟题', catCounts.exams],
     ];
 
-    const activeFolderName = fileFolderKey ? (tree.byKey.get(fileFolderKey)?.name || '文件夹') : '';
-    const crumbParts = [
-      scope ? courseCode({ scope }) : '全部课程',
-      categories.find((c) => c[0] === fileCategory)?.[1] || '全部文件',
-      activeFolderName,
-    ].filter(Boolean);
+    // 主区内容：默认严格按官方 Canvas 目录层级逐层进入，绝不把所有子目录文件混堆在一起
+    let mainHeaderHtml = '';
+    let mainBodyHtml = '';
+    let missingInView = rows.filter((f) => f.status !== 'AVAILABLE' && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
+
+    if (isSearchOrCategory) {
+      const catLabel = categories.find((c) => c[0] === fileCategory)?.[1] || '搜索结果';
+      mainHeaderHtml = `
+        <div class="files-breadcrumb">
+          <button type="button" class="crumb-btn" id="reset-file-browse">← 返回目录</button>
+          <span class="crumb-sep">/</span>
+          <span class="crumb-btn is-current">${E(q ? `搜索「${q}」` : catLabel)} · ${rows.length} 份</span>
+        </div>
+      `;
+      mainBodyHtml = rows.length
+        ? `<div class="files-list">${rows.slice(0, 200).map(renderFileRowHtml).join('')}</div>${rows.length > 200 ? `<p class="meta">仅显示前 200 项，请缩小搜索范围。</p>` : ''}`
+        : '<div class="empty-card"><strong>没有匹配文件</strong></div>';
+    } else if (!scope) {
+      // 未选课程时：展示各门课的官方根目录卡片（像网盘首页，绝不把 2000 个文件堆成平铺列表）
+      mainHeaderHtml = `<div class="files-breadcrumb"><span class="crumb-btn is-current">全部课程目录 (${courses().length})</span></div>`;
+      mainBodyHtml = courses().length
+        ? `<div class="course-folder-grid">
+            ${courses().map((c) => {
+              const sc = scopeOf(c);
+              const tone = toneFor(c);
+              const cFiles = fileEntries().filter((f) => scopeOf(f) === sc);
+              const avail = cFiles.filter((f) => f.status === 'AVAILABLE').length;
+              const cTree = buildFolderTree(sc);
+              const dirCount = cTree.flat.length;
+              return `<button type="button" class="course-folder-card" data-tone="${tone}" data-file-course="${E(sc)}">
+                <div class="course-folder-head">
+                  <span class="course-badge" data-tone="${tone}">${E(courseCode(c))}</span>
+                  <span class="pill is-good">${avail}/${cFiles.length} 本机</span>
+                </div>
+                <div class="course-folder-title">${E(courseFullTitle(c))}</div>
+                <div class="course-folder-meta">${dirCount} 个官方文件夹 · 点击进入浏览</div>
+              </button>`;
+            }).join('')}
+          </div>`
+        : '<div class="empty-card"><strong>暂无课程资料</strong></div>';
+    } else {
+      // 已选定课程：严格按官方 Canvas 目录逐层展示当前层子文件夹 + 当前层直接文件
+      const { subFolders, directFiles, parentKey } = directDirectoryContent(scope, fileFolderKey, tree);
+      const crumbs = fileFolderKey ? folderBreadcrumb(fileFolderKey, tree.byKey) : [];
+      const curScopeFiles = fileFolderKey
+        ? scoped.filter((f) => descendantFolderKeys(fileFolderKey, tree.byKey).has(f.folder_key))
+        : scoped;
+      missingInView = curScopeFiles.filter((f) => f.status !== 'AVAILABLE' && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
+
+      mainHeaderHtml = `
+        <div class="files-breadcrumb">
+          ${overrideScope === null ? `<button type="button" class="crumb-btn" data-file-course="">全部课程</button><span class="crumb-sep">/</span>` : ''}
+          <button type="button" class="crumb-btn${!fileFolderKey ? ' is-current' : ''}" data-file-folder="">${E(courseCode({ scope }))}</button>
+          ${crumbs.map((node, idx) => `
+            <span class="crumb-sep">/</span>
+            <button type="button" class="crumb-btn${idx === crumbs.length - 1 ? ' is-current' : ''}" data-file-folder="${E(node.key)}">${E(node.name)}</button>
+          `).join('')}
+          ${fileFolderKey ? `<button type="button" class="btn btn-xs btn-ghost" data-file-folder="${E(parentKey)}">↑ 上一级</button>` : ''}
+        </div>
+      `;
+
+      const foldersHtml = subFolders.length
+        ? `<div class="section-block">
+            <div class="folder-grid">
+              ${subFolders.map((sub) => `
+                <button type="button" class="folder-card" data-file-folder="${E(sub.key)}" title="${E(sub.name)}">
+                  <span class="folder-card-left">
+                    <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                    <span class="folder-card-copy">
+                      <strong>${E(sub.name)}</strong>
+                      <small>${sub.totalCount} 份文件${sub.children?.length ? ` · ${sub.children.length} 个子目录` : ''}</small>
+                    </span>
+                  </span>
+                </button>
+              `).join('')}
+            </div>
+          </div>`
+        : '';
+
+      const filesHtml = directFiles.length
+        ? `<div class="files-list">${directFiles.slice(0, 200).map(renderFileRowHtml).join('')}</div>`
+        : '';
+
+      mainBodyHtml = (foldersHtml || filesHtml)
+        ? `${foldersHtml}${filesHtml}`
+        : '<div class="empty-card"><strong>此文件夹下暂无文件</strong></div>';
+    }
 
     return `
       ${dlRunning ? `<div class="notice-banner is-plan"><span>${E(fd.message || '正在下载课件…')}</span></div>` : ''}
       <div class="files-layout">
-        <aside class="folder-pane" aria-label="分类与文件夹">
+        <aside class="folder-pane" aria-label="官方目录与快捷筛选">
           <div>
-            <div class="pane-section-title">分类</div>
+            <div class="pane-section-title">快捷筛选</div>
             <div class="folder-list">
               ${categories.map(([id, label, cnt]) => `
-                <button type="button" class="folder-item${fileCategory === id && !fileFolderKey ? ' active' : ''}" data-file-cat="${id}">
+                <button type="button" class="folder-item${fileCategory === id && (!fileFolderKey || id === 'all') ? ' active' : ''}" data-file-cat="${id}">
                   <span class="folder-item-label"><span>${label}</span></span>
                   <small>${cnt}</small>
                 </button>
@@ -938,15 +1204,15 @@
           </div>
 
           <div>
-            <div class="pane-section-title">文件夹</div>
+            <div class="pane-section-title">官方文件夹树</div>
             <div class="folder-list">
-              <button type="button" class="folder-item${!fileFolderKey ? ' active' : ''}" data-file-folder="">
-                <span class="folder-item-label"><span>全部目录</span></span>
+              <button type="button" class="folder-item${!fileFolderKey && fileCategory === 'all' ? ' active' : ''}" data-file-folder="">
+                <span class="folder-item-label"><span>${scope ? courseCode({ scope }) + ' 根目录' : '全部课程'}</span></span>
                 <small>${scoped.length}</small>
               </button>
               ${(() => {
                 if (scope) {
-                  return tree.flat.slice(0, 80).map((fdItem) => `
+                  return tree.flat.slice(0, 120).map((fdItem) => `
                     <button type="button" class="folder-item depth-${fdItem.depth}${fileFolderKey === fdItem.key ? ' active' : ''}" data-file-folder="${E(fdItem.key)}" title="${E(fdItem.name)}">
                       <span class="folder-item-label">
                         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
@@ -956,30 +1222,17 @@
                     </button>
                   `).join('');
                 }
-                // 全部课程模式下按课程分组展示文件夹，避免不同课同名目录混在一起
-                const grouped = new Map();
-                for (const fdItem of tree.flat) {
-                  if (!grouped.has(fdItem.scope)) grouped.set(fdItem.scope, []);
-                  grouped.get(fdItem.scope).push(fdItem);
-                }
-                let out = '';
-                for (const [sc, list] of grouped.entries()) {
-                  const cnt = scoped.filter((f) => scopeOf(f) === sc).length;
-                  out += `<button type="button" class="folder-item" data-file-course="${E(sc)}">
-                    <span class="folder-item-label"><strong>${E(courseCode({ scope: sc }))}</strong></span>
+                return courses().map((c) => {
+                  const sc = scopeOf(c);
+                  const cnt = fileEntries().filter((f) => scopeOf(f) === sc).length;
+                  return `<button type="button" class="folder-item" data-file-course="${E(sc)}">
+                    <span class="folder-item-label">
+                      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                      <span>${E(courseCode(c))}</span>
+                    </span>
                     <small>${cnt}</small>
                   </button>`;
-                  out += list.slice(0, 8).map((fdItem) => `
-                    <button type="button" class="folder-item depth-${Math.min(fdItem.depth + 1, 3)}${fileFolderKey === fdItem.key ? ' active' : ''}" data-file-folder="${E(fdItem.key)}" title="${E(fdItem.name)}">
-                      <span class="folder-item-label">
-                        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
-                        <span>${E(fdItem.name)}</span>
-                      </span>
-                      <small>${fdItem.count}</small>
-                    </button>
-                  `).join('');
-                }
-                return out;
+                }).join('');
               })()}
             </div>
           </div>
@@ -987,14 +1240,12 @@
 
         <section class="files-main-pane">
           <div class="files-pane-head">
-            <div class="files-breadcrumb">${E(crumbParts.join(' / '))} · ${rows.length} 份</div>
+            ${mainHeaderHtml}
             <div class="row-actions">
               ${missingInView.length && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-primary" id="batch-download-missing" data-batch-scope="${E(scope || '')}" data-batch-folder="${E(fileFolderKey || '')}" ${dlRunning ? 'disabled' : ''}>下载缺失 (${Math.min(missingInView.length, 50)}${missingInView.length > 50 ? '+' : ''})</button>` : ''}
             </div>
           </div>
-          ${rows.length
-            ? `<div class="files-list">${rows.slice(0, 200).map(renderFileRowHtml).join('')}</div>${rows.length > 200 ? `<p class="meta">仅显示前 200 项，请通过左侧文件夹或搜索精确定位。</p>` : ''}`
-            : '<div class="empty-card"><strong>当前筛选下暂无文件</strong></div>'}
+          ${mainBodyHtml}
         </section>
       </div>
     `;
@@ -1316,9 +1567,18 @@
           <section class="section-card">
             <div class="section-head">
               <h2>Canvas 同步</h2>
-              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.0')}</span>
+              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.1')}</span>
             </div>
+            ${!S?.demo_semester ? (() => {
+              const mode = S?.auto_sync?.mode || 'manual';
+              return `<div class="chip-strip">
+                <button type="button" class="filter-chip${mode === 'launch' ? ' selected' : ''}" data-set-auto-sync="launch">${mode === 'launch' ? '✓ ' : ''}每次打开自动同步</button>
+                <button type="button" class="filter-chip${mode === 'periodic' ? ' selected' : ''}" data-set-auto-sync="periodic">${mode === 'periodic' ? '✓ ' : ''}每 60 分钟自动同步</button>
+                <button type="button" class="filter-chip${mode === 'manual' ? ' selected' : ''}" data-set-auto-sync="manual">${mode === 'manual' ? '✓ ' : ''}仅手动同步</button>
+              </div>`;
+            })() : ''}
             <div class="row-actions">
+              <button type="button" class="btn btn-primary" id="quick-full-sync-btn" ${S?.demo_semester ? 'disabled' : ''}>立即同步最新</button>
               <button type="button" class="btn btn-soft" data-open-course-manager>管理课程</button>
               <button type="button" class="btn btn-soft" id="open-canvas-setup">配置凭据</button>
               <button type="button" class="btn btn-soft" id="trigger-manual-sync-modal">同步中心</button>
@@ -1428,6 +1688,7 @@
       const info = classifyTask(t);
       const tone = toneFor(t);
       const atts = attachmentsFor(t);
+      const related = matchRelatedCourseFiles(t);
       const isDirty = draftState?.key === t.key && draftState.dirty;
       const gradeRaw = t.canvas_status?.raw;
       const hasGrade = t.canvas_status?.state === 'graded' && t.canvas_status?.grade_visibility === 'visible' && gradeRaw;
@@ -1462,9 +1723,19 @@
           ${renderAiPanelHtml(t, 'task')}
 
           ${atts.length ? `<div class="section-block">
-            <div class="section-head"><h2>配套本地课件 (${atts.length})</h2></div>
+            <div class="section-head"><h2>Canvas 正文附件 (${atts.length})</h2></div>
             <div class="files-list">${atts.map(renderFileRowHtml).join('')}</div>
           </div>` : ''}
+
+          ${related.files.length ? `<div class="section-block">
+            <div class="section-head">
+              <h2>课程目录匹配的相关资料 (${related.files.length})</h2>
+              ${related.assignmentFolderKey ? `<button type="button" class="btn btn-xs btn-soft" data-jump-course-folder="${E(scopeOf(t))}" data-jump-folder-key="${E(related.assignmentFolderKey)}">打开 ${E(related.assignmentFolderName)} →</button>` : ''}
+            </div>
+            <div class="files-list">${related.files.map(renderFileRowHtml).join('')}</div>
+          </div>` : (related.assignmentFolderKey ? `<div class="row-actions">
+            <button type="button" class="btn btn-sm btn-soft" data-jump-course-folder="${E(scopeOf(t))}" data-jump-folder-key="${E(related.assignmentFolderKey)}">前往课程「${E(related.assignmentFolderName)}」目录查找资料 →</button>
+          </div>` : '')}
 
           <div class="section-block">
             <div class="section-head"><h2>作业要求</h2></div>
@@ -2000,17 +2271,36 @@
     if (dueCourseBtn) { dueCourseFilter = dueCourseBtn.dataset.dueCourse; renderAll(); return; }
 
     // 资料页双栏切换
+    if (el.closest('#reset-file-browse')) {
+      fileSearch = '';
+      fileCategory = 'all';
+      renderAll();
+      return;
+    }
+    const jumpFolderBtn = el.closest('[data-jump-course-folder]');
+    if (jumpFolderBtn) {
+      fileCourseFilter = jumpFolderBtn.dataset.jumpCourseFolder || '';
+      fileFolderKey = jumpFolderBtn.dataset.jumpFolderKey || '';
+      fileCategory = 'all';
+      fileSearch = '';
+      drawer = null;
+      draftState = null;
+      location.hash = 'files';
+      renderAll();
+      return;
+    }
     const fcBtn = el.closest('[data-file-course]');
     if (fcBtn) {
       fileCourseFilter = fcBtn.dataset.fileCourse;
       fileFolderKey = '';
+      fileCategory = 'all';
       renderAll();
       return;
     }
     const fCatBtn = el.closest('[data-file-cat]');
     if (fCatBtn) {
       fileCategory = fCatBtn.dataset.fileCat;
-      fileFolderKey = '';
+      if (fileCategory !== 'all') fileFolderKey = '';
       renderAll();
       return;
     }
@@ -2019,6 +2309,43 @@
       fileFolderKey = fFolderBtn.dataset.fileFolder;
       fileCategory = 'all';
       renderAll();
+      return;
+    }
+
+    // 一键完整串联同步（作业提交状态 -> 官方目录 -> 可选自动下载缺失课件）
+    if (el.closest('#quick-full-sync-btn')) {
+      const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
+      if (!selected.length) { toast('请先在管理课程中勾选至少一门课程'); return; }
+      try {
+        syncChainNext = 'files';
+        await api({ action: 'manual_sync', mode: 'live', consent: true, courses: selected });
+        await refresh();
+        toast('已启动全量同步：将依次更新提交状态与官方课件目录');
+      } catch (err) {
+        syncChainNext = null;
+        toast(humanError(err));
+      }
+      return;
+    }
+
+    // 配置自动同步（每次打开自动同步 / 每 60 分钟 / 仅手动）
+    const autoSyncBtn = el.closest('[data-set-auto-sync],#enable-launch-sync-btn');
+    if (autoSyncBtn) {
+      const mode = autoSyncBtn.dataset.setAutoSync || 'launch';
+      const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
+      if (mode !== 'manual' && !selected.length) { toast('请先勾选至少一门课程'); return; }
+      try {
+        await api({
+          action: 'configure_auto_sync',
+          mode,
+          courses: mode === 'manual' ? [] : selected,
+          interval: 60,
+          consent: mode !== 'manual',
+        });
+        await confirmLocalMutation();
+        await refresh();
+        toast(mode === 'launch' ? '已开启：每次打开应用自动同步最新状态' : (mode === 'periodic' ? '已开启：每 60 分钟自动同步' : '已切换为仅手动同步'));
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 

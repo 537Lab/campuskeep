@@ -152,14 +152,19 @@ server.serve_forever()
     const icsResp = await page.request.get(base + '/api/calendar.ics?mode=both');
     check(icsResp.status() === 200 && (await icsResp.text()).includes('BEGIN:VCALENDAR'), 'ICS endpoint returns valid calendar');
 
-    // 6. 资料库双栏文件夹浏览器
+    // 6. 资料库官方 Canvas 逐层文件夹浏览器（绝不平铺堆砌）
     await page.locator('nav [data-page="files"]').click();
     await page.waitForSelector('.files-layout');
-    check(await page.locator('.folder-pane [data-file-cat]').count() === 4, 'Files pane renders 4 smart categories');
-    check(await page.locator('.folder-pane [data-file-folder]').count() >= 3, 'Files pane renders real Canvas folder tree');
-    check(await page.locator('.file-row').count() >= 4, 'Files pane renders file rows');
+    check(await page.locator('.course-folder-card').count() === 3, 'Files root shows per-course folder cards instead of flat dump');
+    await page.locator('.course-folder-card').first().click();
+    await page.waitForSelector('.folder-card');
+    check(await page.locator('.folder-card').count() >= 2, 'Entering course shows official level-1 Canvas folders (Lectures/Assignments)');
+    await page.locator('.folder-card').filter({ hasText: 'Lectures' }).first().click();
+    await page.locator('.folder-card').filter({ hasText: 'Week 1' }).first().click();
+    await page.waitForSelector('.file-row');
+    check(await page.locator('.file-row').count() >= 1, 'Drilling into Week 1 shows only Week 1 files');
     await page.locator('[data-file-cat="lectures"]').click();
-    check(await page.locator('.file-row').count() >= 1, 'Smart category filter works cleanly');
+    check(await page.locator('.file-row').count() >= 1, 'Cross-folder smart category filter works cleanly');
 
     // 7. 动态页智能提炼与 AI 面板 + 全部已读
     await page.locator('nav [data-page="news"]').click();

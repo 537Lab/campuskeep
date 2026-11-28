@@ -79,6 +79,13 @@ class LocalDownloadsImportTest(unittest.TestCase):
             self.assertEqual(again['imported'], 0)
             self.assertEqual(again['skipped_already'], 1)
 
+    def test_file_open_policy_allows_python_and_blocks_executables(self):
+        import rc_runtime
+        self.assertIn('.py', rc_runtime.TEXT_EDITOR_SUFFIXES)
+        self.assertNotIn('.py', rc_runtime.BLOCKED_OPEN_SUFFIXES)
+        self.assertIn('.command', rc_runtime.BLOCKED_OPEN_SUFFIXES)
+        self.assertIn('.exe', rc_runtime.BLOCKED_OPEN_SUFFIXES)
+
 
 if __name__ == '__main__':
     unittest.main()

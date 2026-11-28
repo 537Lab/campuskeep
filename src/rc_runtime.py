@@ -149,11 +149,28 @@ def dispatch_archive_reveal(target):
         _launch.capability = None
         _launch.archive_mode = False
 
+BLOCKED_OPEN_SUFFIXES = frozenset({
+    ".app", ".command", ".pkg", ".mpkg", ".dmg", ".exe", ".msi", ".bat", ".cmd",
+    ".vbs", ".vbe", ".scr", ".com", ".pif", ".dll", ".so", ".dylib", ".jar",
+    ".apk", ".workflow", ".action", ".scpt", ".applescript", ".terminal",
+})
+
+TEXT_EDITOR_SUFFIXES = frozenset({
+    ".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".c", ".cc",
+    ".cpp", ".cxx", ".h", ".hh", ".hpp", ".java", ".kt", ".swift", ".go", ".rs",
+    ".rb", ".php", ".r", ".rmd", ".m", ".tex", ".bib", ".sql", ".sh", ".zsh",
+    ".bash", ".yaml", ".yml", ".xml", ".toml", ".ini", ".cfg", ".conf", ".log",
+    ".css", ".scss", ".less", ".vue", ".svelte", ".json", ".jsonl", ".csv", ".tsv",
+    ".md", ".markdown", ".txt", ".rst", ".env", ".gitignore", ".dockerfile",
+})
+
+
 def dispatch_verified(verified, action):
     if action not in ("open_local_file", "reveal_local_file", "open_local_folder"):
         raise ValueError("local_file_invalid_action")
-    if action == "open_local_file" and verified.path.suffix.lower() not in (".pdf", ".ppt", ".pptx", ".doc", ".docx", ".xlsx", ".csv", ".txt", ".md", ".png", ".jpg", ".jpeg", ".zip", ".ipynb", ".json", ".tsv", ".sql", ".rtf", ".tar", ".gz", ".7z"):
-        raise ValueError("rc_verified_pdf_required")
+    suffix = verified.path.suffix.lower()
+    if action == "open_local_file" and suffix in BLOCKED_OPEN_SUFFIXES:
+        raise ValueError("local_file_executable_blocked")
     target = verified.path.parent if action == "open_local_folder" else verified.path
     if sys.platform == "win32":
         from platform_compat import open_path_native, verify_safe_tree_windows
@@ -163,7 +180,9 @@ def dispatch_verified(verified, action):
         if not open_path_native(target, reveal=(action == "reveal_local_file")):
             raise ValueError("local_file_open_failed")
         return {"ok": True, "status": "OPEN_REQUESTED"}
-    argv = ["/usr/bin/open"] + (["-R"] if action == "reveal_local_file" else []) + [str(target)]
+    # 源码与纯文本文件在 macOS 强制以文本编辑器(-t)打开，绝不触发脚本执行
+    open_flags = ["-R"] if action == "reveal_local_file" else (["-t"] if action == "open_local_file" and suffix in TEXT_EDITOR_SUFFIXES else [])
+    argv = ["/usr/bin/open"] + open_flags + [str(target)]
     _launch.capability = (tuple(argv), verified)
     try:
         check_launch(argv[0], argv)
