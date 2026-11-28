@@ -82,7 +82,9 @@ final class LocalService {
             var parent=stat()
             guard lstat(ancestor,&parent)==0,parent.st_mode & S_IFMT == S_IFDIR,
                   parent.st_uid==0 || parent.st_uid==getuid(),
-                  parent.st_mode & 0o022==0 || (ancestor=="/private/tmp" && parent.st_uid==0 && parent.st_mode & S_ISVTX != 0)
+                  parent.st_mode & 0o022==0 ||
+                  (ancestor=="/private/tmp" && parent.st_uid==0 && parent.st_mode & S_ISVTX != 0) ||
+                  (ancestor=="/Applications" && parent.st_uid==0 && parent.st_gid==80 && parent.st_mode & 0o002 == 0)
             else {try fail("unsafe_ancestor")}
             ancestor=URL(fileURLWithPath:ancestor).deletingLastPathComponent().path
         }
@@ -98,7 +100,7 @@ final class LocalService {
         check.arguments=["--verify","--deep","--strict",Bundle.main.bundlePath]
         check.standardOutput=FileHandle.nullDevice;check.standardError=FileHandle.nullDevice
         try check.run()
-        let sealDeadline=Date().addingTimeInterval(DesktopProfile.offlineRC ? 5 : 3)
+        let sealDeadline=Date().addingTimeInterval(DesktopProfile.offlineRC ? 20 : 5)
         while check.isRunning && Date()<sealDeadline {Thread.sleep(forTimeInterval:0.01)}
         if check.isRunning {check.terminate();try fail("bundle_signature_check_timeout")}
         check.waitUntilExit()
@@ -110,7 +112,8 @@ final class LocalService {
                   let directory=Bundle.main.object(forInfoDictionaryKey:"CampusKeepDataDirectory") as? String,
                   directory == (DesktopProfile.channel == "beta" ? "Beta":"Stable"),
                   let resources=Bundle.main.resourceURL else {try fail("channel_manifest_invalid")}
-            let release=resources.appendingPathComponent("service")
+            let resolvedResources=resources.resolvingSymlinksInPath()
+            let release=resolvedResources.appendingPathComponent("service")
             // Current portable builds bind a regular executable inside the signed App.
             // Absolute paths remain readable only for rollback of historic channel builds.
             let python:String
@@ -118,7 +121,7 @@ final class LocalService {
             else {
                 guard m.python_executable.hasPrefix("python/bin/"),
                       !m.python_executable.split(separator:"/").contains("..") else {try fail("channel_python_invalid")}
-                python=resources.appendingPathComponent(m.python_executable).path
+                python=resolvedResources.appendingPathComponent(m.python_executable).path
             }
             let privateRoot=DesktopProfile.userHome.appendingPathComponent("Library/Application Support/CampusKeep/"+directory)
             try channelLock(privateRoot)

@@ -1512,7 +1512,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.4.5'}` },
+      contextBadge: { text: `v${appInfo.version || '6.4.6'}` },
       html: `
         <div class="settings-stack">
           <section class="section-card" id="ai-section">
@@ -1656,7 +1656,7 @@
           <section class="section-card">
             <div class="section-head">
               <h2>Canvas 同步</h2>
-              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.5')}</span>
+              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.6')}</span>
             </div>
             ${!S?.demo_semester ? (() => {
               const mode = S?.auto_sync?.mode || 'manual';

@@ -1,0 +1,19 @@
+{
+  "version": "6.4.6",
+  "channels": {
+    "beta": {
+      "name": "CampusKeep Beta",
+      "bundle_id": "io.github.537lab.campuskeep.beta",
+      "scheme": "campuskeep-beta",
+      "data_directory": "Beta",
+      "notifications": true
+    },
+    "stable": {
+      "name": "CampusKeep",
+      "bundle_id": "io.github.537lab.campuskeep.app",
+      "scheme": "campuskeep",
+      "data_directory": "Stable",
+      "notifications": false
+    }
+  }
+}

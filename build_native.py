@@ -160,6 +160,12 @@ def build(output, sdk=None, service_manifest=None, offline_rc=False, service_sou
         (bundle / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
         if offline_rc:
             shutil.copytree(service_source or HERE / "src", resources / "service", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for item in (resources / "service").rglob("*"):
+                if item.is_dir():
+                    item.chmod(0o755)
+                elif item.is_file():
+                    item.chmod(0o755 if os.access(item, os.X_OK) else 0o644)
+            (resources / "service").chmod(0o755)
         if service_manifest:
             # Signed by the same bundle seal as the executable; runtime verifies
             # its complete frozen inventory before any connect or launch.

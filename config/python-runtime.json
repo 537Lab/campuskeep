@@ -1,0 +1,11 @@
+{
+  "provider": "astral-sh/python-build-standalone",
+  "release": "20261021",
+  "version": "3.13.17",
+  "target": "aarch64-apple-darwin",
+  "archive": "cpython-3.13.17+20261021-aarch64-apple-darwin-install_only_stripped.tar.gz",
+  "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261021/cpython-3.13.17%2B20261021-aarch64-apple-darwin-install_only_stripped.tar.gz",
+  "api_url": "https://api.github.com/repos/astral-sh/python-build-standalone/releases/assets/663544854",
+  "sha256": "8dc60610a82f1e73be7faf964383e02520f95f6e39592a5c37c3809f5a7b798e",
+  "executable": "bin/python3.13"
+}

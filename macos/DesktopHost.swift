@@ -56,13 +56,13 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         showStatus("正在连接本地服务…", canRetry: false)
         let deadline = DispatchWorkItem { [weak self] in
             guard let self = self, self.connectionGeneration == generation, !self.windowClosed else { return }
-            self.web.stopLoading(); self.showConnectionError()
+            self.web.stopLoading(); self.showConnectionError("connection_timeout")
         }
         connectionDeadline = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 30 : 12), execute: deadline)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 35 : 15), execute: deadline)
         localService.connect(allowStart:true) { [weak self] good,code in
             guard let self=self,self.connectionGeneration==generation,!self.windowClosed else {return}
-            guard good else {self.showConnectionError();return}
+            guard good else {self.showConnectionError(code);return}
             self.recordPresentation("service_verified")
             if self.hasLoadedPage && self.web.url?.port == DesktopProfile.port {
                 self.finishConnection();self.web.evaluateJavaScript("refresh()");return
@@ -73,10 +73,11 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             self.web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:10))
         }
     }
-    private func showConnectionError() {
+    private func showConnectionError(_ code: String = "") {
         serviceNeedsRefresh = true
         finishConnection()
-        showStatus("无法连接 CampusKeep 本地页面。现有资料保留。\n请点击重新连接以重试；未经验证的服务不会加载。\n本机地址：http://127.0.0.1:\(DesktopProfile.port)/\n\nLocal service unavailable. Reconnect retries the trusted local service.", canRetry: true)
+        let codeLine = code.isEmpty ? "" : "\n诊断码 / Code: \(code)"
+        showStatus("无法连接 CampusKeep 本地页面。现有资料保留。\n请点击重新连接以重试；未经验证的服务不会加载。\n本机地址：http://127.0.0.1:\(DesktopProfile.port)/\(codeLine)\n\nLocal service unavailable. Reconnect retries the trusted local service.", canRetry: true)
     }
     func createWindow() {
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:1180,height:820),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)

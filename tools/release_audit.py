@@ -19,7 +19,7 @@ PUBLIC_ROOT_FILES={'campuskeep','.gitignore','LICENSE','NOTICE.md','README.md','
                    'PROJECT_EXECUTION_CONTRACT.md','PUBLIC_RELEASE_CHECKLIST.md',
                    'install.py','build_native.py','build_windows.py','config.example.json',
                    'translation_config.example.json','requirements-optional.txt'}
-PUBLIC_DIRECTORIES={'src','macos','windows','tests','tools','docs','.github'}
+PUBLIC_DIRECTORIES={'src','macos','windows','tests','tools','docs','config','.github'}
 
 def scan_bytes(data):
     return {name:len(pattern.findall(data)) for name,pattern in PATTERNS.items() if pattern.search(data)}

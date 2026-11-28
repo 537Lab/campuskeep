@@ -61,16 +61,121 @@ jobs:
 
   build-macos:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build native Swift macOS App
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip pypdf typing_extensions
+      - name: Build self-contained native Swift macOS App (Stable)
         run: |
-          python build_native.py --output dist/macos/CampusKeep.app
-          ditto -c -k --sequesterRsrc --keepParent dist/macos/CampusKeep.app dist/macos/CampusKeep-macOS-arm64.zip
+          python tools/develop.py build-stable
+          python tools/develop.py verify --app dist/stable/CampusKeep.app
+          mkdir -p dist/macos
+          ditto -c -k --sequesterRsrc --keepParent dist/stable/CampusKeep.app dist/macos/CampusKeep-macOS-arm64.zip
+      - name: Smoke test unpacked macOS release archive
+        run: |
+          set -euo pipefail
+          ZIP="dist/macos/CampusKeep-macOS-arm64.zip"
+          ZIP_SIZE=$(stat -f%z "$ZIP")
+          echo "macOS zip size: $ZIP_SIZE bytes"
+          if [ "$ZIP_SIZE" -lt 20000000 ]; then
+            echo "ERROR: macOS release zip is suspiciously small ($ZIP_SIZE bytes); missing bundled Python or service resources"
+            exit 1
+          fi
+          rm -rf /tmp/ck-mac-smoke /Applications/CampusKeep.app
+          mkdir -p /tmp/ck-mac-smoke
+          ditto -x -k "$ZIP" /tmp/ck-mac-smoke
+          APP="/tmp/ck-mac-smoke/CampusKeep.app"
+          for req in \
+            "$APP/Contents/MacOS/CampusKeep" \
+            "$APP/Contents/Info.plist" \
+            "$APP/Contents/Resources/ServiceManifest.json" \
+            "$APP/Contents/Resources/BuildInfo.json" \
+            "$APP/Contents/Resources/PythonRuntime.json" \
+            "$APP/Contents/Resources/python/bin/python3.13" \
+            "$APP/Contents/Resources/python/ssl/cert.pem" \
+            "$APP/Contents/Resources/service/workbench_server.py" \
+            "$APP/Contents/Resources/service/web/index.html" \
+            "$APP/Contents/Resources/service/web/app.js" \
+            "$APP/Contents/Resources/service/pypdf/__init__.py"; do
+            if [ ! -f "$req" ]; then
+              echo "ERROR: Required bundle file missing: $req"
+              exit 1
+            fi
+          done
+          /usr/bin/codesign --verify --deep --strict "$APP"
+          python tools/develop.py verify --app "$APP"
+          # Also copy into /Applications to verify real user install location passes codesign & bundled runtime launch
+          ditto "$APP" /Applications/CampusKeep.app
+          /usr/bin/codesign --verify --deep --strict /Applications/CampusKeep.app
+          python - <<'PY'
+          import json, os, pathlib, subprocess, tempfile, time, urllib.request
+          app = pathlib.Path('/Applications/CampusKeep.app')
+          res = app / 'Contents/Resources'
+          manifest = json.loads((res / 'ServiceManifest.json').read_text())
+          assert manifest['version'] == 2, manifest['version']
+          assert manifest['python_executable'] == 'python/bin/python3.13', manifest['python_executable']
+          py = res / manifest['python_executable']
+          srv = res / 'service/workbench_server.py'
+          with tempfile.TemporaryDirectory(prefix='ck-mac-smoke-home-') as tmp:
+              root = pathlib.Path(tmp) / 'data'
+              rec = pathlib.Path(tmp) / 'rec'
+              root.mkdir(mode=0o700); rec.mkdir(mode=0o700)
+              cfg = pathlib.Path(tmp) / 'config.json'
+              cfg.write_text(json.dumps({
+                  'canvas_url': 'https://canvas.example.invalid',
+                  'app_channel': 'stable',
+                  'data_root': str(root),
+                  'recordings_root': str(rec),
+                  'rc_offline': True,
+                  'rc2_desktop': False,
+                  'hide_synthetic_courses': True,
+              }))
+              env = {
+                  'HOME': tmp,
+                  'PATH': '/usr/bin:/bin',
+                  'LANG': 'en_US.UTF-8',
+                  'PYTHONNOUSERSITE': '1',
+                  'PYTHONDONTWRITEBYTECODE': '1',
+                  'CAMPUSKEEP_CONFIG': str(cfg),
+                  'SSL_CERT_FILE': str(res / 'python/ssl/cert.pem'),
+              }
+              proc = subprocess.Popen(
+                  [str(py), '-I', '-B', str(srv), '--root', str(root), '--port', '18621', '--no-background', '--offline-rc'],
+                  cwd=str(res / 'service'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+              )
+              try:
+                  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                  ready = False
+                  for _ in range(30):
+                      if proc.poll() is not None:
+                          break
+                      try:
+                          with opener.open('http://127.0.0.1:18621/api/identity', timeout=2) as r:
+                              ident = json.load(r)
+                              assert ident['application'] == 'CampusKeep'
+                              assert ident['code_resources_sha256'] == manifest['code_resources_sha256']
+                              ready = True
+                              break
+                      except Exception:
+                          time.sleep(0.5)
+                  if not ready:
+                      out, err = proc.communicate(timeout=3)
+                      raise RuntimeError(f'bundled macOS service failed to start: rc={proc.returncode} err={err}')
+                  with opener.open('http://127.0.0.1:18621/', timeout=5) as r:
+                      assert r.status == 200 and b'CampusKeep' in r.read()
+                  with opener.open('http://127.0.0.1:18621/api/state', timeout=5) as r:
+                      st = json.load(r)
+                      assert isinstance(st.get('courses'), list)
+                  print('MACOS_RELEASE_SMOKE_PASS')
+              finally:
+                  proc.terminate()
+                  try: proc.wait(timeout=5)
+                  except subprocess.TimeoutExpired: proc.kill()
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: CampusKeep-macOS-arm64
