@@ -41,6 +41,12 @@ class MacOSReleasePackagingTest(unittest.TestCase):
         for rel in ("config/channels.json", "config/python-runtime.json", "tools/develop.py", "tools/bundle_python.py", "build_native.py"):
             self.assertTrue(public_path(rel), f"missing from public export: {rel}")
 
+    def test_workbench_server_has_parent_watchdog_and_orphan_reclaim(self):
+        src = (REPO / "src/workbench_server.py").read_text(encoding="utf-8")
+        self.assertIn("def _reclaim_orphan_writer", src)
+        self.assertIn("def _start_parent_watchdog", src)
+        self.assertIn("_start_parent_watchdog(server, os.getppid())", src)
+
 
 if __name__ == "__main__":
     unittest.main()

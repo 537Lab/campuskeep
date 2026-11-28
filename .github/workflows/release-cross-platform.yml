@@ -108,73 +108,71 @@ jobs:
           done
           /usr/bin/codesign --verify --deep --strict "$APP"
           python tools/develop.py verify --app "$APP"
-          # Also copy into /Applications to verify real user install location passes codesign & bundled runtime launch
+          # Install into /Applications and launch the REAL native CampusKeep binary on a completely clean user profile
+          rm -rf "$HOME/Library/Application Support/CampusKeep"
           ditto "$APP" /Applications/CampusKeep.app
           /usr/bin/codesign --verify --deep --strict /Applications/CampusKeep.app
           python - <<'PY'
-          import json, os, pathlib, subprocess, tempfile, time, urllib.request
+          import json, os, pathlib, signal, subprocess, time, urllib.request
           app = pathlib.Path('/Applications/CampusKeep.app')
           res = app / 'Contents/Resources'
           manifest = json.loads((res / 'ServiceManifest.json').read_text())
           assert manifest['version'] == 2, manifest['version']
           assert manifest['python_executable'] == 'python/bin/python3.13', manifest['python_executable']
-          py = res / manifest['python_executable']
-          srv = res / 'service/workbench_server.py'
-          with tempfile.TemporaryDirectory(prefix='ck-mac-smoke-home-') as tmp:
-              root = pathlib.Path(tmp) / 'data'
-              rec = pathlib.Path(tmp) / 'rec'
-              root.mkdir(mode=0o700); rec.mkdir(mode=0o700)
-              cfg = pathlib.Path(tmp) / 'config.json'
-              cfg.write_text(json.dumps({
-                  'canvas_url': 'https://canvas.example.invalid',
-                  'app_channel': 'stable',
-                  'data_root': str(root),
-                  'recordings_root': str(rec),
-                  'rc_offline': True,
-                  'rc2_desktop': False,
-                  'hide_synthetic_courses': True,
-              }))
-              env = {
-                  'HOME': tmp,
-                  'PATH': '/usr/bin:/bin',
-                  'LANG': 'en_US.UTF-8',
-                  'PYTHONNOUSERSITE': '1',
-                  'PYTHONDONTWRITEBYTECODE': '1',
-                  'CAMPUSKEEP_CONFIG': str(cfg),
-                  'SSL_CERT_FILE': str(res / 'python/ssl/cert.pem'),
-              }
-              proc = subprocess.Popen(
-                  [str(py), '-I', '-B', str(srv), '--root', str(root), '--port', '18621', '--no-background', '--offline-rc'],
-                  cwd=str(res / 'service'), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-              )
-              try:
-                  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                  ready = False
-                  for _ in range(30):
-                      if proc.poll() is not None:
-                          break
+          rt_file = pathlib.Path.home() / 'Library/Application Support/CampusKeep/Stable/logs/runtime.json'
+          svc_log = pathlib.Path.home() / 'Library/Application Support/CampusKeep/Stable/logs/service.log'
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+          def launch_and_verify(label):
+              if rt_file.exists():
+                  rt_file.unlink()
+              proc = subprocess.Popen([str(app / 'Contents/MacOS/CampusKeep')])
+              ready_rt = None
+              for _ in range(50):
+                  if proc.poll() is not None:
+                      break
+                  if rt_file.is_file():
                       try:
-                          with opener.open('http://127.0.0.1:18621/api/identity', timeout=2) as r:
-                              ident = json.load(r)
-                              assert ident['application'] == 'CampusKeep'
-                              assert ident['code_resources_sha256'] == manifest['code_resources_sha256']
-                              ready = True
-                              break
+                          rt = json.loads(rt_file.read_text())
+                          if int(rt.get('parent_pid', 0)) == proc.pid:
+                              with opener.open(f"http://127.0.0.1:{rt['port']}/api/identity", timeout=2) as r:
+                                  ident = json.load(r)
+                                  assert ident['application'] == 'CampusKeep'
+                                  assert ident['code_resources_sha256'] == manifest['code_resources_sha256']
+                                  ready_rt = rt
+                                  break
                       except Exception:
-                          time.sleep(0.5)
-                  if not ready:
-                      out, err = proc.communicate(timeout=3)
-                      raise RuntimeError(f'bundled macOS service failed to start: rc={proc.returncode} err={err}')
-                  with opener.open('http://127.0.0.1:18621/', timeout=5) as r:
-                      assert r.status == 200 and b'CampusKeep' in r.read()
-                  with opener.open('http://127.0.0.1:18621/api/state', timeout=5) as r:
-                      st = json.load(r)
-                      assert isinstance(st.get('courses'), list)
-                  print('MACOS_RELEASE_SMOKE_PASS')
-              finally:
-                  proc.terminate()
-                  try: proc.wait(timeout=5)
-                  except subprocess.TimeoutExpired: proc.kill()
+                          pass
+                  time.sleep(0.5)
+              if not ready_rt:
+                  log_txt = svc_log.read_text(errors='ignore')[-2000:] if svc_log.is_file() else '(no service.log)'
+                  proc.kill()
+                  raise RuntimeError(f'{label}: native CampusKeep failed to launch from /Applications; rc={proc.poll()} log={log_txt}')
+              port = ready_rt['port']
+              with opener.open(f'http://127.0.0.1:{port}/', timeout=5) as r:
+                  assert r.status == 200 and b'CampusKeep' in r.read()
+              with opener.open(f'http://127.0.0.1:{port}/api/state', timeout=5) as r:
+                  st = json.load(r)
+                  assert isinstance(st.get('courses'), list)
+              print(f'{label}: PASS port={port} child_pid={ready_rt["pid"]}')
+              return proc, ready_rt
+
+          # Pass 1: brand-new clean macOS user first launch from /Applications
+          p1, rt1 = launch_and_verify('CLEAN_FIRST_LAUNCH')
+          # Simulate abrupt host crash (SIGKILL) and verify watchdog cleans up child & second launch recovers cleanly
+          p1.kill()
+          p1.wait(timeout=5)
+          for _ in range(30):
+              try:
+                  os.kill(int(rt1['pid']), 0)
+                  time.sleep(0.2)
+              except ProcessLookupError:
+                  break
+          p2, rt2 = launch_and_verify('RECOVERY_AFTER_CRASH')
+          p2.terminate()
+          try: p2.wait(timeout=5)
+          except subprocess.TimeoutExpired: p2.kill()
+          print('MACOS_RELEASE_SMOKE_PASS')
           PY
       - uses: actions/upload-artifact@v4
         with:

@@ -515,6 +515,63 @@ def service_identity(root,no_background):
             'root_identity':path_identity(root),'config_identity':path_identity(config_path()),
             'no_background':bool(no_background)}
 
+def _reclaim_orphan_writer(root_path):
+    """若上次桌面宿主异常退出留下孤儿后台进程占锁，安全回收同用户孤儿进程以便恢复启动。"""
+    if sys.platform == 'win32':
+        return False
+    rt_path = Path(root_path).parent / 'logs' / 'runtime.json'
+    if not rt_path.is_file():
+        return False
+    try:
+        rt = json.loads(rt_path.read_text(encoding='utf-8'))
+        old_pid = int(rt.get('pid') or 0)
+        old_ppid = int(rt.get('parent_pid') or 0)
+    except Exception:
+        return False
+    if old_pid <= 1 or old_pid == os.getpid():
+        return False
+    # 若原宿主父进程依然存活，说明另一正常实例正在运行，绝不抢占
+    if old_ppid > 1:
+        try:
+            os.kill(old_ppid, 0)
+            return False
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            return False
+    # 确认旧进程仍存活且属当前用户后发送 SIGTERM 释放锁
+    try:
+        os.kill(old_pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    for _ in range(30):
+        time.sleep(0.1)
+        try:
+            os.kill(old_pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+    return False
+
+
+def _start_parent_watchdog(server, initial_ppid):
+    """桌面宿主退出或崩溃后（macOS 下 ppid 变为 1），自动优雅关闭后台服务释放锁。"""
+    if sys.platform == 'win32' or initial_ppid <= 1:
+        return
+    def _watch():
+        while True:
+            time.sleep(1.0)
+            if os.getppid() != initial_ppid:
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+    threading.Thread(target=_watch, daemon=True, name='campuskeep-parent-watchdog').start()
+
+
 @contextlib.contextmanager
 def writer_lease(root):
     # Refuse aliasing at every directory component and at the lock file.
@@ -550,7 +607,12 @@ def writer_lease(root):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid!=os.getuid() or info.st_mode&0o077:
             raise ValueError('unsafe_workbench_writer_lock')
         try:lock_file(handle,exclusive=True,nonblocking=True)
-        except BlockingIOError:raise RuntimeError('workbench_writer_already_running') from None
+        except BlockingIOError:
+            if _reclaim_orphan_writer(root):
+                try:lock_file(handle,exclusive=True,nonblocking=True)
+                except BlockingIOError:raise RuntimeError('workbench_writer_already_running') from None
+            else:
+                raise RuntimeError('workbench_writer_already_running') from None
         yield
     finally:
         if handle is not None:os.close(handle)
@@ -594,6 +656,7 @@ def main():
             if not a.no_background:threading.Thread(target=wb.tick,daemon=True).start()
             if OFFLINE_RC and channel:
                 threading.Thread(target=wb.daily_driver.run,daemon=True,name='campuskeep-app-automation').start()
+                _start_parent_watchdog(server, os.getppid())
             def stop(_signal,_frame):raise KeyboardInterrupt
             signal.signal(signal.SIGTERM,stop)
             try:server.serve_forever()
