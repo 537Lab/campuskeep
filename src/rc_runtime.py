@@ -85,16 +85,13 @@ def detect_cloud_folders():
                             if sub.is_dir() and not sub.is_symlink():
                                 picked = sub
                                 break
-                        raw_candidates.append(("google_drive", "Google Drive（我的云端硬盘）", picked or entry))
+                        raw_candidates.append(("google_drive", "Google Drive（支持 ChatGPT / Gemini / NotebookLM）", picked or entry))
                     elif lower.startswith("onedrive"):
-                        raw_candidates.append(("onedrive", "OneDrive", entry))
+                        raw_candidates.append(("onedrive", "OneDrive（支持 ChatGPT）", entry))
                     elif lower.startswith("dropbox"):
-                        raw_candidates.append(("dropbox", "Dropbox", entry))
+                        raw_candidates.append(("dropbox", "Dropbox（支持 ChatGPT）", entry))
         except OSError:
             pass
-        icloud = home / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
-        if icloud.is_dir() and not icloud.is_symlink():
-            raw_candidates.append(("icloud", "iCloud Drive", icloud))
     elif sys.platform == "win32":
         for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":
             drive_root = Path(f"{letter}:\\")
@@ -368,7 +365,7 @@ def activate():
             if not target.is_absolute():
                 base = Path(fcntl.fcntl(dir_fd, 50, bytes(1024)).split(b'\0')[0].decode()) if dir_fd is not None else private
                 target = base/target
-            if not target.resolve().is_relative_to(private) and not _cloud_write_allowed(target):
+            if target != Path(os.devnull) and not target.resolve().is_relative_to(private) and not _cloud_write_allowed(target):
                 raise PermissionError('rc_write_isolation')
         return original_open(path, flags, mode, dir_fd=dir_fd)
     os.open = guarded_open
@@ -394,7 +391,7 @@ def activate():
             writing = isinstance(mode, str) and any(c in mode for c in 'wax+') or isinstance(flags, int) and flags & (os.O_WRONLY|os.O_RDWR|os.O_CREAT)
             if ('/Library/Application Support/' in str(path) or 'CityU-Study' in str(path)) and not (channel and path.resolve().is_relative_to(private)) and not (not writing and legacy_read_allowed(path)):
                 raise PermissionError('rc_formal_data_disabled')
-            if writing and not path.resolve().is_relative_to(private) and not _cloud_write_allowed(path):
+            if writing and path != Path(os.devnull) and not path.resolve().is_relative_to(private) and not _cloud_write_allowed(path):
                 raise PermissionError('rc_write_isolation')
     sys.addaudithook(audit)
     import settings
@@ -423,8 +420,25 @@ def configure(wb):
     from assignment_intelligence import Intelligence
     wb.assignment_intelligence = Intelligence(wb)
     from channel_credentials import snapshot as connection_snapshot
+    from cloud_oauth import CloudQuickConnect
     cloud_guard = threading.Lock()
     cloud_runtime = {'status': 'idle', 'message': '', 'started_at': None, 'finished_at': None}
+
+    def _on_quick_connected(saved_cfg):
+        with wb.lock:
+            wb.store.set_setting('cloud_sync_config', saved_cfg)
+        try:
+            if (desktop.state().get('course_scope') or []):
+                start_cloud_sync({'consent': True})
+        except ValueError:
+            pass
+
+    quick_connect = CloudQuickConnect(
+        wb,
+        allow_network_ctx=manual_network,
+        allow_binary_setter=lambda b: setattr(_launch, 'cloud_rclone_bin', b),
+        on_connected=_on_quick_connected,
+    )
 
     def cloud_config():
         with wb.lock:
@@ -456,7 +470,7 @@ def configure(wb):
             safe_cfg['type'] = 'disabled'
         if 'auto_upload' not in safe_cfg:
             safe_cfg['auto_upload'] = safe_cfg['type'] in ('folder', 'rclone')
-        return dict(cloud_runtime, config=safe_cfg, last_result=last_result)
+        return dict(cloud_runtime, config=safe_cfg, last_result=last_result, quick_connect=quick_connect.snapshot())
 
     def start_cloud_sync(body):
         if body.get('consent') is not True:
@@ -747,11 +761,21 @@ def configure(wb):
                 _safe_cloud_folder(cfg.get('folder'))
             with wb.lock:
                 wb.store.set_setting('cloud_sync_config', cfg)
+            if ctype == 'disabled':
+                with cloud_guard:
+                    if cloud_runtime.get('status') != 'running':
+                        cloud_runtime.update(status='idle', message='已关闭云盘同步，课件仅保存在本机。')
             return {'ok': True, 'cloud_sync': cloud_snapshot()}
         if name == 'cloud_sync_run':
             return start_cloud_sync(body)
         if name == 'detect_cloud_folders':
             return {'ok': True, 'folders': detect_cloud_folders()}
+        if name == 'cloud_quick_connect_start':
+            qc = quick_connect.start(body.get('provider'), consent=body.get('consent') is True)
+            return {'ok': True, 'quick_connect': qc, 'cloud_sync': cloud_snapshot()}
+        if name == 'cloud_quick_connect_cancel':
+            qc = quick_connect.cancel()
+            return {'ok': True, 'quick_connect': qc, 'cloud_sync': cloud_snapshot()}
         if name == 'sync_files':
             if download.state().get('status') == 'running': raise ValueError('sync_already_running')
             return files.start(body)

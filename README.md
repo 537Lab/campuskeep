@@ -21,9 +21,9 @@
    - 默认开启「同步后自动增量下载缺失课件」，本地已有的文件绝不重复下载。
 3. **关键动态提炼 + 可选 AI 中文总结**
    - 自动提炼课程公告与作业更新，并支持按需配置兼容 OpenAI 接口的模型（或本地 Ollama / 离线提取）做中文要点提炼与翻译。
-4. **一键识别本机云盘 + 接入外部 AI 助手**
-   - 自动探测电脑已安装的 **Google Drive / OneDrive / iCloud Drive / Dropbox**，点一下即可持续同步全套课程原件与 AI 友好索引（`assistant_shared/GPT_START_HERE.md`、`FILE_INDEX.md`），也支持进阶 `rclone` 直传。
-   - 内置 **ChatGPT / Gemini / NotebookLM 连接器一键直达入口**、**WorkBuddy 本地课程目录一键打开** 以及 **一键复制「读整门课」开场提示词**。
+4. **有谷歌/微软账号就能一键直连云盘 + 接入外部 AI 助手**
+   - **无需安装 Google Drive 桌面版、无需敲命令行**：点一下 **「⚡ 一键登录 Google 账号」**（通吃 ChatGPT / Gemini / NotebookLM）或 **「⚡ 一键登录微软账号」**（OneDrive，支持 ChatGPT），浏览器点一次「允许」即自动上传全套课件与 AI 索引（`assistant_shared/GPT_START_HERE.md`、`FILE_INDEX.md`），不占电脑双倍空间；随时可一键关闭云盘同步。
+   - 内置 **ChatGPT / Gemini / NotebookLM 连接器一键直达入口**、**WorkBuddy 本地课程目录一键打开（无需云盘）** 以及 **一键复制「读整门课」开场提示词**。
 5. **灵活自动同步 + 升级无感继承**
    - 默认启用最优策略：**打开自动同步 + 每 2 小时定时同步**（可在设置中自由切换为每 30 / 60 / 120 / 240 分钟、仅打开同步或仅手动同步）。
    - 支持一键导出零外链离线学期档案（含原件与 `.zip`）以及标准 `.ics` 日历（可导入 Apple 日历 / Outlook / Google 日历）。
@@ -46,10 +46,10 @@
 
 ![CampusKeep 一键跳转申请 Canvas Token](docs/assets/guide/01-canvas-setup.png)
 
-### 第 3 步：10 秒一键开启云盘自动同步
-打开 **设置 → 本地文件同步与云盘**，CampusKeep 会自动扫描本机已安装的 Google Drive / OneDrive / iCloud Drive / Dropbox，点一下 `⚡ 一键启用` 即可自动镜像课件与 AI 索引；同步完成后即可在下方「接入外部 AI 助手」卡片里一键跳到 ChatGPT / Gemini / NotebookLM 授权云盘，或打开本地目录直接导入 WorkBuddy。
+### 第 3 步：10 秒一键连接 Google Drive / OneDrive（不用装云盘客户端）
+打开 **设置 → 本地文件同步与云盘**，直接点击 **「⚡ 一键登录 Google 账号（通吃 ChatGPT / Gemini / NotebookLM）」**（或微软 OneDrive），在弹出的浏览器里点一下「允许」即自动把课件同步到你的云盘 `CampusKeep` 文件夹，全程零命令行、无需下载 Google Drive 桌面版（也可随时点「关闭云盘同步」停用；如仅用 WorkBuddy 等本地 AI，直接点「打开本地课程文件夹」即可，无需云盘）。
 
-![一键自动识别本机云盘](docs/assets/guide/03-cloud-oneclick.png)
+![一键登录 Google 账号直传 Google Drive](docs/assets/guide/03-cloud-oneclick.png)
 
 👉 **查看带红框标注的完整逐步图例（含 Canvas 网页步骤、ChatGPT / Gemini / WorkBuddy / NotebookLM 接入与期末复习提示词）**：**[docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md)**
 

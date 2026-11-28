@@ -68,29 +68,31 @@
 
 ---
 
-## 第 2 步：10 秒一键配置云盘自动同步
+## 第 2 步：10 秒一键连接 Google Drive / OneDrive（无需装云盘客户端）
 
-### 方式 A：小白零命令行一键配置（强烈推荐）
-只要电脑上装了 **Google Drive 桌面版**、**OneDrive**、**iCloud Drive** 或 **Dropbox**，CampusKeep 会**自动识别你本机的云盘目录**，点一下按钮就能完成全部配置：
+> **哪些云盘真正能接 AI？**
+> - **Google Drive（首选推荐）**：**ChatGPT ✅ · Gemini ✅ · NotebookLM ✅ · WorkBuddy ✅**（唯一通吃所有主流 AI！）
+> - **OneDrive（微软/学校盘）**：**ChatGPT ✅ · WorkBuddy ✅**
+> - **iCloud Drive**：目前 ChatGPT / Gemini / NotebookLM **均不支持直接挂载 iCloud Drive**，因此本软件默认不推荐同步到 iCloud，避免白占空间。
+> - **不想用任何云盘**：直接把本地课程目录导入 **WorkBuddy**（或直接把单个 PDF 拖进 AI 对话框）即可，完全零门槛。
 
-1. （如尚未安装云盘客户端）先安装免费的 [Google Drive 桌面版 ↗](https://www.google.com/drive/download/)（或 OneDrive / iCloud Drive）并登录你的账号；
-2. 打开 CampusKeep **「设置」→「本地文件同步与云盘」**：
+### 方式一：有谷歌 / 微软账号即可一键浏览器授权直传（95% 同学首选 · 无需装云盘软件、零命令行）
+只要你平时有 **Google 账号（Gmail）** 或 **微软 / 学校 OneDrive 账号**，**不需要下载安装 Google Drive 桌面版、不需要开终端、也不占电脑双倍硬盘空间**：
+
+1. 打开 CampusKeep **「设置」→「本地文件同步与云盘」**：
    - **①** 保持 **「同步后自动下载缺失课件到本地」** 开启（增量下载，已有文件绝不重复下载）；
-   - **②** 在 **「一键自动配置本机云盘」** 区域，直接点击识别出的按钮（例如 `⚡ 一键启用 Google Drive（我的云端硬盘）`、`⚡ 一键启用 OneDrive` 或 `⚡ 一键启用 iCloud Drive`）；如刚装完云盘客户端，点右侧 **「重新扫描本机云盘」** 即可刷新出来；
-   - **③** 点击后软件会自动将课程目录、课件原件、作业索引与 `assistant_shared/` AI 引导索引文件持续镜像到云盘的 `CampusKeep` 文件夹，并自动开启 **「每次同步完成后自动上传到云盘」**。
+   - **②** 点击 **「⚡ 一键登录 Google 账号（通吃 ChatGPT / Gemini / NotebookLM）」**（或点右侧 **「⚡ 一键登录微软账号（OneDrive）」**）；
+2. 首次点击时，软件会自动下载并校验官方安全传输组件（约 18 MB，仅首次需要），随后自动在你的默认浏览器打开 Google / 微软官方授权登录页；
+3. 在浏览器登录你的账号并点击 **「允许」**（只申请访问本软件自己创建的 `CampusKeep` 文件夹最小权限，**完全看不到也碰不到你云盘里原有的任何私人文件**）；
+4. 授权成功后切回 CampusKeep，软件会自动在你云盘中建好 `CampusKeep` 文件夹并开始自动增量上传全套课件与 `assistant_shared/` AI 引导索引！
 
-![CampusKeep 一键自动配置本机云盘图例](assets/guide/03-cloud-oneclick.png)
+![CampusKeep 一键登录 Google 账号直传云盘图例](assets/guide/03-cloud-oneclick.png)
 
-> **非破坏性承诺**：CampusKeep 云盘同步采用只增不删的安全镜像模式，绝不会删除你云盘里原有的任何私人文件。
+> **随时可一键关闭**：如果以后不想同步到云盘了，随时点击该区域的 **「关闭云盘同步」** 按钮即可立即切回「仅保存在本机」。
+> **非破坏性承诺**：云盘上传严格只增不删，绝不会删除你云盘里原有的任何文件。
 
-### 方式 B：进阶 `rclone` 直传模式（适合不想装桌面云盘客户端的用户）
-如果你更习惯用开源工具 `rclone` 直接向 Google Drive 远端上传（且带单向校验）：
-1. 安装 `rclone`（macOS：`brew install rclone`；Windows：`winget install Rclone.Rclone`）并运行 `rclone config` 完成一次 Google Drive OAuth 授权（假设远端名为 `gdrive`）；
-2. 在 CampusKeep **「本地文件同步与云盘」** 中：
-   - **云盘上传方式** 选择 `通过 rclone 上传到 Google Drive 等远端`；
-   - **rclone 远端目标** 填写一个独立子目录，例如 `gdrive:CampusKeep-Library`；
-   - **rclone 路径** 留空即可（自动查找），如自定义路径可手动填写；
-   - 勾选 **「每次同步完成后自动上传到云盘」** → 点击 **「保存云盘设置」** → 点击 **「立即同步到云盘」**。
+### 方式二：电脑已装 Google Drive / OneDrive / Dropbox 桌面版
+如果你电脑原本就已经装了 Google Drive、OneDrive 或 Dropbox 桌面同步软件，CampusKeep 也会自动识别其目录并显示一键启用按钮；专业用户也可展开底部的 **「高级云盘设置」** 手动指定目录或自定义 `rclone` 远端。
 
 ---
 

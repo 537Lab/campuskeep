@@ -21,9 +21,9 @@ A free, open-source, local-first academic workspace for university students usin
    - Automatically downloads missing course files incrementally by default without re-downloading existing files.
 3. **Key Activity Digest & Optional AI Summaries**
    - Distills course announcements and assignment updates, with optional OpenAI-compatible models (or local Ollama / offline extraction) for structured summaries and translation.
-4. **One-Click Local Cloud Detection & External AI Connectors**
-   - Automatically detects installed **Google Drive, OneDrive, iCloud Drive, and Dropbox** desktop folders — one click enables continuous mirroring of course files plus AI-friendly indexes (`assistant_shared/GPT_START_HERE.md`, `FILE_INDEX.md`). Advanced `rclone` direct upload is also supported.
-   - Built-in quick launchers for **ChatGPT Connectors**, **Gemini Connected Apps (Google Workspace)**, **NotebookLM**, one-click local folder reveal for **WorkBuddy**, and one-click copy of ready-to-use study prompts.
+4. **One-Click Google / Microsoft Cloud Sign-In & External AI Connectors**
+   - **No desktop sync app or command line needed**: Click **"⚡ Sign in with Google"** (works with ChatGPT, Gemini, and NotebookLM) or **"⚡ Sign in with Microsoft (OneDrive)"** (works with ChatGPT), approve once in your browser, and CampusKeep uploads your course library and AI indexes (`assistant_shared/GPT_START_HERE.md`, `FILE_INDEX.md`) directly without duplicating local disk space. You can disable cloud sync in one click anytime.
+   - Built-in quick launchers for **ChatGPT Connectors**, **Gemini Connected Apps (Google Workspace)**, **NotebookLM**, one-click local folder reveal for **WorkBuddy** (no cloud needed), and one-click copy of ready-to-use study prompts.
 5. **Flexible Auto-Sync & Seamless Upgrades**
    - Defaults to the most practical schedule: **On Launch + Every 2 Hours** (customizable in Settings to 30 / 60 / 120 / 240 min, On Launch only, or Manual only).
    - Export zero-external-link offline semester archives (with verified course files and `.zip`) and standard `.ics` calendars for Apple Calendar, Outlook, or Google Calendar.
@@ -46,10 +46,10 @@ Open CampusKeep → **Settings → Configure Credentials**:
 
 ![Canvas Setup Modal](docs/assets/guide/01-canvas-setup.png)
 
-### Step 3: Enable Cloud Sync in One Click (10 Seconds)
-Open **Settings → Local File Sync & Cloud**. CampusKeep automatically scans for installed Google Drive, OneDrive, iCloud Drive, or Dropbox desktop folders — click `⚡ Enable` once to mirror all course files and AI indexes automatically. Then use the **External AI Assistants** panel right below to open ChatGPT, Gemini, NotebookLM, or reveal the local folder for WorkBuddy.
+### Step 3: Connect Google Drive / OneDrive in One Click (No Desktop Cloud App Needed)
+Open **Settings → Local File Sync & Cloud** and click **"⚡ Sign in with Google (ChatGPT / Gemini / NotebookLM)"** (or Microsoft OneDrive). Approve once in your browser — CampusKeep automatically creates a `CampusKeep` folder in your cloud drive and syncs all course files incrementally with zero command line and zero desktop sync client required (and can be disabled anytime in one click; for WorkBuddy or local AI, simply click **"Open Local Folder"** with no cloud needed).
 
-![One-Click Cloud Folder Detection](docs/assets/guide/03-cloud-oneclick.png)
+![One-Click Google Drive Sign-In](docs/assets/guide/03-cloud-oneclick.png)
 
 👉 **For complete step-by-step screenshots covering Canvas, Cloud Sync, ChatGPT, Gemini, WorkBuddy, NotebookLM, Prompts, and FAQ**, see **[docs/SETUP_GUIDE.en.md](docs/SETUP_GUIDE.en.md)**.
 

@@ -80,6 +80,13 @@
     invalid_sync_mode: '同步频率选项无效',
     automatic_consent_required: '开启自动同步需要你的确认',
     demo_external_capability_disabled: '演示模式不连接外部网络',
+    cloud_quick_connect_already_running: '正在等待云盘授权，请先在浏览器完成登录或点取消',
+    cloud_engine_checksum_mismatch: '云盘组件下载校验未通过，请重试',
+    cloud_engine_extract_failed: '云盘组件解压失败，请重试',
+    cloud_engine_unsupported_platform: '当前系统暂不支持一键下载云盘组件，请手动配置',
+    cloud_oauth_timeout: '等待浏览器登录超时，请重试',
+    cloud_oauth_failed: '云盘账号授权未完成，请重试或检查网络代理',
+    cloud_remote_init_failed: '已授权但创建云盘目录失败，请检查网络连接',
     missing_workbench_token: '本机服务尚未就绪，请重连后再试',
     ai_disabled: '请先在设置页启用 AI 总结',
     ai_invalid_model: '请先在设置页填写或选择模型名称',
@@ -736,10 +743,14 @@
   }
 
   function scheduleSyncPoll() {
+    const qcStatus = S?.cloud_sync?.quick_connect?.status;
     const busy = S?.desktop_sync?.status === 'running'
       || S?.file_sync?.status === 'running'
       || S?.file_download?.status === 'running'
-      || S?.cloud_sync?.status === 'running';
+      || S?.cloud_sync?.status === 'running'
+      || qcStatus === 'installing'
+      || qcStatus === 'authorizing'
+      || qcStatus === 'verifying';
     if (busy && !syncPollTimer) {
       syncPollTimer = setInterval(async () => {
         await refresh();
@@ -1527,7 +1538,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.5.0'}` },
+      contextBadge: { text: `v${appInfo.version || '6.6.0'}` },
       html: `
         <div class="settings-stack">
           <section class="section-card" id="ai-section">
@@ -1588,7 +1599,7 @@
 
           <section class="section-card" id="cloud-section">
             <div class="section-head">
-              <h2>本地文件同步与云盘（可选）</h2>
+              <h2>本地文件同步与云盘（对接 AI 必备）</h2>
               <span class="pill is-good">${availFiles}/${totalFiles} 本机已缓存</span>
             </div>
 
@@ -1601,71 +1612,105 @@
             </div>
 
             ${!S?.demo_semester ? (() => {
+              const qc = cs.quick_connect || {};
+              const qcBusy = qc.status === 'installing' || qc.status === 'authorizing' || qc.status === 'verifying';
+              const cloudEnabled = cCfg.type === 'folder' || cCfg.type === 'rclone';
+              const activeDesc = cCfg.type === 'rclone'
+                ? `已开启云盘直传：${cCfg.remote || '远端云盘'}`
+                : (cCfg.type === 'folder' ? `已开启本地云盘镜像：${cCfg.folder || ''}` : '');
               if (cloudDetectedFolders === null && !cloudDetectBusy) {
                 setTimeout(() => { loadDetectedCloudFolders(false); }, 0);
               }
               const list = Array.isArray(cloudDetectedFolders) ? cloudDetectedFolders : [];
               const curFolder = cCfg.type === 'folder' ? (cCfg.folder || '') : '';
               return `<div class="settings-stack" id="cloud-quick-detect-box">
+                ${cloudEnabled ? `
+                  <div class="notice-banner is-plan">
+                    <span>${E(activeDesc)}${cCfg.auto_upload !== false ? ' · 自动增量上传中' : ''}</span>
+                    <button type="button" class="btn btn-xs btn-soft" id="cloud-disable-btn" ${cloudSaveBusy ? 'disabled' : ''}>关闭云盘同步</button>
+                  </div>
+                ` : ''}
+
                 <div class="row-actions">
-                  <strong>一键自动配置本机云盘（推荐，零命令行）</strong>
-                  <button type="button" class="btn btn-xs btn-soft" id="cloud-rescan-btn" ${cloudDetectBusy ? 'disabled' : ''}>${cloudDetectBusy ? '扫描中…' : '重新扫描本机云盘'}</button>
+                  <strong>方式一：有账号即可一键直连云盘（最推荐 · 无需装桌面云盘客户端、零命令行）</strong>
                 </div>
+                <div class="row-actions">
+                  <button type="button" class="btn btn-primary" data-quick-oauth="google_drive" ${qcBusy || cloudSaveBusy ? 'disabled' : ''}>⚡ 一键登录 Google 账号（通吃 ChatGPT / Gemini / NotebookLM）</button>
+                  <button type="button" class="btn btn-soft" data-quick-oauth="onedrive" ${qcBusy || cloudSaveBusy ? 'disabled' : ''}>⚡ 一键登录微软账号（OneDrive · 支持 ChatGPT）</button>
+                </div>
+                <p class="meta">点一下会在浏览器打开官方登录授权页，只申请管理本软件新建的 <code>CampusKeep</code> 文件夹权限，不碰云盘原有私人文件，也不占电脑双倍硬盘空间。</p>
+
+                ${qcBusy || qc.status === 'failed' || qc.status === 'success' ? `
+                  <div class="notice-banner${qc.status === 'failed' ? ' is-warn' : ' is-plan'}">
+                    <span>${E(qc.message || '')}</span>
+                    ${qc.auth_url ? `<button type="button" class="btn btn-xs btn-soft" data-copy-auth-url="${E(qc.auth_url)}">复制授权链接</button>` : ''}
+                    ${qcBusy ? '<button type="button" class="btn btn-xs btn-soft" id="cloud-quick-cancel-btn">取消授权</button>' : ''}
+                  </div>
+                ` : ''}
+
                 ${list.length ? `
+                  <div class="row-actions">
+                    <strong>方式二：已检测到本机支持 AI 连接器的桌面云盘</strong>
+                    <button type="button" class="btn btn-xs btn-soft" id="cloud-rescan-btn" ${cloudDetectBusy ? 'disabled' : ''}>${cloudDetectBusy ? '扫描中…' : '重新扫描'}</button>
+                  </div>
                   <div class="chip-strip">
                     ${list.map((item) => {
                       const active = curFolder && curFolder === item.folder;
                       return `<button type="button" class="filter-chip${active ? ' selected' : ''}" data-quick-cloud-folder="${E(item.folder)}" data-quick-cloud-label="${E(item.label)}" ${cloudSaveBusy ? 'disabled' : ''}>${active ? '✓ 已启用：' : '⚡ 一键启用 '}${E(item.label)}</button>`;
                     }).join('')}
                   </div>
-                  <p class="meta">点击上方任一已识别云盘，将自动把课程文件持续镜像到该云盘下的 CampusKeep 文件夹（支持接入 ChatGPT / Gemini / NotebookLM）。</p>
-                ` : `
-                  <p class="meta">${cloudDetectBusy ? '正在扫描本机已安装的 Google Drive / OneDrive / iCloud Drive…' : '暂未检测到桌面版云盘客户端。推荐先安装 <a href="https://www.google.com/drive/download/" target="_blank" rel="noopener noreferrer">Google Drive 桌面版 ↗</a>（免费）并登录，再点「重新扫描本机云盘」即可一键启用，或在下方手动填写目录 / rclone。'}</p>
-                `}
+                ` : ''}
               </div>`;
             })() : ''}
 
-            <form id="cloud-settings-form" class="settings-stack">
-              <div class="form-grid-2">
-                <div class="field-group">
-                  <label for="cloud-type">云盘上传方式（可选）</label>
-                  <select id="cloud-type" name="type" class="field-input">
-                    <option value="disabled"${cCfg.type === 'disabled' ? ' selected' : ''}>仅保存在本机</option>
-                    <option value="folder"${cCfg.type === 'folder' ? ' selected' : ''}>镜像到本地云盘目录（Google Drive / OneDrive / iCloud）</option>
-                    <option value="rclone"${cCfg.type === 'rclone' ? ' selected' : ''}>通过 rclone 上传到 Google Drive 等远端</option>
-                  </select>
-                </div>
-                <div class="field-group">
-                  <label for="cloud-remote">rclone 远端目标（rclone 模式）</label>
-                  <input id="cloud-remote" name="remote" class="field-input" value="${E(cCfg.remote || '')}" placeholder="例如 gdrive:CampusKeep-Library">
-                </div>
-              </div>
+            ${cs.message || cs.last_result?.status ? `<div class="meta">${E(cs.message || `上次状态：${cs.last_result.status}${cs.last_result.at ? ' · ' + fmtFullDate(cs.last_result.at) : ''}`)}</div>` : ''}
 
-              <div class="form-grid-2">
-                <div class="field-group">
-                  <label for="cloud-folder">本地云盘目录路径（文件夹模式）</label>
-                  <input id="cloud-folder" name="folder" class="field-input" value="${E(cCfg.folder || '')}" placeholder="例如 ~/Library/CloudStorage/GoogleDrive-xxx/My Drive/CampusKeep">
+            <div class="row-actions">
+              <button type="button" id="cloud-sync-run-btn" class="btn btn-soft" ${cCfg.type === 'disabled' || cs.status === 'running' || S?.demo_semester ? 'disabled' : ''}>${cs.status === 'running' ? '正在上传…' : '立即同步到云盘'}</button>
+              ${cCfg.type !== 'disabled' && !S?.demo_semester ? `<button type="button" id="cloud-disable-btn-secondary" class="btn btn-soft" ${cloudSaveBusy ? 'disabled' : ''}>关闭云盘同步</button>` : ''}
+            </div>
+
+            <details class="settings-stack">
+              <summary class="meta">高级云盘设置（手动指定目录 / 自定义 rclone）</summary>
+              <form id="cloud-settings-form" class="settings-stack">
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="cloud-type">云盘上传方式</label>
+                    <select id="cloud-type" name="type" class="field-input">
+                      <option value="disabled"${cCfg.type === 'disabled' ? ' selected' : ''}>仅保存在本机（关闭云盘同步）</option>
+                      <option value="folder"${cCfg.type === 'folder' ? ' selected' : ''}>镜像到本地云盘目录（Google Drive / OneDrive / Dropbox）</option>
+                      <option value="rclone"${cCfg.type === 'rclone' ? ' selected' : ''}>通过 rclone 直传远端云盘</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label for="cloud-remote">rclone 远端目标（rclone 模式）</label>
+                    <input id="cloud-remote" name="remote" class="field-input" value="${E(cCfg.remote || '')}" placeholder="例如 campuskeep_gdrive:CampusKeep">
+                  </div>
                 </div>
-                <div class="field-group">
-                  <label for="cloud-rclone-bin">rclone 路径（留空自动查找）</label>
-                  <input id="cloud-rclone-bin" name="rclone_bin" class="field-input" value="${E(cCfg.rclone_bin || '')}" placeholder="/opt/homebrew/bin/rclone">
+
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="cloud-folder">本地云盘目录路径（文件夹模式）</label>
+                    <input id="cloud-folder" name="folder" class="field-input" value="${E(cCfg.folder || '')}" placeholder="例如 ~/Library/CloudStorage/GoogleDrive-xxx/My Drive/CampusKeep">
+                  </div>
+                  <div class="field-group">
+                    <label for="cloud-rclone-bin">rclone 路径（留空自动查找）</label>
+                    <input id="cloud-rclone-bin" name="rclone_bin" class="field-input" value="${E(cCfg.rclone_bin || '')}" placeholder="/opt/homebrew/bin/rclone">
+                  </div>
                 </div>
-              </div>
 
-              <div class="row-actions">
-                <label class="filter-chip${autoUpload ? ' selected' : ''}">
-                  <input type="checkbox" name="auto_upload" ${cCfg.auto_upload !== false ? 'checked' : ''} hidden>
-                  ${cCfg.auto_upload !== false ? '✓ ' : ''}每次同步完成后自动上传到云盘（已配置云盘时默认开启）
-                </label>
-              </div>
+                <div class="row-actions">
+                  <label class="filter-chip${autoUpload ? ' selected' : ''}">
+                    <input type="checkbox" name="auto_upload" ${cCfg.auto_upload !== false ? 'checked' : ''} hidden>
+                    ${cCfg.auto_upload !== false ? '✓ ' : ''}每次同步完成后自动上传到云盘（已配置云盘时默认开启）
+                  </label>
+                </div>
 
-              ${cs.message || cs.last_result?.status ? `<div class="meta">${E(cs.message || `上次状态：${cs.last_result.status}${cs.last_result.at ? ' · ' + fmtFullDate(cs.last_result.at) : ''}`)}</div>` : ''}
-
-              <div class="row-actions">
-                <button type="submit" class="btn btn-primary" ${cloudSaveBusy ? 'disabled' : ''}>保存云盘设置</button>
-                <button type="button" id="cloud-sync-run-btn" class="btn btn-soft" ${cCfg.type === 'disabled' || cs.status === 'running' || S?.demo_semester ? 'disabled' : ''}>${cs.status === 'running' ? '正在上传…' : '立即同步到云盘'}</button>
-              </div>
-            </form>
+                <div class="row-actions">
+                  <button type="submit" class="btn btn-primary" ${cloudSaveBusy ? 'disabled' : ''}>保存高级云盘设置</button>
+                </div>
+              </form>
+            </details>
           </section>
 
           <section class="section-card" id="ai-connectors-section">
@@ -1718,7 +1763,7 @@
           <section class="section-card">
             <div class="section-head">
               <h2>Canvas 自动同步与上传策略</h2>
-              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.5.0')}</span>
+              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.6.0')}</span>
             </div>
             ${!S?.demo_semester ? (() => {
               const mode = S?.auto_sync?.mode || 'manual';
@@ -2688,6 +2733,57 @@
         toast(humanError(err));
       } finally {
         aiTestBusy = false;
+        renderAll();
+      }
+      return;
+    }
+
+    const quickOauthBtn = el.closest('[data-quick-oauth]');
+    if (quickOauthBtn) {
+      const provider = quickOauthBtn.dataset.quickOauth;
+      try {
+        await api({ action: 'cloud_quick_connect_start', provider, consent: true });
+        await refresh();
+        toast('正在准备浏览器授权登录，请留意弹出的登录页…');
+      } catch (err) {
+        toast(humanError(err));
+      }
+      return;
+    }
+
+    if (el.closest('#cloud-quick-cancel-btn')) {
+      try {
+        await api({ action: 'cloud_quick_connect_cancel' });
+        await refresh();
+        toast('已取消云盘授权');
+      } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    const copyAuthBtn = el.closest('[data-copy-auth-url]');
+    if (copyAuthBtn) {
+      try {
+        await navigator.clipboard.writeText(copyAuthBtn.dataset.copyAuthUrl);
+        toast('已复制授权链接，请粘贴到浏览器地址栏打开完成登录');
+      } catch {
+        toast('复制失败');
+      }
+      return;
+    }
+
+    if (el.closest('#cloud-disable-btn,#cloud-disable-btn-secondary')) {
+      if (cloudSaveBusy) return;
+      cloudSaveBusy = true;
+      renderAll();
+      try {
+        await api({ action: 'cloud_sync_settings', type: 'disabled', auto_upload: false });
+        await confirmLocalMutation();
+        await refresh();
+        toast('已关闭云盘同步（课件仅保存在本机）');
+      } catch (err) {
+        toast(humanError(err));
+      } finally {
+        cloudSaveBusy = false;
         renderAll();
       }
       return;

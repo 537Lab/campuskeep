@@ -68,28 +68,31 @@ After signing in to your university Canvas:
 
 ---
 
-## Step 2: One-Click Cloud Drive Sync Setup (10s)
+## Step 2: Connect Google Drive / OneDrive in One Click (No Desktop Cloud App Needed)
 
-### Option A: Zero-Command-Line One-Click Setup (Recommended)
-If you have **Google Drive for Desktop**, **OneDrive**, **iCloud Drive**, or **Dropbox** installed, CampusKeep detects it automatically:
+> **Which cloud drives actually work with AI connectors?**
+> - **Google Drive (Best Overall)**: **ChatGPT ✅ · Gemini ✅ · NotebookLM ✅ · WorkBuddy ✅**
+> - **OneDrive (Microsoft / University)**: **ChatGPT ✅ · WorkBuddy ✅**
+> - **iCloud Drive**: **Not supported** by ChatGPT, Gemini, or NotebookLM connectors — excluded from one-click sync so it never wastes your iCloud storage.
+> - **No Cloud Needed**: Use **"Open Local Folder"** to connect directly with **WorkBuddy** or local desktop AI tools.
 
-1. *(Optional)* Install the free [Google Drive for Desktop ↗](https://www.google.com/drive/download/) (or OneDrive / iCloud Drive) and sign in;
-2. Open CampusKeep **Settings → Local File Sync & Cloud**:
+### Option 1: Direct Browser Sign-In with Your Google / Microsoft Account (Recommended for 95% of Students)
+If you already have a **Google account (Gmail)** or **Microsoft / University OneDrive account**, you **do not need Google Drive for Desktop, any command line, or double disk space**:
+
+1. Open CampusKeep **Settings → Local File Sync & Cloud**:
    - **①** Keep **"Auto-download missing course files locally"** enabled (incremental — never re-downloads existing files);
-   - **②** Under **One-Click Local Cloud Setup**, click the detected cloud button (e.g., `⚡ Enable Google Drive`, `⚡ Enable OneDrive`, or `⚡ Enable iCloud Drive`). If you just installed a cloud app, click **"Rescan Local Cloud Drives"**;
-   - **③** CampusKeep automatically mirrors your course files and AI indexes (`assistant_shared/`) into a `CampusKeep` folder inside your cloud drive and enables automatic upload after every sync.
+   - **②** Click **"⚡ Sign in with Google (ChatGPT / Gemini / NotebookLM)"** (or **"⚡ Sign in with Microsoft (OneDrive)"**);
+2. On first run, CampusKeep automatically downloads and SHA-256 verifies the official transfer engine (~18 MB, one-time only), then opens the official Google / Microsoft sign-in page in your browser;
+3. Sign in and click **Allow** (requests minimal `drive.file` permission for the `CampusKeep` folder it creates — never touches your existing personal cloud files);
+4. CampusKeep automatically creates `CampusKeep` in your cloud drive and begins incremental uploads of all course files and `assistant_shared/` AI indexes.
 
-![CampusKeep One-Click Cloud Sync](assets/guide/03-cloud-oneclick.png)
+![CampusKeep One-Click Google Drive Sign-In](assets/guide/03-cloud-oneclick.png)
 
-> **Non-Destructive Guarantee**: Cloud mirroring is strictly additive and never deletes existing personal files in your cloud drive.
+> **Disable Anytime**: Click **"Disable Cloud Sync"** at any time to switch back to local-only mode immediately.
+> **Non-Destructive Guarantee**: Cloud uploads are strictly additive and never delete any existing files in your cloud drive.
 
-### Option B: Advanced `rclone` Direct Upload (No Desktop Sync Client Required)
-1. Install `rclone` (`brew install rclone` on macOS or `winget install Rclone.Rclone` on Windows) and run `rclone config` once to authorize Google Drive (e.g., remote name `gdrive`);
-2. In CampusKeep **Settings → Local File Sync & Cloud**:
-   - Set **Upload Method** to `rclone`;
-   - Set **rclone Remote Target** to a dedicated folder such as `gdrive:CampusKeep-Library`;
-   - Leave **rclone Path** blank (auto-detected) or specify a custom binary path;
-   - Keep **Auto-upload after each sync** enabled → click **Save** → click **Sync to Cloud Now**.
+### Option 2: Already Have Google Drive / OneDrive / Dropbox Desktop Installed
+CampusKeep also automatically detects installed AI-compatible desktop sync folders (Google Drive / OneDrive / Dropbox). Power users can expand **Advanced Cloud Settings** below to configure a custom folder path or custom `rclone` remote.
 
 ---
 

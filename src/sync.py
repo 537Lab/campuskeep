@@ -813,6 +813,10 @@ class RcloneAdapter:
         stage=root/'cloud_export_v2'; stage.mkdir(exist_ok=True)
         FolderAdapter({'folder':str(stage),'mirror_all_files':True,'flatten_assets':True}).publish(root)
         source=stage/MIRROR_NAME
+        # 若远端目标子目录（如首次一键连接后的 CampusKeep）尚不存在，先幂等创建，避免 lsf 安全探测误报失败
+        if ':' in remote and remote.split(':', 1)[1].strip('/'):
+            try: run(['mkdir', remote], timeout=60)
+            except (OSError, subprocess.TimeoutExpired): pass
         try: assert_safe_remote_mirror(run,remote)
         except Failure as error:
             atomic(root/'CLOUD_RESULT.json',packed({'at':now(),'status':str(error)}))

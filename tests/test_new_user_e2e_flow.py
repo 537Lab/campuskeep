@@ -185,12 +185,50 @@ assert snap['config']['type'] == 'rclone'
 assert snap['config']['remote'] == 'gdrive:Study'
 assert snap['config']['auto_upload'] is True
 
-# 8. 验证 detect_cloud_folders 纯只读云盘探测动作正常返回安全路径结构
+# 8. 验证 detect_cloud_folders 纯只读云盘探测动作正常返回安全路径结构（且绝不推荐无法接 AI 的 iCloud Drive）
 detected = wb.action({'action': 'detect_cloud_folders'})
 assert detected['ok'] is True and isinstance(detected.get('folders'), list), detected
 for item in detected['folders']:
-    assert item.get('provider') in ('google_drive', 'onedrive', 'icloud', 'dropbox')
+    assert item.get('provider') in ('google_drive', 'onedrive', 'dropbox')
     assert item.get('folder', '').endswith('CampusKeep')
+
+# 9. 验证一键登录 Google 账号直传（cloud_quick_connect_start）与一键关闭云盘同步全流程
+managed_bin_dir = private / 'bin'
+managed_bin_dir.mkdir(mode=0o700, exist_ok=True)
+managed_rclone = managed_bin_dir / 'rclone'
+qc_log = private / 'tmp' / 'qc_calls.log'
+managed_rclone.write_text(
+    '#!/bin/sh\n'
+    'echo "$@" >> "' + str(qc_log) + '"\n'
+    'if [ "$3" = "config" ] && [ "$4" = "create" ]; then\n'
+    '  echo "NOTICE: Please go to the following link: http://127.0.0.1:53682/auth?state=test123"\n'
+    '  printf "[campuskeep_gdrive]\\ntype = drive\\n" > "$2"\n'
+    'fi\n'
+    'exit 0\n',
+    encoding='utf-8',
+)
+managed_rclone.chmod(0o700)
+qc_res = wb.action({'action': 'cloud_quick_connect_start', 'provider': 'google_drive', 'consent': True})
+assert qc_res['ok'] is True
+for _ in range(80):
+    qc = wb.overview()['cloud_sync']['quick_connect']
+    if qc['status'] in ('success', 'failed'):
+        break
+    time.sleep(0.1)
+assert qc['status'] == 'success', qc
+cur_cloud = wb.overview()['cloud_sync']
+assert cur_cloud['config']['type'] == 'rclone'
+assert cur_cloud['config']['remote'] == 'campuskeep_gdrive:CampusKeep'
+assert cur_cloud['config']['auto_upload'] is True
+assert (private / 'rclone.conf').is_file()
+qc_calls = qc_log.read_text(encoding='utf-8').splitlines()
+assert any('config create campuskeep_gdrive drive' in c for c in qc_calls), qc_calls
+assert any('mkdir campuskeep_gdrive:CampusKeep' in c for c in qc_calls), qc_calls
+
+# 10. 验证一键关闭云盘同步
+dis = wb.action({'action': 'cloud_sync_settings', 'type': 'disabled', 'auto_upload': False})
+assert dis['ok'] is True
+assert dis['cloud_sync']['config']['type'] == 'disabled'
 
 print('NEW_USER_E2E_ALL_PASS')
 """ % (str(REPO / "src"),)
