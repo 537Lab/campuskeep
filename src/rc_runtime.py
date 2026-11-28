@@ -18,7 +18,51 @@ from contextlib import contextmanager
 _launch = threading.local()
 _network = threading.local()
 _legacy_read = threading.local()
+_cloud_write = threading.local()
 DEMO = False
+
+
+def _safe_cloud_folder(folder_value):
+    """校验用户显式配置的本地云盘镜像目录，拒绝系统目录或用户家目录根路径。"""
+    if not isinstance(folder_value, str) or not folder_value.strip():
+        raise ValueError("cloud_folder_unavailable")
+    raw = Path(folder_value.strip()).expanduser()
+    if raw.is_symlink():
+        raise ValueError("cloud_folder_unavailable")
+    resolved = raw.resolve()
+    home = Path.home().resolve()
+    forbidden = {
+        Path("/").resolve(),
+        home,
+        Path("/System"),
+        Path("/Library"),
+        Path("/Applications"),
+        Path("/usr"),
+        Path("/bin"),
+        Path("/sbin"),
+        Path("/etc"),
+        Path("/var"),
+        Path("/private/etc"),
+        Path("/Users"),
+    }
+    if resolved in forbidden or len(resolved.parts) < 3:
+        raise ValueError("cloud_folder_unavailable")
+    # 目标目录不存在时，仅当其直接父目录已存在且安全才允许后续自动创建该末级子目录
+    if not resolved.exists() and not resolved.parent.is_dir():
+        raise ValueError("cloud_folder_unavailable")
+    if resolved.exists() and not resolved.is_dir():
+        raise ValueError("cloud_folder_unavailable")
+    return resolved
+
+
+def _cloud_write_allowed(target_path):
+    allowed = getattr(_cloud_write, "root", None)
+    if allowed is None:
+        return False
+    try:
+        return Path(target_path).resolve().is_relative_to(allowed)
+    except OSError:
+        return False
 
 
 @contextmanager
@@ -236,7 +280,7 @@ def activate():
             if not target.is_absolute():
                 base = Path(fcntl.fcntl(dir_fd, 50, bytes(1024)).split(b'\0')[0].decode()) if dir_fd is not None else private
                 target = base/target
-            if not target.resolve().is_relative_to(private):
+            if not target.resolve().is_relative_to(private) and not _cloud_write_allowed(target):
                 raise PermissionError('rc_write_isolation')
         return original_open(path, flags, mode, dir_fd=dir_fd)
     os.open = guarded_open
@@ -262,7 +306,7 @@ def activate():
             writing = isinstance(mode, str) and any(c in mode for c in 'wax+') or isinstance(flags, int) and flags & (os.O_WRONLY|os.O_RDWR|os.O_CREAT)
             if ('/Library/Application Support/' in str(path) or 'CityU-Study' in str(path)) and not (channel and path.resolve().is_relative_to(private)) and not (not writing and legacy_read_allowed(path)):
                 raise PermissionError('rc_formal_data_disabled')
-            if writing and not path.resolve().is_relative_to(private):
+            if writing and not path.resolve().is_relative_to(private) and not _cloud_write_allowed(path):
                 raise PermissionError('rc_write_isolation')
     sys.addaudithook(audit)
     import settings
@@ -298,11 +342,17 @@ def configure(wb):
         with wb.lock:
             saved = wb.store.setting('cloud_sync_config', None)
         if isinstance(saved, dict) and saved.get('type') in ('disabled', 'folder', 'rclone'):
-            return saved
-        cfg_cloud = desktop.config.get('cloud_adapter') if isinstance(desktop.config, dict) else None
-        if isinstance(cfg_cloud, dict) and cfg_cloud.get('type') in ('disabled', 'folder', 'rclone'):
-            return cfg_cloud
-        return {'type': 'disabled'}
+            cfg = dict(saved)
+        else:
+            cfg_cloud = desktop.config.get('cloud_adapter') if isinstance(desktop.config, dict) else None
+            if isinstance(cfg_cloud, dict) and cfg_cloud.get('type') in ('disabled', 'folder', 'rclone'):
+                cfg = dict(cfg_cloud)
+            else:
+                cfg = {'type': 'disabled'}
+        # 兼容平滑继承：只要启用了 folder 或 rclone 且用户未显式关闭，默认同步后自动上传云盘
+        if 'auto_upload' not in cfg:
+            cfg['auto_upload'] = cfg.get('type') in ('folder', 'rclone')
+        return cfg
 
     def cloud_snapshot():
         cfg = cloud_config()
@@ -313,9 +363,11 @@ def configure(wb):
                 last_result = json.loads(res_path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             last_result = {}
-        safe_cfg = {k: cfg.get(k) for k in ('type', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile') if cfg.get(k) is not None}
+        safe_cfg = {k: cfg.get(k) for k in ('type', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile', 'auto_upload') if cfg.get(k) is not None}
         if 'type' not in safe_cfg:
             safe_cfg['type'] = 'disabled'
+        if 'auto_upload' not in safe_cfg:
+            safe_cfg['auto_upload'] = safe_cfg['type'] in ('folder', 'rclone')
         return dict(cloud_runtime, config=safe_cfg, last_result=last_result)
 
     def start_cloud_sync(body):
@@ -324,8 +376,11 @@ def configure(wb):
         cfg = cloud_config()
         if cfg.get('type') not in ('folder', 'rclone'):
             raise ValueError('cloud_sync_disabled')
-        if cfg.get('type') == 'folder' and not cfg.get('folder'):
-            raise ValueError('cloud_folder_unavailable')
+        cloud_folder_root = None
+        if cfg.get('type') == 'folder':
+            if not cfg.get('folder'):
+                raise ValueError('cloud_folder_unavailable')
+            cloud_folder_root = _safe_cloud_folder(cfg['folder'])
         if cfg.get('type') == 'rclone' and not cfg.get('remote'):
             raise ValueError('cloud_remote_missing')
         with cloud_guard:
@@ -339,6 +394,10 @@ def configure(wb):
             orig_load = settings_mod.load_config
             rclone_bin = None
             try:
+                if cfg.get('type') == 'folder' and cloud_folder_root is not None:
+                    _cloud_write.root = cloud_folder_root
+                    if not cloud_folder_root.exists():
+                        cloud_folder_root.mkdir(parents=False, exist_ok=True)
                 if cfg.get('type') == 'rclone':
                     settings_mod.load_config = lambda: dict(orig_load(), cloud_adapter=cfg)
                     rclone_bin = bridge_runtime._binary()
@@ -349,17 +408,88 @@ def configure(wb):
                 with cloud_guard:
                     cloud_runtime.update(
                         status='success',
-                        message='云盘同步与校验已完成。' if outcome == 'remote_check_passed' else '已导出到本地云盘目录。',
+                        message='云盘同步与校验已完成。' if outcome == 'remote_check_passed' else '已镜像到本地云盘目录。',
                         finished_at=int(time.time()),
                     )
             except Exception as err:
                 with cloud_guard:
                     cloud_runtime.update(status='failed', message=str(err) or 'cloud_sync_failed', finished_at=int(time.time()))
             finally:
+                _cloud_write.root = None
                 _launch.cloud_rclone_bin = None
                 settings_mod.load_config = orig_load
         threading.Thread(target=worker, daemon=True).start()
         return {'ok': True, 'cloud_sync': cloud_snapshot()}
+
+    # 后台自动流水线：无论由「打开自动同步 / 定时同步」还是手动触发，
+    # 作业同步成功后自动推进：官方多级目录更新 -> 本地增量下载缺失课件 -> 云盘自动镜像/上传
+    pipeline_guard = threading.Lock()
+    pipeline_seen = {
+        'desktop': desktop.state().get('finished_at') if desktop.state().get('status') == 'success' else None,
+        'files': files.state().get('finished_at') if files.state().get('status') == 'success' else None,
+        'download': download.state().get('finished_at') if download.state().get('status') == 'success' else None,
+    }
+
+    def auto_download_enabled():
+        with wb.lock:
+            prefs = wb.store.setting('rc4_preferences', {})
+        # 平滑默认：未显式关闭时默认开启自动下载缺失课件到本地（已有文件不重复下载）
+        return prefs.get('auto_download_files', True) is not False
+
+    def trigger_cloud_if_enabled():
+        cfg = cloud_config()
+        if cfg.get('type') in ('folder', 'rclone') and cfg.get('auto_upload', True) is True:
+            try:
+                start_cloud_sync({'consent': True})
+            except ValueError:
+                pass
+
+    def advance_sync_pipeline():
+        if DEMO:
+            return
+        with pipeline_guard:
+            ds = desktop.state()
+            fs = files.state()
+            fd = download.state()
+            if any(x.get('status') == 'running' for x in (ds, fs, fd)) or cloud_runtime.get('status') == 'running':
+                return
+            ds_done = ds.get('finished_at') if ds.get('status') == 'success' else None
+            if ds_done and ds_done != pipeline_seen['desktop']:
+                pipeline_seen['desktop'] = ds_done
+                scope_ids = [int(c) for c in (ds.get('course_scope') or []) if str(c).isdigit()]
+                if scope_ids:
+                    try:
+                        files.start({'consent': True, 'courses': scope_ids})
+                        return
+                    except Exception:
+                        pass
+            fs_done = fs.get('finished_at') if fs.get('status') == 'success' else None
+            if fs_done and fs_done != pipeline_seen['files']:
+                pipeline_seen['files'] = fs_done
+                if auto_download_enabled():
+                    try:
+                        res = download.start_batch({'consent': True})
+                        if isinstance(res, dict) and res.get('status') == 'available':
+                            trigger_cloud_if_enabled()
+                        return
+                    except Exception:
+                        pass
+                trigger_cloud_if_enabled()
+                return
+            fd_done = fd.get('finished_at') if fd.get('status') == 'success' else None
+            if fd_done and fd_done != pipeline_seen['download']:
+                pipeline_seen['download'] = fd_done
+                trigger_cloud_if_enabled()
+
+    original_pulse = daily.pulse
+    def chained_pulse(launch=False):
+        res = original_pulse(launch)
+        try:
+            advance_sync_pipeline()
+        except Exception:
+            pass
+        return res
+    daily.pulse = chained_pulse
 
     def desktop_state():
         return dict(desktop.state(), connection=connection_snapshot(wb, desktop.config))
@@ -503,7 +633,7 @@ def configure(wb):
             ctype = body.get('type')
             if ctype not in ('disabled', 'folder', 'rclone'):
                 raise ValueError('unsupported_cloud_adapter')
-            allowed = {'action', 'type', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile'}
+            allowed = {'action', 'type', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile', 'auto_upload'}
             if set(body) - allowed:
                 raise ValueError('invalid_preferences')
             cfg = {'type': ctype}
@@ -513,6 +643,12 @@ def configure(wb):
                     cfg[k] = v.strip()
             if isinstance(body.get('encrypted_config'), bool):
                 cfg['encrypted_config'] = body['encrypted_config']
+            if isinstance(body.get('auto_upload'), bool):
+                cfg['auto_upload'] = body['auto_upload']
+            else:
+                cfg['auto_upload'] = ctype in ('folder', 'rclone')
+            if ctype == 'folder':
+                _safe_cloud_folder(cfg.get('folder'))
             with wb.lock:
                 wb.store.set_setting('cloud_sync_config', cfg)
             return {'ok': True, 'cloud_sync': cloud_snapshot()}

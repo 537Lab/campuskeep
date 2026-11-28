@@ -10,8 +10,11 @@ def setup(wb, desktop, body):
     from urllib.parse import urlsplit
     import json, re
     from sync import atomic, packed
-    if (not configured_channel() or set(body) != {'action','origin','confirm'}
-            or body.get('action') != 'setup_canvas' or body.get('confirm') is not True):
+    allowed_keys = {'action', 'origin', 'confirm'}
+    alt_keys = {'action', 'origin', 'consent'}
+    approved = body.get('confirm') is True or body.get('consent') is True
+    if (not configured_channel() or set(body) not in (allowed_keys, alt_keys)
+            or body.get('action') != 'setup_canvas' or not approved):
         raise ValueError('canvas_setup_consent_required')
     origin = body.get('origin')
     if not isinstance(origin, str) or not origin or len(origin) > 2048 or re.search(r'[\s\x00-\x1f\x7f]', origin):

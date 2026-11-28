@@ -732,6 +732,8 @@ class FolderAdapter:
         target=self.cfg.get('folder')
         if not target: return 'unconfigured'
         dest=Path(target).expanduser()
+        if not dest.exists() and dest.parent.is_dir():
+            dest.mkdir(parents=False, exist_ok=True)
         if not dest.is_dir(): raise Failure('cloud_folder_unavailable')
         mirror=dest/MIRROR_NAME
         try: assert_safe_local_mirror(mirror)

@@ -747,16 +747,28 @@
       clearInterval(syncPollTimer);
       syncPollTimer = null;
       if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
-      // 串联全量同步：作业同步完自动更新官方目录，目录更新完若开启了自动下载则下载新增缺失课件
+      // 串联全量同步：作业同步完自动更新官方目录 -> 自动下载新增缺失课件 -> 若启用云盘自动上传则同步到云盘
+      const autoDlOn = S?.workspace_preferences?.auto_download_files !== false;
+      const cloudCfg = S?.cloud_sync?.config || { type: 'disabled' };
+      const autoCloudOn = cloudCfg.type !== 'disabled' && cloudCfg.auto_upload !== false;
       if (syncChainNext === 'files' && S?.desktop_sync?.status === 'success') {
-        syncChainNext = S?.workspace_preferences?.auto_download_files ? 'download' : null;
+        syncChainNext = autoDlOn ? 'download' : (autoCloudOn ? 'cloud' : null);
         const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
         if (selected.length) {
           api({ action: 'sync_files', consent: true, courses: selected }).then(() => refresh()).catch(() => { syncChainNext = null; });
         }
       } else if (syncChainNext === 'download' && S?.file_sync?.status === 'success') {
+        syncChainNext = autoCloudOn ? 'cloud' : null;
+        api({ action: 'download_course_files', consent: true }).then((res) => {
+          if (res?.status === 'available' && autoCloudOn) {
+            syncChainNext = null;
+            return api({ action: 'cloud_sync_run', consent: true }).then(() => refresh());
+          }
+          return refresh();
+        }).catch(() => { syncChainNext = null; });
+      } else if (syncChainNext === 'cloud' && (S?.file_download?.status === 'success' || S?.file_sync?.status === 'success')) {
         syncChainNext = null;
-        api({ action: 'download_course_files', consent: true }).then(() => refresh()).catch(() => {});
+        api({ action: 'cloud_sync_run', consent: true }).then(() => refresh()).catch(() => {});
       } else {
         syncChainNext = null;
       }
@@ -1504,15 +1516,16 @@
     const appInfo = S?.application || {};
     const ai = S?.ai_settings || { enabled: false, provider: 'compatible', base_url: 'https://api.openai.com/v1', model: '' };
     const conn = ai.connection || {};
-    const cs = S?.cloud_sync || { status: 'idle', config: { type: 'disabled' }, last_result: {} };
-    const cCfg = cs.config || { type: 'disabled' };
-    const autoDl = Boolean(S?.workspace_preferences?.auto_download_files);
+    const cs = S?.cloud_sync || { status: 'idle', config: { type: 'disabled', auto_upload: false }, last_result: {} };
+    const cCfg = cs.config || { type: 'disabled', auto_upload: false };
+    const autoDl = S?.workspace_preferences?.auto_download_files !== false;
+    const autoUpload = cCfg.type !== 'disabled' && cCfg.auto_upload !== false;
     const availFiles = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
     const totalFiles = fileEntries().length;
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.4.7'}` },
+      contextBadge: { text: `v${appInfo.version || '6.4.8'}` },
       html: `
         <div class="settings-stack">
           <section class="section-card" id="ai-section">
@@ -1612,6 +1625,13 @@
                 </div>
               </div>
 
+              <div class="row-actions">
+                <label class="filter-chip${autoUpload ? ' selected' : ''}">
+                  <input type="checkbox" name="auto_upload" ${cCfg.auto_upload !== false ? 'checked' : ''} hidden>
+                  ${cCfg.auto_upload !== false ? '✓ ' : ''}每次同步完成后自动上传到云盘（已配置云盘时默认开启）
+                </label>
+              </div>
+
               ${cs.message || cs.last_result?.status ? `<div class="meta">${E(cs.message || `上次状态：${cs.last_result.status}${cs.last_result.at ? ' · ' + fmtFullDate(cs.last_result.at) : ''}`)}</div>` : ''}
 
               <div class="row-actions">
@@ -1655,16 +1675,22 @@
 
           <section class="section-card">
             <div class="section-head">
-              <h2>Canvas 同步</h2>
-              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.7')}</span>
+              <h2>Canvas 自动同步与上传策略</h2>
+              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.8')}</span>
             </div>
             ${!S?.demo_semester ? (() => {
               const mode = S?.auto_sync?.mode || 'manual';
+              const iv = Number(S?.auto_sync?.interval || 120);
+              const isPer = (m) => mode === 'periodic' && iv === m;
               return `<div class="chip-strip">
-                <button type="button" class="filter-chip${mode === 'launch' ? ' selected' : ''}" data-set-auto-sync="launch">${mode === 'launch' ? '✓ ' : ''}每次打开自动同步</button>
-                <button type="button" class="filter-chip${mode === 'periodic' ? ' selected' : ''}" data-set-auto-sync="periodic">${mode === 'periodic' ? '✓ ' : ''}每 60 分钟自动同步</button>
-                <button type="button" class="filter-chip${mode === 'manual' ? ' selected' : ''}" data-set-auto-sync="manual">${mode === 'manual' ? '✓ ' : ''}仅手动同步</button>
-              </div>`;
+                <button type="button" class="filter-chip${isPer(120) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="120">${isPer(120) ? '✓ ' : ''}打开 + 每 2 小时定时（推荐）</button>
+                <button type="button" class="filter-chip${isPer(60) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="60">${isPer(60) ? '✓ ' : ''}打开 + 每 60 分钟定时</button>
+                <button type="button" class="filter-chip${isPer(30) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="30">${isPer(30) ? '✓ ' : ''}打开 + 每 30 分钟定时</button>
+                <button type="button" class="filter-chip${isPer(240) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="240">${isPer(240) ? '✓ ' : ''}打开 + 每 4 小时定时</button>
+                <button type="button" class="filter-chip${mode === 'launch' ? ' selected' : ''}" data-set-auto-sync="launch" data-sync-interval="120">${mode === 'launch' ? '✓ ' : ''}仅每次打开自动同步</button>
+                <button type="button" class="filter-chip${mode === 'manual' ? ' selected' : ''}" data-set-auto-sync="manual" data-sync-interval="120">${mode === 'manual' ? '✓ ' : ''}仅手动同步</button>
+              </div>
+              <p class="meta">触发同步后将依次执行：拉取作业与公告 → 更新官方课件目录 → 自动增量下载缺失课件 → 若已配置云盘则自动上传。</p>`;
             })() : ''}
             <div class="row-actions">
               <button type="button" class="btn btn-primary" id="quick-full-sync-btn" ${S?.demo_semester ? 'disabled' : ''}>立即同步最新</button>
@@ -2465,10 +2491,11 @@
       return;
     }
 
-    // 配置自动同步（每次打开自动同步 / 每 60 分钟 / 仅手动）
+    // 配置自动同步（打开+定时 30/60/120/240 分钟 / 仅打开自动同步 / 仅手动）
     const autoSyncBtn = el.closest('[data-set-auto-sync],#enable-launch-sync-btn');
     if (autoSyncBtn) {
-      const mode = autoSyncBtn.dataset.setAutoSync || 'launch';
+      const mode = autoSyncBtn.dataset.setAutoSync || 'periodic';
+      const interval = Number(autoSyncBtn.dataset.syncInterval || 120);
       const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
       if (mode !== 'manual' && !selected.length) { toast('请先勾选至少一门课程'); return; }
       try {
@@ -2476,12 +2503,16 @@
           action: 'configure_auto_sync',
           mode,
           courses: mode === 'manual' ? [] : selected,
-          interval: 60,
+          interval,
           consent: mode !== 'manual',
+          recovery_consent: mode !== 'manual',
         });
         await confirmLocalMutation();
         await refresh();
-        toast(mode === 'launch' ? '已开启：每次打开应用自动同步最新状态' : (mode === 'periodic' ? '已开启：每 60 分钟自动同步' : '已切换为仅手动同步'));
+        const label = mode === 'manual'
+          ? '已切换为仅手动同步'
+          : (mode === 'launch' ? '已开启：每次打开自动同步与上传' : `已开启：打开 + 每 ${interval} 分钟自动同步与上传`);
+        toast(label);
       } catch (err) { toast(humanError(err)); }
       return;
     }
@@ -2786,11 +2817,19 @@
       e.preventDefault();
       const ids = [...f.querySelectorAll('input[name="selected_course"]:checked')].map((i) => Number(i.value)).filter(Boolean);
       try {
+        const wasManual = (S?.auto_sync?.mode || 'manual') === 'manual' && !(S?.desktop_sync?.course_scope || []).length;
         await api({ action: 'select_courses', courses: ids });
+        if (wasManual && ids.length) {
+          // 新用户首次选课：自动启用最合理的默认策略（打开 + 每 2 小时自动同步，并默认增量下载本地课件）
+          await api({ action: 'configure_auto_sync', mode: 'periodic', courses: ids, interval: 120, consent: true, recovery_consent: true }).catch(() => {});
+          await api({ action: 'workspace_preferences', auto_download_files: true, welcome_dismissed: true }).catch(() => {});
+          syncChainNext = 'files';
+          await api({ action: 'manual_sync', mode: 'live', consent: true, courses: ids }).catch(() => { syncChainNext = null; });
+        }
         closeModal();
         await confirmLocalMutation();
         await refresh();
-        toast('课程范围已更新');
+        toast(wasManual && ids.length ? '已保存课程并开启默认自动同步（打开 + 每 2 小时）' : '课程范围已更新');
       } catch (err) { toast(humanError(err)); }
       return;
     }
@@ -2801,7 +2840,7 @@
       const token = f.elements.token.value.trim();
       try {
         if (origin && !f.elements.origin.readOnly) {
-          await api({ action: 'setup_canvas', origin, consent: true });
+          await api({ action: 'setup_canvas', origin, confirm: true });
         }
         if (token) {
           await api({ action: 'canvas_credential', token });
@@ -2809,7 +2848,10 @@
         closeModal();
         await confirmLocalMutation();
         await refresh();
-        toast('Canvas 连接配置已保存');
+        toast('Canvas 连接已保存，正在获取课程列表…');
+        if (!(S?.desktop_sync?.course_scope || []).length) {
+          api({ action: 'discover_courses', consent: true }).then(() => refresh()).catch(() => {});
+        }
       } catch (err) { toast(humanError(err)); }
       return;
     }
@@ -2852,6 +2894,7 @@
           remote: f.elements.remote.value.trim(),
           folder: f.elements.folder.value.trim(),
           rclone_bin: f.elements.rclone_bin.value.trim(),
+          auto_upload: Boolean(f.elements.auto_upload?.checked),
         });
         await confirmLocalMutation();
         await refresh();
