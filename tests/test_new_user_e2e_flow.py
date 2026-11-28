@@ -142,6 +142,42 @@ try:
 except PermissionError as err:
     assert 'rc_write_isolation' in str(err), err
 
+# 6b. 测试自定义 rclone_bin 路径在真实 rc_runtime 沙箱下完整执行 lsf -> copy -> check -> copyto 并写入进度与结果
+fake_rclone = private / 'tmp' / 'custom-rclone-wrapper'
+rclone_log = private / 'tmp' / 'rclone_calls.log'
+fake_rclone.write_text(
+    '#!/bin/sh\n'
+    'echo "$@" >> "' + str(rclone_log) + '"\n'
+    'if [ "$1" = "copy" ] || [ "$1" = "check" ]; then\n'
+    '  echo \'{"stats":{"bytes":128,"transfers":1,"checks":1,"errors":0}}\' >&2\n'
+    'fi\n'
+    'exit 0\n',
+    encoding='utf-8',
+)
+fake_rclone.chmod(0o700)
+saved_rc = wb.action({
+    'action': 'cloud_sync_settings',
+    'type': 'rclone',
+    'remote': 'mock:CampusKeep-Lib',
+    'rclone_bin': str(fake_rclone),
+    'auto_upload': True,
+})
+assert saved_rc['ok'] is True
+wb.action({'action': 'cloud_sync_run', 'consent': True})
+for _ in range(80):
+    cs = wb.overview()['cloud_sync']
+    if cs['status'] in ('success', 'failed'):
+        break
+    time.sleep(0.1)
+assert cs['status'] == 'success', cs
+calls = rclone_log.read_text(encoding='utf-8').splitlines()
+assert any(c.startswith('lsf ') for c in calls), calls
+assert any(c.startswith('copy ') for c in calls), calls
+assert any(c.startswith('check ') for c in calls), calls
+assert any(c.startswith('copyto ') for c in calls), calls
+assert (data / 'CLOUD_PROGRESS.json').is_file()
+assert json.loads((data / 'CLOUD_RESULT.json').read_text(encoding='utf-8'))['status'] == 'remote_check_passed'
+
 # 7. 验证老配置升级继承：移除 auto_upload 后仍默认继承 True，保留已有 remote/folder
 wb.store.set_setting('cloud_sync_config', {'type': 'rclone', 'remote': 'gdrive:Study'})
 snap = wb.overview()['cloud_sync']

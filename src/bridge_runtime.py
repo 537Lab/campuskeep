@@ -8,12 +8,17 @@ from pathlib import Path
 from urllib.request import getproxies
 
 from power_state import Deferred, ensure_awake
-from settings import data_root, load_config
+import settings
 
 
 def _binary():
-    configured = load_config().get("cloud_adapter", {}).get("rclone_bin")
-    candidates = [configured, shutil.which("rclone"), "/opt/homebrew/bin/rclone", "/usr/local/bin/rclone"]
+    configured = settings.load_config().get("cloud_adapter", {}).get("rclone_bin")
+    candidates = [
+        str(settings.expand_user_path(configured)) if isinstance(configured, str) and configured.strip() else None,
+        shutil.which("rclone"),
+        "/opt/homebrew/bin/rclone",
+        "/usr/local/bin/rclone",
+    ]
     for candidate in candidates:
         if candidate and Path(candidate).is_file():
             return str(candidate)
@@ -22,10 +27,10 @@ def _binary():
 
 def _environment():
     env = os.environ.copy()
-    cloud = load_config().get("cloud_adapter", {})
+    cloud = settings.load_config().get("cloud_adapter", {})
     config_file = cloud.get("rclone_config")
     if config_file:
-        env["RCLONE_CONFIG"] = str(Path(config_file).expanduser())
+        env["RCLONE_CONFIG"] = str(settings.expand_user_path(config_file))
     if cloud.get("encrypted_config"):
         helper = Path(__file__).with_name("rclone_password.py")
         env["RCLONE_PASSWORD_COMMAND"] = '/usr/bin/python3 "' + str(helper) + '"'
@@ -47,7 +52,7 @@ def _progress(stderr, operation):
         if isinstance(item, dict) and isinstance(item.get("stats"), dict):
             stats = {k: v for k, v in item["stats"].items() if k in allowed and (v is None or isinstance(v, (int, float, bool)))}
     if stats:
-        target = data_root() / "CLOUD_PROGRESS.json"
+        target = settings.data_root() / "CLOUD_PROGRESS.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".tmp")
         tmp.write_text(json.dumps({"unix_time": time.time(), "operation": operation, "stats": stats}), encoding="utf-8")

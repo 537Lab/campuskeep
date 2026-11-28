@@ -108,7 +108,7 @@ def check_launch(executable, argv):
     capability = getattr(_launch, "capability", None)
     if getattr(_launch, "cloud_rclone_bin", None):
         allowed_bin = str(Path(_launch.cloud_rclone_bin).resolve())
-        if str(Path(executable).resolve()) == allowed_bin and isinstance(argv, (list, tuple)) and argv and str(Path(argv[0]).resolve()) == allowed_bin:
+        if executable and str(Path(executable).resolve()) == allowed_bin and isinstance(argv, (list, tuple)) and argv and str(Path(argv[0]).resolve()) == allowed_bin:
             return
     if not capability or executable != "/usr/bin/open" or tuple(argv) != capability[0]:
         raise PermissionError("rc_process_disabled")
@@ -399,7 +399,15 @@ def configure(wb):
                     if not cloud_folder_root.exists():
                         cloud_folder_root.mkdir(parents=False, exist_ok=True)
                 if cfg.get('type') == 'rclone':
-                    settings_mod.load_config = lambda: dict(orig_load(), cloud_adapter=cfg)
+                    def _cloud_load_config():
+                        try:
+                            base_cfg = dict(orig_load())
+                        except Exception:
+                            base_cfg = {}
+                        base_cfg['data_root'] = str(wb.root)
+                        base_cfg['cloud_adapter'] = cfg
+                        return base_cfg
+                    settings_mod.load_config = _cloud_load_config
                     rclone_bin = bridge_runtime._binary()
                     _launch.cloud_rclone_bin = rclone_bin
                 with manual_network():
