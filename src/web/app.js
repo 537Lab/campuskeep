@@ -231,11 +231,24 @@
 
   function classifyTask(t) {
     const c = t.canvas_status || {};
-    const st = String(c.state || '').toLowerCase();
+    const raw = c.raw || {};
+    const rawState = String(raw.workflow_state || '').toLowerCase();
+    // 当顶层 state 因跨通道同步被保守标为 unknown 时，直接读取 Canvas 官方原始 submission 字段
+    const st = (c.state && c.state !== 'unknown') ? String(c.state).toLowerCase() : rawState;
     const isManual = t.kind === 'manual';
-    const isSubmitted = !isManual && (['submitted', 'graded', 'excused'].includes(st) || t.task_view?.received === true) && !c.needs_resubmission;
+    const needsResub = Boolean(c.needs_resubmission || raw.redo_request === true);
+    const hasSubmitted = Boolean(
+      ['submitted', 'graded', 'excused'].includes(st)
+      || raw.submitted_at
+      || (typeof raw.attempt === 'number' && raw.attempt > 0)
+      || raw.excused === true
+      || t.task_view?.received === true
+    );
+    const isSubmitted = !isManual && hasSubmitted && !needsResub;
     const isDismissed = t.status === 'done' || t.status === 'archived';
     const optional = !isManual && isOptionalTask(t);
+    const subTypes = c.submission_types || t.work_entry?.submission?.submission_types || [];
+    const isNonCanvasSubmit = !isManual && subTypes.length > 0 && subTypes.every((x) => ['none', 'not_graded', 'on_paper', 'external_tool'].includes(x));
     const dueMs = ts(rawDueOf(t));
     const now = Date.now();
     const isOverdue = dueMs !== null && dueMs < now;
@@ -247,29 +260,30 @@
         isSubmitted: true,
         isOverdue: false,
         isDismissed,
-        pillText: st === 'graded' ? '已评分' : (st === 'excused' ? '已免交' : '已提交'),
+        pillText: st === 'graded' ? '已评分' : ((st === 'excused' || raw.excused === true) ? '已免交' : '已提交'),
         pillCls: 'is-good',
       };
     }
-    if (isDismissed || (optional && isOverdue)) {
+    if (isDismissed || (optional && isOverdue) || (isNonCanvasSubmit && isOverdue)) {
       return {
         bucket: 'handled',
         dueMs,
         isSubmitted: false,
         isOverdue,
         isDismissed: true,
-        pillText: optional && isOverdue ? '可选 · 已截止' : (t.status === 'archived' ? '已归档' : '已处理'),
-        pillCls: optional && isOverdue ? '' : 'is-good',
+        pillText: optional && isOverdue ? '可选 · 已截止' : (isNonCanvasSubmit && isOverdue ? '外部/线下提交' : (t.status === 'archived' ? '已归档' : '已处理')),
+        pillCls: (optional || isNonCanvasSubmit) && isOverdue ? '' : 'is-good',
       };
     }
     if (isOverdue) {
+      const isGroup = Boolean(c.group_assignment || t.work_entry?.submission?.group_category_id);
       return {
         bucket: 'overdue',
         dueMs,
         isSubmitted: false,
         isOverdue: true,
         isDismissed: false,
-        pillText: c.needs_resubmission ? '需重交 · 已过期' : '已过期未交',
+        pillText: needsResub ? '需重交 · 已过期' : (isGroup ? '小组作业 · 未见个人回执' : '已过期未交'),
         pillCls: 'is-danger',
       };
     }
@@ -279,7 +293,7 @@
       isSubmitted: false,
       isOverdue: false,
       isDismissed: false,
-      pillText: isManual ? '个人待办' : (optional ? '可选提交' : (c.needs_resubmission ? '需重新提交' : '待提交')),
+      pillText: isManual ? '个人待办' : (optional ? '可选提交' : (needsResub ? '需重新提交' : '待提交')),
       pillCls: isManual ? 'is-plan' : (optional ? '' : 'is-primary'),
     };
   }
@@ -1423,7 +1437,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.4.2'}` },
+      contextBadge: { text: `v${appInfo.version || '6.4.3'}` },
       html: `
         <div class="settings-stack">
           <section class="section-card" id="ai-section">
@@ -1567,7 +1581,7 @@
           <section class="section-card">
             <div class="section-head">
               <h2>Canvas 同步</h2>
-              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.2')}</span>
+              <span class="meta">${E(appInfo.platform || 'macos')} · v${E(appInfo.version || '6.4.3')}</span>
             </div>
             ${!S?.demo_semester ? (() => {
               const mode = S?.auto_sync?.mode || 'manual';
