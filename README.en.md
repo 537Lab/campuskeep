@@ -19,15 +19,15 @@ A free, open-source, local-first academic workspace for university students usin
 2. **Official Folder Library & Incremental Local Downloads**
    - Preserves the exact Canvas multi-level folder structure with fast filtering by course, folder, or category, and one-click local reveal/preview.
    - Automatically downloads missing course files incrementally by default without re-downloading existing files.
-3. **Key Activity Digest & Optional AI Summaries**
-   - Distills course announcements and assignment updates, with optional OpenAI-compatible models (or local Ollama / offline extraction) for structured summaries and translation.
-4. **One-Click Google / Microsoft Cloud Sign-In & External AI Connectors**
-   - **No desktop sync app or command line needed**: Click **"⚡ Sign in with Google"** (works with ChatGPT, Gemini, and NotebookLM) or **"⚡ Sign in with Microsoft (OneDrive)"** (works with ChatGPT), approve once in your browser, and CampusKeep uploads your course library and AI indexes (`assistant_shared/GPT_START_HERE.md`, `FILE_INDEX.md`) directly without duplicating local disk space. You can disable cloud sync in one click anytime.
-   - Built-in quick launchers for **ChatGPT Connectors**, **Gemini Connected Apps (Google Workspace)**, **NotebookLM**, one-click local folder reveal for **WorkBuddy** (no cloud needed), and one-click copy of ready-to-use study prompts.
-5. **Flexible Auto-Sync & Seamless Upgrades**
-   - Defaults to the most practical schedule: **On Launch + Every 2 Hours** (customizable in Settings to 30 / 60 / 120 / 240 min, On Launch only, or Manual only).
-   - Export zero-external-link offline semester archives (with verified course files and `.zip`) and standard `.ics` calendars for Apple Calendar, Outlook, or Google Calendar.
-   - All settings, credentials, sync schedules, and cloud targets live in an independent user data directory and OS keychain — **future upgrades inherit 100% of your configuration automatically**.
+3. **Key Activity Digest & Optional Built-In AI Summary / Translation**
+   - Distills course announcements and assignment updates; optionally connect any OpenAI-compatible model (OpenAI / DeepSeek / Gemini / OpenRouter) or local Ollama (no key required) with 3 content modes (**Summary + Translation**, **Summary Only**, **Translation Only**) and 4 trigger policies (single manual / batch manual / auto announcements / auto all).
+4. **4 AI-Ready Cloud Drives (One-Click Sign-In) & Major External AI Tools**
+   - **No desktop sync app or command line — authorize once, sync silently on schedule**: One-click sign-in for **Google Drive**, **OneDrive**, **Dropbox**, and **Box**, with one-click disable anytime.
+   - Direct connector shortcuts for **ChatGPT, Claude, Gemini, NotebookLM, Perplexity, Grok, and Notion AI**, plus one-click local folder reveal for **WorkBuddy / Claude Desktop / Cursor / Obsidian** (no cloud required).
+5. **Auto-Sync, In-App One-Click Updates & Refined Visuals**
+   - Defaults to **On Launch + Every 2 Hours** (customizable to 30 / 60 / 120 / 240 min, On Launch, or Manual), plus offline semester archives and `.ics` calendar export.
+   - **Non-intrusive In-App Updates**: Choose between *Auto-Check & Notify (Recommended)*, *Auto-Download & Prompt to Restart*, or *Manual Check Only*, verified with SHA-256 + code signature and automatic rollback.
+   - **True Neutral Obsidian Dark Mode & Customizable Calm Course Colors** — zero harsh warning-red defaults, all settings preserved across upgrades.
 
 ---
 

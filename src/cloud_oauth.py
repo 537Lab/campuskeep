@@ -48,6 +48,20 @@ PROVIDER_SPECS = {
         "target_folder": "CampusKeep",
         "label": "OneDrive",
     },
+    "dropbox": {
+        "remote_name": "campuskeep_dropbox",
+        "rclone_type": "dropbox",
+        "extra_args": ["config_is_local=true"],
+        "target_folder": "CampusKeep",
+        "label": "Dropbox",
+    },
+    "box": {
+        "remote_name": "campuskeep_box",
+        "rclone_type": "box",
+        "extra_args": ["config_is_local=true"],
+        "target_folder": "CampusKeep",
+        "label": "Box",
+    },
 }
 
 AUTH_URL_RE = re.compile(r"(http://127\.0\.0\.1:\d+/auth[^\s\"'<>]*)")

@@ -195,6 +195,20 @@ def check_launch(executable, argv):
         allowed_bin = str(Path(_launch.cloud_rclone_bin).resolve())
         if executable and str(Path(executable).resolve()) == allowed_bin and isinstance(argv, (list, tuple)) and argv and str(Path(argv[0]).resolve()) == allowed_bin:
             return
+    if getattr(_launch, "updater_codesign_target", None):
+        expected_target = str(Path(_launch.updater_codesign_target).resolve())
+        if executable == "/usr/bin/codesign" and tuple(argv) == ("/usr/bin/codesign", "--verify", "--deep", "--strict", str(_launch.updater_codesign_target)):
+            import settings
+            tmp_root = (Path(settings.base_dir()) / "tmp").resolve()
+            if Path(expected_target).is_relative_to(tmp_root):
+                return
+    if getattr(_launch, "updater_helper_script", None):
+        expected_script = Path(_launch.updater_helper_script).resolve()
+        if executable == "/bin/sh" and tuple(argv) == ("/bin/sh", str(_launch.updater_helper_script)):
+            import settings
+            tmp_root = (Path(settings.base_dir()) / "tmp").resolve()
+            if expected_script.is_relative_to(tmp_root) and expected_script.is_file():
+                return
     if not capability or executable != "/usr/bin/open" or tuple(argv) != capability[0]:
         raise PermissionError("rc_process_disabled")
     verified = capability[1]
@@ -421,8 +435,15 @@ def configure(wb):
     wb.assignment_intelligence = Intelligence(wb)
     from channel_credentials import snapshot as connection_snapshot
     from cloud_oauth import CloudQuickConnect
+    from app_updater import AppUpdater
     cloud_guard = threading.Lock()
     cloud_runtime = {'status': 'idle', 'message': '', 'started_at': None, 'finished_at': None}
+
+    updater = AppUpdater(
+        wb,
+        allow_network_ctx=manual_network,
+        launch_guard_setter=lambda attr, val: setattr(_launch, attr, val),
+    )
 
     def _on_quick_connected(saved_cfg):
         with wb.lock:
@@ -465,12 +486,22 @@ def configure(wb):
                 last_result = json.loads(res_path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             last_result = {}
+        progress = None
+        prog_path = wb.root / 'CLOUD_PROGRESS.json'
+        if cloud_runtime.get('status') == 'running':
+            try:
+                if prog_path.is_file():
+                    raw_prog = json.loads(prog_path.read_text(encoding='utf-8'))
+                    if isinstance(raw_prog, dict) and isinstance(raw_prog.get('stats'), dict):
+                        progress = raw_prog
+            except (OSError, ValueError):
+                progress = None
         safe_cfg = {k: cfg.get(k) for k in ('type', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile', 'auto_upload') if cfg.get(k) is not None}
         if 'type' not in safe_cfg:
             safe_cfg['type'] = 'disabled'
         if 'auto_upload' not in safe_cfg:
             safe_cfg['auto_upload'] = safe_cfg['type'] in ('folder', 'rclone')
-        return dict(cloud_runtime, config=safe_cfg, last_result=last_result, quick_connect=quick_connect.snapshot())
+        return dict(cloud_runtime, config=safe_cfg, last_result=last_result, progress=progress, quick_connect=quick_connect.snapshot())
 
     def start_cloud_sync(body):
         if body.get('consent') is not True:
@@ -566,6 +597,14 @@ def configure(wb):
             ds_done = ds.get('finished_at') if ds.get('status') == 'success' else None
             if ds_done and ds_done != pipeline_seen['desktop']:
                 pipeline_seen['desktop'] = ds_done
+                # 若用户开启了「同步后自动总结新公告/全部」，后台按有界策略触发批量总结
+                try:
+                    ai_cfg = wb.ai_organizer.snapshot()
+                    smode = ai_cfg.get('summary_mode')
+                    if ai_cfg.get('enabled') and ai_cfg.get('provider') == 'compatible' and smode in ('auto_announcements', 'auto_all'):
+                        wb.ai_organizer.summarize_batch(scope='announcements' if smode == 'auto_announcements' else 'all', consent=True)
+                except Exception:
+                    pass
                 scope_ids = [int(c) for c in (ds.get('course_scope') or []) if str(c).isdigit()]
                 if scope_ids:
                     try:
@@ -605,7 +644,7 @@ def configure(wb):
         return dict(desktop.state(), connection=connection_snapshot(wb, desktop.config))
     def overview():
         with wb.lock:
-            view = daily.project(dict(desktop.project(original_overview()), offline_rc=True, desktop_sync=desktop_state(), file_sync=files.state(), file_download=download.state(), cloud_sync=cloud_snapshot(), workspace_preferences=wb.store.setting("rc4_preferences", {})))
+            view = daily.project(dict(desktop.project(original_overview()), offline_rc=True, desktop_sync=desktop_state(), file_sync=files.state(), file_download=download.state(), cloud_sync=cloud_snapshot(), app_update=updater.snapshot(), workspace_preferences=wb.store.setting("rc4_preferences", {})))
             preferences = wb.store.setting('rc53_task_priorities', {})
             for task in view.get('tasks', []):
                 task['home_preference'] = preferences.get(task['key'], 'auto')
@@ -705,6 +744,7 @@ def configure(wb):
         if name == 'ai_clear': return wb.ai_organizer.clear(body)
         if name == 'ai_edit': return wb.ai_organizer.edit(body)
         if name == 'ai_summarize': return wb.ai_organizer.summarize(body)
+        if name == 'ai_summarize_batch': return wb.ai_organizer.summarize_batch(scope=body.get('scope', 'announcements'), consent=body.get('consent') is True)
         if name == 'task_home_priority':
             with wb.lock:
                 if body.get('value') not in ('auto','high','normal','hidden') or not any(t['key']==body.get('key') for t in wb.overview().get('tasks', [])): raise ValueError('invalid_priority')
@@ -730,14 +770,28 @@ def configure(wb):
                 wb.store.set_setting('rc5_seen_changes', sorted(seen|set(selected)))
             return {'ok':True}
         if name == 'workspace_preferences':
-            values={k:body[k] for k in ('density','theme','welcome_dismissed','auto_download_files') if k in body}
-            if not values or set(body)-{'action','density','theme','welcome_dismissed','auto_download_files'}: raise ValueError('invalid_preferences')
+            allowed_keys = {'density', 'theme', 'welcome_dismissed', 'auto_download_files', 'course_tones'}
+            values = {k: body[k] for k in allowed_keys if k in body}
+            if not values or set(body) - ({'action'} | allowed_keys): raise ValueError('invalid_preferences')
             if 'welcome_dismissed' in values and type(values['welcome_dismissed']) is not bool: raise ValueError('invalid_preferences')
             if 'auto_download_files' in values and type(values['auto_download_files']) is not bool: raise ValueError('invalid_preferences')
             if 'density' in values and values['density'] not in ('compact','comfortable'): raise ValueError('invalid_density')
             if 'theme' in values and values['theme'] not in ('light','dark','system'): raise ValueError('invalid_theme')
+            if 'course_tones' in values:
+                raw_tones = values['course_tones']
+                if not isinstance(raw_tones, dict) or len(raw_tones) > 80:
+                    raise ValueError('invalid_preferences')
+                cleaned_tones = {}
+                for k, v in raw_tones.items():
+                    if not isinstance(k, str) or not 1 <= len(k) <= 64 or str(v) not in {'0', '1', '2', '3', '4', '5', '6', '7'}:
+                        raise ValueError('invalid_preferences')
+                    cleaned_tones[k] = str(v)
+                values['course_tones'] = cleaned_tones
             with wb.lock:
-                wb.store.set_setting('rc4_preferences', {**wb.store.setting('rc4_preferences',{}),**values})
+                prev = wb.store.setting('rc4_preferences', {})
+                if 'course_tones' in values and isinstance(prev.get('course_tones'), dict):
+                    values['course_tones'] = {**prev['course_tones'], **values['course_tones']}
+                wb.store.set_setting('rc4_preferences', {**prev, **values})
             return {'ok': True}
         if name == 'cloud_sync_settings':
             ctype = body.get('type')
@@ -776,6 +830,18 @@ def configure(wb):
         if name == 'cloud_quick_connect_cancel':
             qc = quick_connect.cancel()
             return {'ok': True, 'quick_connect': qc, 'cloud_sync': cloud_snapshot()}
+        if name == 'app_update_policy':
+            return {'ok': True, 'app_update': updater.set_policy(body.get('policy'))}
+        if name == 'check_app_update':
+            return {'ok': True, 'app_update': updater.check(manual=body.get('manual') is True)}
+        if name == 'install_app_update':
+            if body.get('consent') is not True:
+                raise ValueError('update_consent_required')
+            return {'ok': True, 'app_update': updater.download_and_stage(auto_apply=body.get('auto_apply', True) is not False)}
+        if name == 'apply_app_update':
+            if body.get('consent') is not True:
+                raise ValueError('update_consent_required')
+            return {'ok': True, 'app_update': updater.apply_staged()}
         if name == 'sync_files':
             if download.state().get('status') == 'running': raise ValueError('sync_already_running')
             return files.start(body)

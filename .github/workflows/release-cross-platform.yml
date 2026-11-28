@@ -187,9 +187,16 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum CampusKeep-Windows-x64/CampusKeep-Windows-x64.zip CampusKeep-macOS-arm64/CampusKeep-macOS-arm64.zip \
+            | awk '{n=split($2,a,"/"); print $1 "  " a[n]}' > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Attach binaries to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/CampusKeep-Windows-x64/CampusKeep-Windows-x64.zip
             artifacts/CampusKeep-macOS-arm64/CampusKeep-macOS-arm64.zip
+            artifacts/SHA256SUMS.txt
