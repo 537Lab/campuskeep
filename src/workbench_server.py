@@ -723,7 +723,9 @@ def main():
             if OFFLINE_RC and channel:
                 threading.Thread(target=wb.daily_driver.run,daemon=True,name='campuskeep-app-automation').start()
                 _start_parent_watchdog(server, os.getppid())
-            def stop(_signal,_frame):raise KeyboardInterrupt
+            def stop(_signal,_frame):
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                raise KeyboardInterrupt
             signal.signal(signal.SIGTERM,stop)
             try:server.serve_forever()
             except KeyboardInterrupt:pass

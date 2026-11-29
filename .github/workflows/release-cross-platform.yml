@@ -190,8 +190,8 @@ jobs:
                   proc.kill()
                   raise RuntimeError(f'{label}: native CampusKeep failed service_verified from {target_app}; rc={proc.poll()} verified={verified_native} log={log_txt}')
               svc_txt = svc_log.read_text(errors='ignore') if svc_log.is_file() else ''
-              assert 'listener_arguments_mismatch' not in svc_txt, f'{label}: listener_arguments_mismatch in service.log'
-              assert 'Traceback' not in svc_txt, f'{label}: Traceback in service.log'
+              assert 'listener_arguments_mismatch' not in svc_txt, f'{label}: listener_arguments_mismatch in service.log:\n{svc_txt[-1500:]}'
+              assert 'Traceback' not in svc_txt, f'{label}: Traceback in service.log:\n{svc_txt[-1500:]}'
               port = ready_rt['port']
               with opener.open(f'http://127.0.0.1:{port}/', timeout=5) as r:
                   assert r.status == 200 and b'CampusKeep' in r.read()
