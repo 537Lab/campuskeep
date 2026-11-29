@@ -689,6 +689,15 @@ def writer_lease(root):
         if handle is not None:os.close(handle)
         os.close(directory)
 
+class QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """客户端（如 WKWebView/URLSession）正常断开连接时静默忽略 TCP reset/broken pipe，不向 service.log 刷无意义 Traceback。"""
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def main():
     config=load_config()
     p=argparse.ArgumentParser();p.add_argument('--root',default=str(data_root()));p.add_argument('--recordings',default=str(Path(config['recordings_root']).expanduser()));p.add_argument('--binary',default=str(default_native_binary()));p.add_argument('--port',type=int,default=PORT);p.add_argument('--no-background',action='store_true');p.add_argument('--offline-rc',action='store_true');p.add_argument('--listen-fd',type=int);a=p.parse_args()
@@ -704,13 +713,13 @@ def main():
         # SO_ACCEPTCONN is not queryable on every supported macOS/Python pair.
         # listen is idempotent for the already reserved native listener.
         inherited.listen(16)
-        server=http.server.ThreadingHTTPServer(('127.0.0.1',a.port),Handler,bind_and_activate=False)
+        server=QuietThreadingHTTPServer(('127.0.0.1',a.port),Handler,bind_and_activate=False)
         server.socket.close();server.socket=inherited
         server.server_address=inherited.getsockname();server.server_name='127.0.0.1';server.server_port=a.port
         os.close(a.listen_fd)
     else:
         if channel:raise ValueError('channel_requires_inherited_listener')
-        server=http.server.ThreadingHTTPServer(('127.0.0.1',a.port),Handler)
+        server=QuietThreadingHTTPServer(('127.0.0.1',a.port),Handler)
     try:
         with writer_lease(a.root):
             if channel:
