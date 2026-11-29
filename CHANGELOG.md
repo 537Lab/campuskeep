@@ -2,6 +2,11 @@
 
 所有正式版本的安装包与校验文件均可在 [GitHub Releases](https://github.com/537Lab/campuskeep/releases) 获取。
 
+## v6.10.12
+- **决定性修复 macOS App Translocation / `/tmp` / `/var` 下原生窗口报「无法连接本地页面」的最后隐藏根因**：
+  - 修复 `LocalService.acceptsProcess()` 未对子进程 `argv[0]` 做 POSIX `realpath` 规范化的问题：macOS `Foundation.Process` 在 `/private/tmp` 或 `/private/var`（含 Gatekeeper App Translocation）启动嵌入式 Python 时会将 `argv[0]` 映射回 `/tmp` 或 `/var`，导致受管监听器校验反复报 `listener_arguments_mismatch` 直至超时终止；
+  - 现对 `image` 与 `argv[0]` 均按 POSIX `realpath` 规范化后再与清单严格比对，确保原生 `WKWebView` 窗口在所有安装与下载路径下均秒级呈现界面。
+
 ## v6.10.11
 - **启动与响应性能优化（零风险微调）**：
   - 去除 macOS 原生冷启动直连通道中同一次启动内重复计算嵌入式 Python 与全部服务文件 SHA-256 的冗余开销；

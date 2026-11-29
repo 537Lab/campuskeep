@@ -263,8 +263,13 @@ final class LocalService {
             identity["config_identity"] as? String == m.config_identity && identity["no_background"] as? Bool == true
     }
     static func acceptsProcess(image:String,arguments:[String],pid:Int32,uid:UInt32,ownedPID:Int32?,manifest m:ServiceManifest)->Bool {
-        return uid==getuid() && (ownedPID==nil || ownedPID==pid) && image==m.python_executable &&
-            arguments == serviceArguments(m)
+        guard let rawArg0 = arguments.first else { return false }
+        var normalizedArgs = arguments
+        // macOS Foundation.Process 在 /private/tmp、/private/var (含 AppTranslocation) 下启动子进程时
+        // 会把 argv[0] 映射回 /tmp、/var，因此对 argv[0] 与 image 均按 POSIX realpath 规范化后再严格比对。
+        normalizedArgs[0] = canonicalPath(rawArg0)
+        return uid==getuid() && (ownedPID==nil || ownedPID==pid) && canonicalPath(image)==m.python_executable &&
+            normalizedArgs == serviceArguments(m)
     }
     private func trustedListener(_ m:ServiceManifest) -> Bool {
         func reject(_ stage:String,_ fields:[String:Any]=[:])->Bool {

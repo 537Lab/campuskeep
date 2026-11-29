@@ -40,7 +40,11 @@ for rc in [false,true] {
 }
 precondition(LocalService.canonicalPath("/tmp") == "/private/tmp")
 precondition(LocalService.canonicalPath("/var") == "/private/var")
-print("PASS: 18 HTTP identity + 13 process rejection + 10 bounded readiness + 2 canonicalPath cases")
+let tmpManifest = ServiceManifest(version:1,python_executable:"/private/tmp",python_sha256:"python",release_directory:"/src",files:["workbench_server.py":"server"],code_resources_sha256:"code",root:"/root",root_identity:"root",root_device:1,root_inode:2,config_path:"/config",config_identity:"config",server_sha256:"server",source_commit:"commit")
+let tmpArgv = ["/tmp","-I","-B","/src/workbench_server.py","--root","/root","--port","18474","--no-background"]
+precondition(LocalService.acceptsProcess(image:"/tmp",arguments:tmpArgv,pid:42,uid:getuid(),ownedPID:42,manifest:tmpManifest))
+precondition(!LocalService.acceptsProcess(image:"/var",arguments:tmpArgv,pid:42,uid:getuid(),ownedPID:42,manifest:tmpManifest))
+print("PASS: 18 HTTP identity + 15 process cases + 10 bounded readiness + 2 canonicalPath cases")
 '''
 
 def main():
