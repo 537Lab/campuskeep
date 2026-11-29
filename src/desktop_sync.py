@@ -45,6 +45,7 @@ class DesktopSync:
         catalog = self.catalog()
         return dict(value, available=self.configured, automatic_sync=False, live_requires_consent=True,
                     origin=self.config.get('canvas_url'), max_gets=140, max_pages=10,
+                    account_bound=bool(self.wb.store.setting('desktop_principal')),
                     course_scope=self.selected(), course_catalog=catalog,
                     discovery=self.wb.store.setting('desktop_discovery', {}))
 
@@ -288,6 +289,7 @@ class DesktopSync:
             'canvas_rate_limited': 'Canvas 要求稍后再访问，本次已停止。',
             'course_not_in_discovery': '本次课程列表中未找到这门课，请在 Canvas 确认访问权限。',
             'account_changed': '此工作区属于另一个 Canvas 账户，请恢复原连接；本次未保存，原有课程与个人计划保留。',
+            'canvas_timeout': '连接学校 Canvas 超时，请检查网络或代理设置后重试。',
             'canvas_network_failed': '网络连接未完成，这门课暂未更新。',
         }.get(str(error), '暂时无法读取课程资料，请检查网络或 Canvas 访问情况。')
 

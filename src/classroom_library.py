@@ -148,13 +148,13 @@ class Library:
                     part+=['候选原始资料（需验证）：'+m['title'],'来源: '+str(m.get('source')),
                            '版本: '+str(m.get('version'))+'；实际页序: '+str(m.get('ordinal'))+'；印刷页码未验证',
                            'Drive 路径: '+str(m.get('cloud_path') or m.get('text_file')),'原文摘录: '+m['excerpt'],'']
-            (folder/name).write_text('\n'.join(part));lines.append('- '+name)
-        (folder/'GPT_LECTURE_START.md').write_text('\n'.join(lines))
+            (folder/name).write_text('\n'.join(part),encoding='utf-8');lines.append('- '+name)
+        (folder/'GPT_LECTURE_START.md').write_text('\n'.join(lines),encoding='utf-8')
         if cloud:
             entries=['# 已由用户导出的课堂文字包','原音保留本机；生成时间不代表上课日期。','']
             for packet in sorted((self.root/'assistant_shared/classroom').glob('*/GPT_LECTURE_START.md')):
-                title=packet.read_text().splitlines()[0].lstrip('# ')
+                title=packet.read_text(encoding='utf-8').splitlines()[0].lstrip('# ')
                 entries.append('- '+title+'：'+str(packet.relative_to(self.root/'assistant_shared')))
-            (self.root/'assistant_shared/CLASSROOM_INDEX.md').write_text('\n'.join(entries))
+            (self.root/'assistant_shared/CLASSROOM_INDEX.md').write_text('\n'.join(entries),encoding='utf-8')
         return {'folder':str(folder),'cloud_queued':cloud,'parts':math.ceil(len(data['windows'])/10),
                 'prompt':('读取 '+MIRROR_NAME+'/assistant_shared/classroom/'+sid+'/GPT_LECTURE_START.md' if cloud else '读取我上传的 GPT_LECTURE_START.md 及其所有 part 文件')+'，按时间顺序整理完整课堂重点，并核对所链接的原始通知与课件。候选匹配和机器转写均需核实，不要把未读部分当作已覆盖。'}

@@ -143,7 +143,7 @@
     ai_oauth_already_running: '正在等待浏览器授权，请完成登录或点击取消',
     cloud_sync_disabled: '请先启用本地云盘目录或 rclone 上传',
     cloud_folder_unavailable: '指定的本地云盘文件夹不存在',
-    cloud_remote_missing: '请填写 rclone 远端目标（例如 cityu:CityU-Study-Library）',
+    cloud_remote_missing: '请填写 rclone 远端目标（例如 remote:CampusKeep）',
     rclone_not_installed: '本机未找到 rclone 可执行文件，请在设置中指定路径',
     task_revision_conflict: '笔记刚有新版本，已自动为你同步最新状态',
     timetable_title_required: '请填写课程名称',
@@ -3344,7 +3344,7 @@
     const connSaved = hasConfiguredCanvas();
     const savedOrigin = ds.origin && !ds.origin.includes('.invalid') ? ds.origin : '';
     const originVal = welcomeWizardOriginDraft || savedOrigin;
-    const originLocked = Boolean(ds.available && savedOrigin);
+    const originLocked = Boolean(ds.available && savedOrigin && ds.account_bound);
     const normOrigin = normalizeCanvasOrigin(originVal);
     const jumpUrl = normOrigin ? `${normOrigin}/profile/settings` : '';
     const catalog = ds.course_catalog || [];
@@ -3674,7 +3674,7 @@
   function openCanvasSetupModal() {
     const ds = S?.desktop_sync || {};
     const currentOrigin = ds.origin && !ds.origin.includes('.invalid') ? ds.origin : '';
-    const originLocked = Boolean(ds.available && currentOrigin);
+    const originLocked = Boolean(ds.available && currentOrigin && ds.account_bound);
     const normOrigin = normalizeCanvasOrigin(currentOrigin);
     const jumpUrl = normOrigin ? `${normOrigin}/profile/settings` : '';
     showModalHtml('Canvas 连接', `
@@ -5144,16 +5144,23 @@
       renderWelcomeWizard();
       try {
         if (normOrigin && !f.elements.origin?.readOnly) {
-          await api({ action: 'setup_canvas', origin: normOrigin, confirm: true });
+          const setupPayload = { action: 'setup_canvas', origin: normOrigin, confirm: true };
+          if (S?.desktop_sync?.available && !S?.desktop_sync?.account_bound) setupPayload.allow_edit_unverified = true;
+          await api(setupPayload);
         }
         if (token) {
           await api({ action: 'canvas_credential', token });
         }
         await confirmLocalMutation();
-        await api({ action: 'discover_courses', consent: true }).catch(() => {});
+        let discoverErr = '';
+        await api({ action: 'discover_courses', consent: true }).catch((err) => { discoverErr = humanError(err); });
         await refresh();
-        welcomeWizardStep = 2;
-        toast('Canvas 连接已保存，已拉取课程列表');
+        if (discoverErr) {
+          welcomeWizardError = `连接已保存，但拉取课程暂未成功：${discoverErr}（请检查网址、Token 或网络后重试）`;
+        } else {
+          welcomeWizardStep = 2;
+          toast('Canvas 连接已保存，正在后台拉取课程列表…');
+        }
       } catch (err) {
         welcomeWizardError = humanError(err);
       } finally {
@@ -5203,7 +5210,9 @@
       const token = f.elements.token.value.trim();
       try {
         if (origin && !f.elements.origin.readOnly) {
-          await api({ action: 'setup_canvas', origin, confirm: true });
+          const setupPayload = { action: 'setup_canvas', origin, confirm: true };
+          if (S?.desktop_sync?.available && !S?.desktop_sync?.account_bound) setupPayload.allow_edit_unverified = true;
+          await api(setupPayload);
         }
         if (token) {
           await api({ action: 'canvas_credential', token });

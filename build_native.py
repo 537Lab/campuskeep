@@ -35,9 +35,38 @@ def plist(source_commit=None):
     }
 
 
-def build(output, sdk=None, service_manifest=None, offline_rc=False, service_source=None, rc_revision="1", manual_sync_rc=False, rc2_port=18593, channel_profile=None, build_metadata=None, demo_runtime=None):
+def _is_macho_file(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        with path.open("rb") as fh:
+            magic = fh.read(4)
+    except OSError:
+        return False
+    return magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+
+
+def _sign_nested_machos(root: Path):
+    """按由内而外顺序逐一签署内嵌动态库（.dylib/.so）与可执行文件，避免依赖已弃用的 codesign --deep。"""
+    libs = []
+    bins = []
+    for item in sorted(root.rglob("*")):
+        if not _is_macho_file(item):
+            continue
+        item.chmod(0o755)
+        if item.suffix in (".dylib", ".so"):
+            libs.append(item)
+        else:
+            bins.append(item)
+    for target in libs + bins:
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(target)], check=True)
+
+
+def build(output, sdk=None, service_manifest=None, offline_rc=False, service_source=None, rc_revision="1", manual_sync_rc=False, rc2_port=18593, channel_profile=None, build_metadata=None, demo_runtime=None, allow_unmanifested_test_bundle=False):
     if sys.platform != "darwin":
         raise RuntimeError("native_app_requires_macos")
+    if not service_manifest and not allow_unmanifested_test_bundle:
+        raise ValueError("service_manifest_required")
     output = Path(output).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="campuskeep-native-") as temporary:
@@ -179,9 +208,11 @@ def build(output, sdk=None, service_manifest=None, offline_rc=False, service_sou
             if channel_profile is not None:
                 from tools.bundle_python import prepare
                 runtime = prepare(resources / 'python')
+                # 先由内而外签署全部内嵌 .dylib/.so 与 python 可执行文件，再计算最终 python_sha256 写入清单
+                _sign_nested_machos(resources / 'python')
                 value['python_executable'] = runtime.relative_to(resources).as_posix()
                 value['python_sha256'] = __import__('hashlib').sha256(runtime.read_bytes()).hexdigest()
-            (resources / 'ServiceManifest.json').write_text(json.dumps(value, indent=2))
+            (resources / 'ServiceManifest.json').write_text(json.dumps(value, indent=2), encoding='utf-8')
         command = ["xcrun", "swiftc", "-target", "arm64-apple-macosx13.0",
                    "-module-cache-path", str(Path(temporary) / "swift-module-cache")]
         if sdk:
@@ -208,10 +239,11 @@ def build(output, sdk=None, service_manifest=None, offline_rc=False, service_sou
         if output.exists():
             backup = output.with_name(output.name + ".previous")
             if backup.exists():
-                raise FileExistsError("native_backup_exists")
+                shutil.rmtree(backup)
             output.rename(backup)
         try:
-            shutil.copytree(bundle, output)
+            shutil.copytree(bundle, output, symlinks=True)
+            subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(output)], check=True)
         except Exception:
             if output.exists():
                 shutil.rmtree(output)
@@ -254,7 +286,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", default=str(user_home() / "Applications" / APP_BUNDLE_NAME))
     parser.add_argument("--sdk", help="Optional matching macOS SDK path if the selected Xcode toolchain and SDK differ")
-    parser.add_argument("--service-manifest", help="Frozen trusted service manifest embedded in signed bundle resources")
+    parser.add_argument("--service-manifest", required=True, help="Frozen trusted service manifest embedded in signed bundle resources (use tools/develop.py build-stable for full releases)")
     parser.add_argument("--activate-web-service", action="store_true")
     parser.add_argument("--base", default=str(user_home() / "Library" / "Application Support" / "CampusKeep"))
     args = parser.parse_args()

@@ -113,8 +113,16 @@ def inspect_credential(service_name=None):
     service_name=service_name or canvas_token_service()
     if sys.platform=='win32':
         path=_dpapi_path(service_name)
+        if not path.is_file():
+            return {'service':service_name,'account':account_name(),'label_match':'dpapi_user',
+                    'status':'missing','security_status':0}
+        try:
+            val=_dpapi_unprotect(path.read_bytes()).decode('utf-8').strip()
+            st='present' if val else 'unavailable'
+        except Exception:
+            st='unavailable'
         return {'service':service_name,'account':account_name(),'label_match':'dpapi_user',
-                'status':'present' if path.is_file() else 'missing','security_status':0}
+                'status':st,'security_status':0 if st=='present' else -25293}
     if sys.platform!='darwin':
         return {'service':service_name,'account':account_name(),'label_match':'unsupported',
                 'status':'unavailable','security_status':-1}
@@ -134,9 +142,15 @@ def _dpapi_path(service_name):
     from platform_compat import verify_safe_tree_windows
     digest=hashlib.sha256(service_name.encode('utf-8')).hexdigest()
     root=base_dir()
+    cred_dir=root/'credentials'
+    target=cred_dir/(digest+'.dpapi')
     if sys.platform=='win32':
         verify_safe_tree_windows(root)
-    return root/'credentials'/(digest+'.dpapi')
+        if cred_dir.exists():
+            verify_safe_tree_windows(cred_dir)
+        if target.exists():
+            verify_safe_tree_windows(target)
+    return target
 
 def _dpapi_protect(plaintext_bytes):
     class DATA_BLOB(ctypes.Structure):
@@ -187,11 +201,30 @@ def read(service_name=None):
 def save(token,service_name=None):
     service_name=service_name or canvas_token_service()
     if sys.platform=='win32':
+        import uuid
+        from platform_compat import verify_safe_tree_windows
         path=_dpapi_path(service_name)
         path.parent.mkdir(parents=True,exist_ok=True)
+        verify_safe_tree_windows(path.parent)
         encrypted=_dpapi_protect(token.encode('utf-8'))
-        tmp=path.with_suffix('.tmp')
-        tmp.write_bytes(encrypted); tmp.replace(path); return
+        tmp=path.with_name(f'.{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp')
+        try:
+            with open(tmp,'wb') as fh:
+                fh.write(encrypted)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp,path)
+            # 保存后立即读回解密核对，防止静默损坏或权限异常
+            verify_safe_tree_windows(path)
+            if _dpapi_unprotect(path.read_bytes()).decode('utf-8').strip()!=token.strip():
+                raise RuntimeError('dpapi_verify_mismatch')
+        except Exception:
+            try:
+                if tmp.exists(): tmp.unlink()
+            except Exception:
+                pass
+            raise
+        return
     lib=ctypes.CDLL(ctypes.util.find_library('Security'))
     service=service_name.encode(); account=account_name().encode(); value=token.encode()
     lib.SecKeychainFindGenericPassword.argtypes=[ctypes.c_void_p,ctypes.c_uint32,ctypes.c_char_p,ctypes.c_uint32,ctypes.c_char_p,ctypes.c_void_p,ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p)]

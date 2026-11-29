@@ -6,7 +6,7 @@ from settings import data_root, load_config
 from gmail_readonly import get,message,access
 ROOT=data_root();CACHE=ROOT/'school_mail';CACHE.mkdir(parents=True,exist_ok=True)
 def write(name,d):
- p=CACHE/name;t=p.with_suffix('.tmp');t.write_text(json.dumps(d,ensure_ascii=False));os.replace(t,p)
+ p=CACHE/name;t=p.with_suffix('.tmp');t.write_text(json.dumps(d,ensure_ascii=False),encoding='utf-8');os.replace(t,p)
 def main():
  os.umask(0o077)
  mail=load_config().get('mail',{})
@@ -27,7 +27,7 @@ def main():
     if not page:break
    def fetch(mid):
     p=CACHE/(mid+'.json')
-    if p.exists():return json.loads(p.read_text())
+    if p.exists():return json.loads(p.read_text(encoding='utf-8'))
     try:
      d=message(mid);write(mid+'.json',d);return d
     except Exception as e:errors.append(type(e).__name__);return None

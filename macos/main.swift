@@ -3,9 +3,19 @@ import EventKit
 import CryptoKit
 
 // Only the dedicated CampusKeep reminder list and reminders with our key marker are managed.
-// 过滤 Finder/LaunchServices/Cocoa 系统自动传入的 -psn_、-AppleLanguages 等横杠参数，避免新用户双击直接 exit(5)。
-let mode = CommandLine.arguments.dropFirst().first(where: { !$0.hasPrefix("-") }) ?? "app"
-if DesktopProfile.offlineRC && !["app", "verify-local-service", "notification_status"].contains(mode) { exit(5) }
+// 仅当 argv[1] 精确匹配本应用支持的 CLI 子命令时进入 CLI 分支；
+// 其余所有 Finder/LaunchServices/Cocoa 注入参数（如 -psn_、-AppleLanguages '(zh-Hans)'、-NSDocumentRevisionsDebugMode YES）均安全忽略并进入 GUI。
+let knownModes: Set<String> = DesktopProfile.offlineRC
+    ? ["app", "verify-local-service", "notification_status"]
+    : ["app", "serve", "notify", "notification_status", "verify-local-service", "authorize", "status", "install", "read", "sync", "apply"]
+let firstArg = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : nil
+let mode: String
+if let arg = firstArg, !arg.hasPrefix("-") {
+    guard knownModes.contains(arg) else { exit(5) }
+    mode = arg
+} else {
+    mode = "app"
+}
 let listTitle = "CampusKeep 学习事项"
 if mode == "serve" {
     // Legacy launchd/environment route cannot provide a signed release identity.

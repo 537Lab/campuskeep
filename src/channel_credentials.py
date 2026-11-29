@@ -12,8 +12,11 @@ def setup(wb, desktop, body):
     from sync import atomic, packed
     allowed_keys = {'action', 'origin', 'confirm'}
     alt_keys = {'action', 'origin', 'consent'}
+    edit_keys = {'action', 'origin', 'confirm', 'allow_edit_unverified'}
+    alt_edit_keys = {'action', 'origin', 'consent', 'allow_edit_unverified'}
     approved = body.get('confirm') is True or body.get('consent') is True
-    if (not configured_channel() or set(body) not in (allowed_keys, alt_keys)
+    allow_edit = body.get('allow_edit_unverified') is True
+    if (not configured_channel() or set(body) not in (allowed_keys, alt_keys, edit_keys, alt_edit_keys)
             or body.get('action') != 'setup_canvas' or not approved):
         raise ValueError('canvas_setup_consent_required')
     origin = body.get('origin')
@@ -32,8 +35,11 @@ def setup(wb, desktop, body):
         path = wb.root.parent / 'config.json'
         current = json.loads(path.read_text(encoding="utf-8"))
         cur_url = (current.get('canvas_url') or '').strip()
-        if cur_url not in ('', 'https://canvas.example.invalid', origin) and (current.get('rc2_desktop') is True or wb.store.setting('desktop_principal')):
-            raise ValueError('canvas_existing_workspace_origin_locked')
+        has_principal = bool(wb.store.setting('desktop_principal'))
+        if cur_url not in ('', 'https://canvas.example.invalid', origin):
+            if has_principal or (current.get('rc2_desktop') is True and not allow_edit):
+                raise ValueError('canvas_existing_workspace_origin_locked')
+            wb.store.set_setting('desktop_discovery', {})
         updated = dict(current, canvas_url=origin, rc2_desktop=True)
         atomic(path, packed(updated))
         path.chmod(0o600)

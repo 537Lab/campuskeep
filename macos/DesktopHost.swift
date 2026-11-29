@@ -17,6 +17,8 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private var connectionGeneration = 0
     private var connectionDeadline: DispatchWorkItem?
     private var hasLoadedPage = false
+    private var loadedPort = 0
+    private var activeNavigation: WKNavigation?
     private var pendingDestination: String?
     private var navigationFinished = false
     private var serviceNeedsRefresh = false
@@ -39,9 +41,10 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private func showStatus(_ message: String, canRetry: Bool) {
         statusLabel.stringValue = message
         retryButton.isHidden = !canRetry
-        statusCover.isHidden = hasLoadedPage
+        // 发生可重试连接错误时必须显式展示原生错误层，防止已加载页面脚本/DOM 故障时用户看不到重试入口
+        statusCover.isHidden = canRetry ? false : hasLoadedPage
         if hasLoadedPage && canRetry {
-            web.evaluateJavaScript("document.getElementById('banner').innerHTML=serviceRecovery(true)")
+            web.evaluateJavaScript("if(typeof serviceRecovery==='function' && document.getElementById('banner')) document.getElementById('banner').innerHTML=serviceRecovery(true)")
         }
     }
     private func finishConnection() {
@@ -65,13 +68,19 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             guard let self=self,self.connectionGeneration==generation,!self.windowClosed else {return}
             guard good else {self.showConnectionError(code);return}
             self.recordPresentation("service_verified")
-            if self.hasLoadedPage && self.web.url?.port == DesktopProfile.port {
-                self.finishConnection();self.web.evaluateJavaScript("refresh()");return
+            if self.hasLoadedPage && self.loadedPort == DesktopProfile.port && self.web.url?.port == DesktopProfile.port {
+                self.finishConnection();self.statusCover.isHidden = true;self.web.evaluateJavaScript("if(typeof refresh==='function')refresh()");return
             }
-            let url=URL(string:"http://127.0.0.1:\(DesktopProfile.port)/#"+self.route)!
-            self.navigationFinished = false; self.hasLoadedPage = false
+            var comps = URLComponents()
+            comps.scheme = "http"
+            comps.host = "127.0.0.1"
+            comps.port = DesktopProfile.port
+            comps.path = "/"
+            comps.fragment = self.route
+            guard let url = comps.url else { self.showConnectionError("invalid_local_url"); return }
+            self.navigationFinished = false; self.hasLoadedPage = false; self.loadedPort = DesktopProfile.port
             self.showStatus("正在打开已保存的课程… / Opening saved courses…", canRetry:false)
-            self.web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:10))
+            self.activeNavigation = self.web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:10))
         }
     }
     private func showConnectionError(_ code: String = "") {
@@ -82,7 +91,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let addrLine = DesktopProfile.port > 0 ? "\n本机地址：http://127.0.0.1:\(DesktopProfile.port)/" : ""
         let hint = effectiveCode == "channel_in_use_or_upgrading"
             ? "\n检测到另一个 CampusKeep 实例正在运行，请按 ⌘Q 完全退出旧应用（仅关闭窗口不会退出）后再重试。"
-            : ""
+            : "\n若开启了代理工具，请确认 127.0.0.1 已在系统代理绕过列表中。"
         showStatus("无法连接 CampusKeep 本地页面。现有资料保留。\n请点击重新连接以重试；未经验证的服务不会加载。\(addrLine)\(codeLine)\(hint)\n\nLocal service unavailable. Reconnect retries the trusted local service.", canRetry: true)
     }
     func createWindow() {
@@ -95,10 +104,6 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             // Business preferences persist in the isolated Store, never WebKit caches.
             configuration.websiteDataStore = .nonPersistent()
             window.isRestorable = false
-        }
-        if #available(macOS 14.0, *) {
-            // 本地回环页面 http://127.0.0.1:<port>/ 严禁经由系统 HTTP/PAC 代理转发，防止开全局代理时白屏。
-            configuration.websiteDataStore.proxyConfigurations = []
         }
         configuration.userContentController.add(self,name:"campuskeepReconnect")
         configuration.userContentController.add(self,name:"campuskeepNotifications")
@@ -199,9 +204,13 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         localService.connect(allowStart:false) { [weak self] good,code in
             guard let self=self,!self.windowClosed else {return}
             if !good {self.showConnectionError(code)}
+            else if self.loadedPort != DesktopProfile.port || self.web.url?.port != DesktopProfile.port {
+                self.reconnect()
+            }
             else if self.hasLoadedPage && (refresh || self.serviceNeedsRefresh) {
                 self.serviceNeedsRefresh=false
-                self.web.evaluateJavaScript("refresh();if(typeof advanceReminderClock==='function')advanceReminderClock();notificationStatusRequested=false;if(typeof requestNotificationStatus==='function')requestNotificationStatus()")
+                self.statusCover.isHidden = true
+                self.web.evaluateJavaScript("if(typeof refresh==='function')refresh();if(typeof advanceReminderClock==='function')advanceReminderClock();notificationStatusRequested=false;if(typeof requestNotificationStatus==='function')requestNotificationStatus()")
             }
         }
     }
@@ -354,7 +363,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
     func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) {
-        guard !windowClosed else { return }
+        guard !windowClosed, activeNavigation == nil || navigation === activeNavigation else { return }
         navigationFinished = true
         recordPresentation("navigation_finished")
         presentPageIfReady()
@@ -398,15 +407,18 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         showConnectionError("navigation_\(failure.code)")
     }
     func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) {
+        guard activeNavigation == nil || navigation === activeNavigation else { return }
         navigationFailed(error)
     }
     func webView(_ webView:WKWebView,didFail navigation:WKNavigation!,withError error:Error) {
+        guard activeNavigation == nil || navigation === activeNavigation else { return }
         navigationFailed(error)
     }
     func webViewWebContentProcessDidTerminate(_ webView:WKWebView) {
         // The document may have navigated since the last native menu action.
         if let fragment=webView.url?.fragment {route=fragment}
-        hasLoadedPage=false;navigationFinished=false
+        connectionGeneration += 1; finishConnection()
+        hasLoadedPage=false;navigationFinished=false;activeNavigation=nil;loadedPort=0
         if !windowClosed {showConnectionError("web_content_terminated")}
     }
     func userNotificationCenter(_ center:UNUserNotificationCenter,didReceive response:UNNotificationResponse,withCompletionHandler completion:@escaping()->Void) {

@@ -107,7 +107,7 @@ def _index(root):
     if path.is_symlink():
         raise ValueError('legacy_symlink_path')
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding='utf-8'))
     except FileNotFoundError:
         return {'items': [], 'decks': []}
     if not isinstance(data, dict) or not isinstance(data.get('items', []), list) or not isinstance(data.get('decks', []), list):
@@ -360,7 +360,7 @@ class LegacyImporter:
         path = self.private / ('preview-' + snapshot_id + '.json')
         if self.private.resolve() != self.private or path.is_symlink():
             raise ValueError('legacy_symlink_path')
-        snapshot = json.loads(path.read_text())
+        snapshot = json.loads(path.read_text(encoding='utf-8'))
         if _digest(snapshot) != snapshot_id or snapshot.get('target_root') != str(self.root):
             raise ValueError('legacy_invalid_preview')
         return snapshot

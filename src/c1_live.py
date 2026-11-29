@@ -110,8 +110,14 @@ class DesktopReadClient:
                 self.terminal = True
             error.close()
             raise ValueError(code) from None
-        except (OSError, TimeoutError):
+        except TimeoutError:
             self.failed_paths.add(path)
+            raise ValueError('canvas_timeout') from None
+        except OSError as error:
+            self.failed_paths.add(path)
+            reason = getattr(error, 'reason', None)
+            if isinstance(reason, TimeoutError):
+                raise ValueError('canvas_timeout') from None
             raise ValueError('canvas_network_failed') from None
         except Exception as error:
             self.terminal = True

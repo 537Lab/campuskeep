@@ -152,6 +152,7 @@ final class LocalService {
                 config_path:config,config_identity:serviceHash(Data(config.utf8)),server_sha256:m.server_sha256,source_commit:m.source_commit)
         }
         _=try securePath(m.python_executable,directory:false)
+        guard FileManager.default.isExecutableFile(atPath:m.python_executable) else { try fail("python_not_executable") }
         guard serviceHash(try Data(contentsOf:URL(fileURLWithPath:m.python_executable)))==m.python_sha256 else { try fail("python_digest_mismatch") }
         _=try securePath(m.release_directory,directory:true)
         let root=try securePath(m.root,directory:true)
@@ -300,7 +301,8 @@ final class LocalService {
         var size=0
         guard sysctl(&mib,3,nil,&size,nil,0)==0,size>4,size<1024*1024 else {return reject("process_size_unavailable")}
         var bytes=[UInt8](repeating:0,count:size)
-        guard sysctl(&mib,3,&bytes,&size,nil,0)==0 else {return reject("process_arguments_unavailable")}
+        guard sysctl(&mib,3,&bytes,&size,nil,0)==0,
+              size>=MemoryLayout<Int32>.size,size<=bytes.count else {return reject("process_arguments_unavailable")}
         let argc=bytes.withUnsafeBytes {$0.loadUnaligned(as:Int32.self)}
         guard argc>0,argc<32 else {return reject("argument_count_invalid")}
         var offset=MemoryLayout<Int32>.size
@@ -350,66 +352,84 @@ final class LocalService {
               flock(fd,LOCK_EX|LOCK_NB)==0 else {close(fd);try fail("another_native_application_owns_root")}
         _=fcntl(fd,F_SETFD,FD_CLOEXEC);lockFD=fd
     }
+    private let verifyQueue = DispatchQueue(label: "io.campuskeep.localservice.verify", qos: .userInitiated)
     func connect(allowStart:Bool, completion:@escaping (Bool,String)->Void) {
         guard !stopped else {completion(false,"service_stopped");return}
         if busy {waiting.append(completion);startRequested = startRequested || allowStart;return}
         startRequested=allowStart
         busy=true
-        do {
-            let m=try verifiedManifest();try applicationLock(m)
-            let connected: (Bool,Bool,Bool)->Void = { [weak self] good,absent,_ in
+        // 将 codesign 验证与文件清单哈希放到后台串行队列，避免阻塞主线程 UI 及超时保护定时器
+        verifyQueue.async { [weak self] in
+            guard let self=self else {return}
+            let manifestResult: Result<ServiceManifest, Error>
+            do {
+                let m = try self.verifiedManifest()
+                try self.applicationLock(m)
+                manifestResult = .success(m)
+            } catch {
+                manifestResult = .failure(error)
+            }
+            DispatchQueue.main.async { [weak self] in
                 guard let self=self,!self.stopped else {return}
-                if good {self.finish(true,"verified_existing_service",completion);return}
-                guard absent,self.startRequested else {self.finish(false,absent ? "service_unavailable":"foreign_or_unverified_service",completion);return}
-                if let child=self.child,child.isRunning {self.finish(false,"owned_service_not_ready",completion);return}
-                do {
-                    // m.version == 2 为同步直连启动，刚刚已完成完整清单与签名校验，避免 0ms 内重复哈希 17MB Python 与全部源码。
-                    if m.version != 2 {
-                        _=try self.verifiedManifest(verifyBundleSignature: false)
-                    }
-                    let p=Process();p.executableURL=URL(fileURLWithPath:m.python_executable)
-                    p.currentDirectoryURL=URL(fileURLWithPath:m.release_directory)
-                    let listener = m.version==2 ? try self.reserveListener():nil
-                    p.arguments=Array(Self.serviceArguments(m).dropFirst())
-                    if let listener=listener {p.standardInput=listener}
-                    p.environment=["HOME":DesktopProfile.userHome.path,"PATH":"/usr/bin:/bin","LANG":"en_US.UTF-8","PYTHONNOUSERSITE":"1","PYTHONDONTWRITEBYTECODE":"1","CAMPUSKEEP_CONFIG":m.config_path]
-                    if DesktopProfile.channelBuild, let resources=Bundle.main.resourceURL {
-                        let resolvedResources=URL(fileURLWithPath:Self.canonicalPath(resources.path))
-                        if m.python_executable.hasPrefix(resolvedResources.appendingPathComponent("python/bin/").path) {
-                            p.environment?["SSL_CERT_FILE"]=resolvedResources.appendingPathComponent("python/ssl/cert.pem").path
+                switch manifestResult {
+                case .failure(let error):
+                    self.finish(false,(error as NSError).localizedDescription,completion)
+                case .success(let m):
+                    let connected: (Bool,Bool,Bool)->Void = { [weak self] good,absent,_ in
+                        guard let self=self,!self.stopped else {return}
+                        if good {self.finish(true,"verified_existing_service",completion);return}
+                        guard absent,self.startRequested else {self.finish(false,absent ? "service_unavailable":"foreign_or_unverified_service",completion);return}
+                        if let child=self.child,child.isRunning {self.finish(false,"owned_service_not_ready",completion);return}
+                        do {
+                            // m.version == 2 为同步直连启动，刚刚已完成完整清单与签名校验，避免 0ms 内重复哈希 17MB Python 与全部源码。
+                            if m.version != 2 {
+                                _=try self.verifiedManifest(verifyBundleSignature: false)
+                            }
+                            let p=Process();p.executableURL=URL(fileURLWithPath:m.python_executable)
+                            p.currentDirectoryURL=URL(fileURLWithPath:m.release_directory)
+                            let listener = m.version==2 ? try self.reserveListener():nil
+                            p.arguments=Array(Self.serviceArguments(m).dropFirst())
+                            if let listener=listener {p.standardInput=listener}
+                            p.environment=["HOME":DesktopProfile.userHome.path,"PATH":"/usr/bin:/bin","LANG":"en_US.UTF-8","PYTHONNOUSERSITE":"1","PYTHONDONTWRITEBYTECODE":"1","CAMPUSKEEP_CONFIG":m.config_path]
+                            if DesktopProfile.channelBuild, let resources=Bundle.main.resourceURL {
+                                let resolvedResources=URL(fileURLWithPath:Self.canonicalPath(resources.path))
+                                if m.python_executable.hasPrefix(resolvedResources.appendingPathComponent("python/bin/").path) {
+                                    p.environment?["SSL_CERT_FILE"]=resolvedResources.appendingPathComponent("python/ssl/cert.pem").path
+                                }
+                            }
+                            p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
+                            let logs=URL(fileURLWithPath:m.config_path).deletingLastPathComponent().appendingPathComponent("logs").path
+                            if let directory=try? self.securePath(logs,directory:true),
+                               directory.st_uid==getuid(),directory.st_mode & 0o077==0 {
+                                let fd=open(logs+"/service.log",O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0o600)
+                                var info=stat()
+                                if fd>=0,fstat(fd,&info)==0,info.st_uid==getuid(),info.st_nlink==1,
+                                   info.st_mode & S_IFMT==S_IFREG,info.st_mode & 0o077==0 {
+                                    p.standardError=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+                                } else {
+                                    if fd>=0 {close(fd)}
+                                    if DesktopProfile.offlineRC { try self.fail("rc_private_logs_required") }
+                                }
+                            } else if DesktopProfile.offlineRC {
+                                try self.fail("rc_private_logs_required")
+                            }
+                            self.child=p
+                            self.recordChild(p,"launch_requested")
+                            try p.run()
+                            try? listener?.close()
+                            self.recordChild(p,"child_started")
+                            self.waitReady(m,startedAt:Date(),deadline:Date().addingTimeInterval(DesktopProfile.offlineRC ? 35 : 25),completion:completion)
+                        } catch {
+                            if let p=self.child {self.recordChild(p,"launch_failed")}
+                            let detail = (error as NSError).localizedDescription
+                            self.finish(false, detail.isEmpty ? "owned_service_start_failed" : detail, completion)
                         }
                     }
-                    p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
-                    let logs=URL(fileURLWithPath:m.config_path).deletingLastPathComponent().appendingPathComponent("logs").path
-                    if let directory=try? self.securePath(logs,directory:true),
-                       directory.st_uid==getuid(),directory.st_mode & 0o077==0 {
-                        let fd=open(logs+"/service.log",O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0o600)
-                        var info=stat()
-                        if fd>=0,fstat(fd,&info)==0,info.st_uid==getuid(),info.st_nlink==1,
-                           info.st_mode & S_IFMT==S_IFREG,info.st_mode & 0o077==0 {
-                            p.standardError=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
-                        } else {
-                            if fd>=0 {close(fd)}
-                            if DesktopProfile.offlineRC { try self.fail("rc_private_logs_required") }
-                        }
-                    } else if DesktopProfile.offlineRC {
-                        try self.fail("rc_private_logs_required")
-                    }
-                    self.child=p
-                    self.recordChild(p,"launch_requested")
-                    try p.run()
-                    try? listener?.close()
-                    self.recordChild(p,"child_started")
-                    self.waitReady(m,startedAt:Date(),deadline:Date().addingTimeInterval(DesktopProfile.offlineRC ? 35 : 25),completion:completion)
-                } catch {
-                    if let p=self.child {self.recordChild(p,"launch_failed")}
-                    let detail = (error as NSError).localizedDescription
-                    self.finish(false, detail.isEmpty ? "owned_service_start_failed" : detail, completion)
+                    if m.version==2 && self.child?.isRunning != true {connected(false,true,false)}
+                    else {self.probe(m,completion:connected)}
                 }
             }
-            if m.version==2 && self.child?.isRunning != true {connected(false,true,false)}
-            else {probe(m,completion:connected)}
-        } catch {finish(false,(error as NSError).localizedDescription,completion)}
+        }
     }
     private func finish(_ good:Bool,_ code:String,_ completion:(Bool,String)->Void) {
         let callbacks=waiting;waiting=[];busy=false;startRequested=false;diagnostic=code

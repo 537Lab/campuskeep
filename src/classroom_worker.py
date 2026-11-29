@@ -17,13 +17,13 @@ def run(root,recordings,sid):
         if row['status']=='transcribed' and row.get('source_sha256')==before:return {'status':'already_transcribed'}
         settings=load(course/'词表/配置.json',{'language':None,'prompt_file':'Initial_Prompt.txt'})
         prompt_path=course/'词表'/settings.get('prompt_file','Initial_Prompt.txt')
-        prompt=prompt_path.read_text().strip() if prompt_path.exists() else ''
+        prompt=prompt_path.read_text(encoding='utf-8').strip() if prompt_path.exists() else ''
         output=course/'02_转写'/(source.stem+'_'+before[:8])
         if (output/'暂停.json').exists():raise Deferred('user_paused')
         config_id=hashlib.sha256((prompt+str(settings.get('language'))+'offline-engine-v1').encode()).hexdigest()[:8]
         attempt=output/('run_'+config_id);attempt.mkdir(parents=True,exist_ok=True)
         os.environ.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',BUZZ_DISABLE_TELEMETRY='1')
-        (attempt/'使用的词表.txt').write_text(prompt+'\n')
+        (attempt/'使用的词表.txt').write_text(prompt+'\n',encoding='utf-8')
         srts,duration=engine.transcribe(source,attempt,prompt,settings.get('language'),dict(os.environ))
         ensure_awake(force=True)
         if (output/'暂停.json').exists():raise Deferred('user_paused')
@@ -31,7 +31,7 @@ def run(root,recordings,sid):
         if engine.digest(source)!=before:raise RuntimeError('source_changed')
         manifest=load(attempt/'engine_manifest.json',{})
         info={'source':str(source),'source_sha256':before,'engine':manifest.get('engine','offline_transcriber'),'language':settings.get('language') or 'auto','prompt_file':str(prompt_path),'completed_at':datetime.datetime.now().astimezone().isoformat(),'srt_files':[str(p.relative_to(output)) for p in srts],'checks':checks,'quality':'原始机器转写，非人工校对稿','audio_duration_seconds':duration}
-        tmp=output/'完成.tmp.json';tmp.write_text(json.dumps(info,ensure_ascii=False,indent=2));tmp.replace(output/'完成.json')
+        tmp=output/'完成.tmp.json';tmp.write_text(json.dumps(info,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(output/'完成.json')
         return {'status':'transcribed','duration':duration}
 if __name__=='__main__':
     try:print(json.dumps(run(*sys.argv[1:]),ensure_ascii=False))
