@@ -114,15 +114,44 @@ def _validate_download_url(url):
 
 
 def _safe_extract_zip(zip_path, dest_dir):
-    """安全解压 ZIP，严格防御 Zip Slip 目录穿越与符号链接逃逸。"""
+    """安全解压 ZIP：严格防御 Zip Slip 与符号链接逃逸，并完整还原 macOS/POSIX 符号链接与可执行权限位。"""
+    import stat as _stat
     dest = Path(dest_dir).resolve()
     dest.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        entries = zf.infolist()
+        for info in entries:
             member_path = (dest / info.filename).resolve()
             if not member_path.is_relative_to(dest):
                 raise ValueError("update_unsafe_archive_path")
-        zf.extractall(dest)
+        for info in entries:
+            if not info.filename or info.filename.startswith("__MACOSX/"):
+                continue
+            target = dest / info.filename
+            unix_mode = (info.external_attr >> 16) & 0o177777
+            if _stat.S_ISLNK(unix_mode):
+                link_target = zf.read(info).decode("utf-8")
+                if os.path.isabs(link_target):
+                    raise ValueError("update_unsafe_symlink_target")
+                resolved_link = (target.parent / link_target).resolve()
+                if not resolved_link.is_relative_to(dest):
+                    raise ValueError("update_unsafe_symlink_target")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                os.symlink(link_target, target)
+            elif info.is_dir() or _stat.S_ISDIR(unix_mode):
+                target.mkdir(parents=True, exist_ok=True)
+                if sys.platform != "win32":
+                    os.chmod(target, 0o755)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_fh, open(target, "wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh)
+                if sys.platform != "win32":
+                    perm = unix_mode & 0o777
+                    if perm:
+                        os.chmod(target, 0o755 if (perm & 0o111) else 0o644)
     return dest
 
 
@@ -151,6 +180,9 @@ def validate_staged_macos_app(stage_dir, expected_version, run_codesign=None):
     if expected_version and parse_semver(staged_ver) != parse_semver(expected_version):
         raise RuntimeError("update_version_mismatch")
     if run_codesign is not None:
+        for exe in (app / "Contents" / "MacOS" / "CampusKeep", app / "Contents" / "Resources" / "python" / "bin" / "python3.13"):
+            if not os.access(exe, os.X_OK):
+                raise RuntimeError(f"update_not_executable:{exe.name}")
         run_codesign(app)
     return app
 
@@ -403,27 +435,31 @@ class AppUpdater:
         return self.snapshot()
 
     def download_and_stage(self, auto_apply=True):
+        should_apply_ready = False
         with self._lock:
             st = dict(self._state)
             if st["status"] in ("downloading", "verifying", "applying"):
                 return st
-            # 若已完成下载与校验就绪且此次要求立即应用，直接执行替换重启
+            # 若已完成下载与校验就绪且此次要求立即应用，先释放锁再执行替换重启，避免不可重入锁自锁
             if st["status"] == "ready" and self._staged and auto_apply:
-                return self.apply_staged()
-            if not st.get("available") or not st.get("download_url"):
-                raise ValueError("update_not_available")
-            if not st["install_target"].get("supported"):
-                raise ValueError(st["install_target"].get("reason") or "update_inplace_unsupported")
-            download_url = _validate_download_url(st["download_url"])
-            expected_sha = st.get("sha256")
-            target_ver = st.get("latest_version")
-            target_info = dict(st["install_target"])
-            self._state.update(
-                status="downloading",
-                progress_bytes=0,
-                progress_percent=0,
-                message=f"正在下载 v{target_ver} 安装包…",
-            )
+                should_apply_ready = True
+            else:
+                if not st.get("available") or not st.get("download_url"):
+                    raise ValueError("update_not_available")
+                if not st["install_target"].get("supported"):
+                    raise ValueError(st["install_target"].get("reason") or "update_inplace_unsupported")
+                download_url = _validate_download_url(st["download_url"])
+                expected_sha = st.get("sha256")
+                target_ver = st.get("latest_version")
+                target_info = dict(st["install_target"])
+                self._state.update(
+                    status="downloading",
+                    progress_bytes=0,
+                    progress_percent=0,
+                    message=f"正在下载 v{target_ver} 安装包…",
+                )
+        if should_apply_ready:
+            return self.apply_staged()
 
         def worker():
             stage_root = self.private_dir / "tmp" / f"update-stage-{target_ver}-{int(time.time())}"

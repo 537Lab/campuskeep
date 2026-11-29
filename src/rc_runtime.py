@@ -497,9 +497,13 @@ def activate():
         raise ValueError('rc_isolation_required')
     private = root.parent
     for path in (private, root, config):
-        info = path.lstat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o077 or stat.S_ISLNK(info.st_mode):
-            raise ValueError('rc_private_permissions_required')
+        if sys.platform == 'win32':
+            from platform_compat import verify_safe_tree_windows
+            verify_safe_tree_windows(path)
+        else:
+            info = path.lstat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o077 or stat.S_ISLNK(info.st_mode):
+                raise ValueError('rc_private_permissions_required')
     value = json.loads(config.read_text(encoding="utf-8"))
     from demo_semester import enabled as demo_enabled
     DEMO = demo_enabled(root)
