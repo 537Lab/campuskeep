@@ -56,7 +56,8 @@ class DesktopReadClient:
         self.last_pages = []
         self.receipts = []
         self.api = None
-        self.opener = build_opener(ProxyHandler({}), HTTPSHandler(context=ssl.create_default_context()), NoRedirect())
+        # 允许常规系统 HTTP/HTTPS 代理，同时保持无自动重定向与严格 TLS 证书校验
+        self.opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), NoRedirect())
         self.terminal = False
         self.last_http_status = 0
         self.failed_paths = set()
@@ -79,7 +80,7 @@ class DesktopReadClient:
                 if request.get_method() != 'GET' or request.data is not None or request.full_url != url:
                     raise ValueError('get_required')
                 with manual_network():
-                    return self.opener.open(request, timeout=10)
+                    return self.opener.open(request, timeout=20)
             with canvas.API.request(self.api, url, boundary=dispatch) as response:
                 if response.status != 200 or response.geturl() != url:
                     raise ValueError('response_rejected')

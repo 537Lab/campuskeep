@@ -23,9 +23,9 @@ def build(output_dir: Path):
 
     src_modules = sorted(
         p.stem for p in (ROOT / 'src').glob('*.py')
-        if not p.stem.startswith(('c1_preflight', 'c2_'))
+        if not p.stem.startswith('c2_')
     )
-    hidden_modules = sorted(set(src_modules + ['c1_live', 'certifi', 'tools', 'tools.build_demo']))
+    hidden_modules = sorted(set(src_modules + ['c1_live', 'c1_redirects', 'c1_preflight', 'certifi', 'tools', 'tools.build_demo']))
     hidden_args = []
     for mod in hidden_modules:
         hidden_args.extend(['--hidden-import', mod])

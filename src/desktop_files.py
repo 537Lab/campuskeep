@@ -211,8 +211,7 @@ class DesktopDownload:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_name(target.name + '.part-' + uuid.uuid4().hex)
             url, host = checked_url(meta.get('url'))
-            if urlsplit(url).netloc != urlsplit(client.origin).netloc:
-                raise ValueError('download_file_unavailable')
+            same_origin_first_hop = urlsplit(url).netloc.lower() == urlsplit(client.origin).netloc.lower()
             seen = set(); digest = hashlib.sha256(); count = 0; magic = b''
             publish('正在获取 ' + entry['name'] + '…')
             for hop in range(7):
@@ -223,36 +222,51 @@ class DesktopDownload:
                 if client.used >= client.budget - 1:
                     raise ValueError('read_scope_exhausted')
                 client.used += 1
-                req = client.api.request(url, boundary=lambda req: req) if hop == 0 else Request(url, headers={'User-Agent': 'CampusKeep/1.0'})
-                with manual_network(), transport.open(req, timeout=10) as response:
-                    if response.status in (301, 302, 303, 307, 308):
-                        url, host = checked_url(response.headers.get('Location'), url)
-                        continue
-                    if response.status == 401:
-                        raise ValueError('canvas_auth_failed')
-                    if response.status in (403, 404):
-                        raise ValueError('download_access_denied')
-                    if response.status == 429:
-                        raise ValueError('canvas_rate_limited')
-                    if response.status != 200:
-                        raise ValueError('canvas_read_failed')
-                    if 'text/html' in response.headers.get('Content-Type', '').lower() and 'text/html' not in str(meta.get('content-type', '')):
-                        raise ValueError('download_content_invalid')
-                    with tmp.open('xb') as output:
-                        while True:
-                            check(); block = response.read(65536)
-                            if not block:
-                                break
-                            count += len(block)
-                            if count > size or count > self.MAX_BYTES:
-                                raise ValueError('download_size_mismatch')
-                            magic = (magic + block)[:8]; digest.update(block); output.write(block)
-                        output.flush(); os.fsync(output.fileno())
-                    if count != size:
-                        raise ValueError('download_size_mismatch')
-                    if str(meta.get('filename', '')).lower().endswith('.pdf') and not magic.startswith(b'%PDF-'):
-                        raise ValueError('download_content_invalid')
-                    break
+                req = (client.api.request(url, boundary=lambda req: req)
+                       if (hop == 0 and same_origin_first_hop)
+                       else Request(url, headers={'User-Agent': 'CampusKeep/1.0'}))
+                try:
+                    with manual_network(), transport.open(req, timeout=30) as response:
+                        if response.status in (301, 302, 303, 307, 308):
+                            url, host = checked_url(response.headers.get('Location'), url)
+                            continue
+                        if response.status == 401:
+                            raise ValueError('canvas_auth_failed')
+                        if response.status in (403, 404):
+                            raise ValueError('download_access_denied')
+                        if response.status == 429:
+                            raise ValueError('canvas_rate_limited')
+                        if response.status != 200:
+                            raise ValueError('canvas_read_failed')
+                        if 'text/html' in response.headers.get('Content-Type', '').lower() and 'text/html' not in str(meta.get('content-type', '')):
+                            raise ValueError('download_content_invalid')
+                        with tmp.open('xb') as output:
+                            while True:
+                                check(); block = response.read(65536)
+                                if not block:
+                                    break
+                                count += len(block)
+                                if count > size or count > self.MAX_BYTES:
+                                    raise ValueError('download_size_mismatch')
+                                magic = (magic + block)[:8]; digest.update(block); output.write(block)
+                            output.flush(); os.fsync(output.fileno())
+                        if count != size:
+                            raise ValueError('download_size_mismatch')
+                        if str(meta.get('filename', '')).lower().endswith('.pdf') and not magic.startswith(b'%PDF-'):
+                            raise ValueError('download_content_invalid')
+                        break
+                except TimeoutError:
+                    raise ValueError('download_expired') from None
+                except OSError as net_err:
+                    import ssl as _ssl
+                    if isinstance(net_err, _ssl.SSLError):
+                        raise ValueError('download_ssl_error') from None
+                    raise ValueError('canvas_network_failed') from None
+                except Exception as net_err:
+                    import http.client as _hc
+                    if isinstance(net_err, _hc.HTTPException):
+                        raise ValueError('canvas_network_failed') from None
+                    raise
             else:
                 raise ValueError('download_redirect_limit')
             check()
@@ -306,11 +320,13 @@ class DesktopDownload:
                     self.save(state)
                 publish(f'准备获取 {entry["name"]}…')
                 try:
-                    file_key, count = self._download_single(entry, client, transport, principal, publish, time.monotonic() + 120)
+                    file_key, count = self._download_single(entry, client, transport, principal, publish, time.monotonic() + 300)
                     done += 1; total_bytes += count
                     state['files'][entry['key']] = {'status': 'success', 'file_key': file_key, 'message': '已保存到本机'}
                 except Exception as err:
+                    import sys as _sys
                     code = str(err)
+                    print(f'[CampusKeep download_batch_error] type={type(err).__name__} code={code}', file=_sys.stderr, flush=True)
                     failed += 1
                     state['files'][entry['key']] = {'status': 'failed', 'message': self.failure(err)}
                     if code in ('canvas_auth_failed', 'canvas_rate_limited', 'account_changed', 'read_scope_exhausted'):
@@ -347,14 +363,17 @@ class DesktopDownload:
             'download_version_changed': '文件版本已变化，本次未获取新版本。请返回资料列表重新核对并确认。',
             'download_file_unavailable': '当前文件信息无法确认，请更新课程目录或打开 Canvas。',
             'download_access_denied': 'Canvas 暂未允许获取这个文件，请在 Canvas 确认权限。',
-            'download_expired': '本次获取超时，未保存为可用文件。请重新确认后获取。',
+            'download_expired': '本次获取超时，未保存为可用文件。请检查网络或代理后重试。',
+            'download_ssl_error': '下载连接证书校验未通过，请检查网络代理或系统时间后重试。',
+            'dns_non_public': '文件下载域名解析到了受限内网地址，请检查 VPN/代理设置后重试。',
+            'redirect_url_invalid': 'Canvas 返回的下载地址格式异常，请在 Canvas 网页端直接下载。',
             'local_files_unavailable': '本机文件目录暂不可读取，校验尚未完成；现有文件保留。请稍后重新查看本机状态。',
             'local_file_not_found': '本机文件身份暂无法确认，校验尚未完成；现有文件保留。请重新核对本机资料。',
             'local_file_changed': '本机文件或目录绑定在校验时发生变化；现有文件保留，暂未通过本机校验。请重新核对本机资料。',
         }.get(str(error), DesktopSync.failure(error))
 
     def run(self, entry, client=None, transport=None):
-        import hashlib, os, time
+        import hashlib, http.client, os, ssl, sys, time
         from urllib.parse import urlsplit
         from urllib.request import Request
         from local_files import version, Catalog
@@ -365,7 +384,7 @@ class DesktopDownload:
         state = self.state(); tmp = None
         client = client or self.desktop.read_client(budget=10)
         transport = transport or PinnedTransport()
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + 300
         def check():
             if time.monotonic() >= deadline: raise ValueError('download_expired')
         def publish(message):
@@ -397,8 +416,7 @@ class DesktopDownload:
             # Start with the fresh exact-file URL from Canvas. Redirects carry
             # no Canvas credentials, even when they return to the same origin.
             url, host = checked_url(meta.get('url'))
-            if urlsplit(url).netloc != urlsplit(client.origin).netloc:
-                raise ValueError('download_file_unavailable')
+            same_origin_first_hop = urlsplit(url).netloc.lower() == urlsplit(client.origin).netloc.lower()
             seen = set(); digest = hashlib.sha256(); count = 0; magic = b''
             publish('正在获取 ' + entry['name'] + '…')
             for hop in range(7):
@@ -407,29 +425,38 @@ class DesktopDownload:
                 seen.add(url)
                 if client.used >= client.budget - 1: raise ValueError('read_scope_exhausted')
                 client.used += 1
-                req = client.api.request(url, boundary=lambda req: req) if hop == 0 else Request(url, headers={'User-Agent': 'CampusKeep/1.0'})
-                with manual_network(), transport.open(req, timeout=10) as response:
-                    if response.status in (301, 302, 303, 307, 308):
-                        url, host = checked_url(response.headers.get('Location'), url)
-                        continue
-                    if response.status == 401: raise ValueError('canvas_auth_failed')
-                    if response.status in (403, 404): raise ValueError('download_access_denied')
-                    if response.status == 429: raise ValueError('canvas_rate_limited')
-                    if response.status != 200: raise ValueError('canvas_read_failed')
-                    if 'text/html' in response.headers.get('Content-Type', '').lower() and 'text/html' not in str(meta.get('content-type', '')):
-                        raise ValueError('download_content_invalid')
-                    with tmp.open('xb') as output:
-                        while True:
-                            check(); block = response.read(65536)
-                            if not block: break
-                            count += len(block)
-                            if count > size or count > self.MAX_BYTES: raise ValueError('download_size_mismatch')
-                            magic = (magic + block)[:8]; digest.update(block); output.write(block)
-                        output.flush(); os.fsync(output.fileno())
-                    if count != size: raise ValueError('download_size_mismatch')
-                    if str(meta.get('filename', '')).lower().endswith('.pdf') and not magic.startswith(b'%PDF-'):
-                        raise ValueError('download_content_invalid')
-                    break
+                req = (client.api.request(url, boundary=lambda req: req)
+                       if (hop == 0 and same_origin_first_hop)
+                       else Request(url, headers={'User-Agent': 'CampusKeep/1.0'}))
+                try:
+                    with manual_network(), transport.open(req, timeout=30) as response:
+                        if response.status in (301, 302, 303, 307, 308):
+                            url, host = checked_url(response.headers.get('Location'), url)
+                            continue
+                        if response.status == 401: raise ValueError('canvas_auth_failed')
+                        if response.status in (403, 404): raise ValueError('download_access_denied')
+                        if response.status == 429: raise ValueError('canvas_rate_limited')
+                        if response.status != 200: raise ValueError('canvas_read_failed')
+                        if 'text/html' in response.headers.get('Content-Type', '').lower() and 'text/html' not in str(meta.get('content-type', '')):
+                            raise ValueError('download_content_invalid')
+                        with tmp.open('xb') as output:
+                            while True:
+                                check(); block = response.read(65536)
+                                if not block: break
+                                count += len(block)
+                                if count > size or count > self.MAX_BYTES: raise ValueError('download_size_mismatch')
+                                magic = (magic + block)[:8]; digest.update(block); output.write(block)
+                            output.flush(); os.fsync(output.fileno())
+                        if count != size: raise ValueError('download_size_mismatch')
+                        if str(meta.get('filename', '')).lower().endswith('.pdf') and not magic.startswith(b'%PDF-'):
+                            raise ValueError('download_content_invalid')
+                        break
+                except TimeoutError:
+                    raise ValueError('download_expired') from None
+                except ssl.SSLError:
+                    raise ValueError('download_ssl_error') from None
+                except (OSError, http.client.HTTPException):
+                    raise ValueError('canvas_network_failed') from None
             else: raise ValueError('download_redirect_limit')
             check()
             if client.get('/api/v1/users/self/profile')['data'].get('id') != principal: raise ValueError('account_changed')
@@ -454,6 +481,7 @@ class DesktopDownload:
             state['files'][entry['key']].update(file_key=current['key'])
             publish('已保存到本机，可离线打开。')
         except Exception as error:
+            print(f'[CampusKeep download_error] type={type(error).__name__} code={error}', file=sys.stderr, flush=True)
             state.update(status='failed', finished_at=now()); publish(self.failure(error))
         finally:
             if tmp is not None: tmp.unlink(missing_ok=True)

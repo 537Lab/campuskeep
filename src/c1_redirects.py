@@ -8,10 +8,21 @@ import re
 import socket
 import ssl
 import sys
+import urllib.error
+import urllib.request
 from urllib.parse import urlsplit, urljoin
 import c1_preflight as g
 
 _LOADED_CODE=sys._getframe().f_code
+# Clash / Mihomo / Surge / Shadowrocket 等 TUN 模式使用的 RFC 2544 Fake-IP 虚拟段
+_FAKE_IP_NET=ipaddress.ip_network('198.18.0.0/15')
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止自动跟随重定向，把 3xx 响应原样交回上层逐跳校验。"""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
 
 def checked_url(value, base=None):
     g.require(type(value) is str and 0<len(value)<=16384 and not re.search(r'[\\\x00-\x20\x7f]',value)
@@ -20,7 +31,7 @@ def checked_url(value, base=None):
     try:
         u=urlsplit(value);host=u.hostname;port=u.port
         valid=(u.scheme=='https' and host and not u.username and not u.password and not u.fragment
-               and port in (None,443) and u.netloc in (host,host+':443')
+               and port in (None,443) and u.netloc.lower() in (host,host+':443')
                and re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?',host)
                and '.' in host and all(part and len(part)<=63 and not part.startswith('-') and not part.endswith('-') for part in host.split('.')))
         g.require(valid,'redirect_url_invalid')
@@ -31,22 +42,35 @@ def checked_url(value, base=None):
     return value,host
 
 
+def _is_allowed_remote_ip(ip):
+    """放行公网 IP 与本地代理 TUN Fake-IP（198.18.0.0/15），严格拦截一切内网/回环/元数据地址。"""
+    if ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+        return False
+    if getattr(ip,'ipv4_mapped',None) or getattr(ip,'sixtofour',None) or getattr(ip,'teredo',None):
+        return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET:
+        return True
+    return bool(ip.is_global and not ip.is_reserved)
+
+
 def public_addresses(host):
     rows=socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)
     g.require(bool(rows),'dns_empty')
-    result=[]
+    v4=[]; v6=[]
     for family,kind,proto,canon,address in rows:
         ip=ipaddress.ip_address(address[0])
-        g.require(ip.is_global and not ip.is_multicast and not ip.is_reserved
-                  and not ip.is_loopback and not ip.is_link_local and not ip.is_unspecified
-                  and not getattr(ip,'ipv4_mapped',None) and not getattr(ip,'sixtofour',None) and not getattr(ip,'teredo',None),'dns_non_public')
+        g.require(_is_allowed_remote_ip(ip),'dns_non_public')
         g.require(family in (socket.AF_INET,socket.AF_INET6),'dns_family_rejected')
-        if (family,str(ip)) not in result:result.append((family,str(ip)))
-    return tuple(result)
+        item=(family,str(ip))
+        if family==socket.AF_INET:
+            if item not in v4:v4.append(item)
+        else:
+            if item not in v6:v6.append(item)
+    return tuple(v4+v6)
 
 
 class PinnedHTTPS(http.client.HTTPSConnection):
-    def __init__(self,host,pin,timeout=10):
+    def __init__(self,host,pin,timeout=30):
         super().__init__(host,443,timeout=timeout,context=ssl.create_default_context())
         self.pin=pin
     def connect(self):
@@ -67,21 +91,64 @@ class Response:
     def read(self,n):return self.response.read(n)
     def geturl(self):return self.url
     def close(self):
-        self.response.close();self.connection.close()
+        try:self.response.close()
+        finally:
+            if self.connection is not None:self.connection.close()
     def __enter__(self):return self
     def __exit__(self,*args):self.close()
 
 
+def _system_https_proxy(host):
+    """检查系统是否配置了对该目标生效的 HTTP/HTTPS 代理。"""
+    try:
+        proxies=urllib.request.getproxies()
+    except Exception:
+        return None
+    if not proxies:
+        return None
+    if urllib.request.proxy_bypass(host):
+        return None
+    proxy=proxies.get('https') or proxies.get('all')
+    if not proxy:
+        return None
+    scheme=urlsplit(proxy).scheme.lower()
+    if scheme not in ('http','https'):
+        return None
+    return {'https':proxy}
+
+
 class PinnedTransport:
-    def open(self,req,timeout=10):
+    def open(self,req,timeout=30):
         url,host=checked_url(req.full_url)
-        pins=public_addresses(host) # all returned addresses checked; connect one, no retry
-        c=PinnedHTTPS(host,pins[0],timeout)
+        headers=dict(req.header_items())
+        g.require(set(k.lower() for k in headers)<={'user-agent','authorization','accept'},'wire_headers_rejected')
+        proxy_map=_system_https_proxy(host)
+        if proxy_map:
+            opener=urllib.request.build_opener(
+                urllib.request.ProxyHandler(proxy_map),
+                urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+                _NoRedirectHandler(),
+            )
+            clean_req=urllib.request.Request(url,headers=headers,method='GET')
+            try:
+                resp=opener.open(clean_req,timeout=timeout)
+                return Response(None,resp,url)
+            except urllib.error.HTTPError as err:
+                # 3xx/4xx/5xx 交回调用方统一按 status 处理（含 301/302/303/307/308 重定向）
+                return Response(None,err,url)
+        pins=public_addresses(host)
         u=urlsplit(url)
-        try:
-            headers=dict(req.header_items())
-            g.require(set(k.lower() for k in headers)<={'user-agent','authorization','accept'},'wire_headers_rejected')
-            c.request('GET',(u.path or '/')+(('?' + u.query) if u.query else ''),headers=headers)
-            return Response(c,c.getresponse(),url)
-        except Exception:
-            c.close();raise
+        target_path=(u.path or '/')+(('?' + u.query) if u.query else '')
+        last_err=None
+        for pin in pins[:3]:
+            c=PinnedHTTPS(host,pin,timeout)
+            try:
+                c.request('GET',target_path,headers=headers)
+                return Response(c,c.getresponse(),url)
+            except (OSError,TimeoutError,http.client.HTTPException) as err:
+                c.close()
+                last_err=err
+                continue
+            except Exception:
+                c.close();raise
+        raise last_err if last_err is not None else OSError('download_connect_failed')
