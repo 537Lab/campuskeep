@@ -123,10 +123,10 @@ jobs:
           svc_log = pathlib.Path.home() / 'Library/Application Support/CampusKeep/Stable/logs/service.log'
           opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-          def launch_and_verify(label):
+          def launch_and_verify(label, target_app=app):
               if rt_file.exists():
                   rt_file.unlink()
-              proc = subprocess.Popen([str(app / 'Contents/MacOS/CampusKeep')])
+              proc = subprocess.Popen([str(target_app / 'Contents/MacOS/CampusKeep')])
               ready_rt = None
               for _ in range(50):
                   if proc.poll() is not None:
@@ -147,7 +147,7 @@ jobs:
               if not ready_rt:
                   log_txt = svc_log.read_text(errors='ignore')[-2000:] if svc_log.is_file() else '(no service.log)'
                   proc.kill()
-                  raise RuntimeError(f'{label}: native CampusKeep failed to launch from /Applications; rc={proc.poll()} log={log_txt}')
+                  raise RuntimeError(f'{label}: native CampusKeep failed to launch from {target_app}; rc={proc.poll()} log={log_txt}')
               port = ready_rt['port']
               with opener.open(f'http://127.0.0.1:{port}/', timeout=5) as r:
                   assert r.status == 200 and b'CampusKeep' in r.read()
@@ -157,7 +157,19 @@ jobs:
               print(f'{label}: PASS port={port} child_pid={ready_rt["pid"]}')
               return proc, ready_rt
 
-          # Pass 1: brand-new clean macOS user first launch from /Applications
+          # Pass 0: brand-new clean macOS user first launch from /tmp symlinked path (simulates /tmp & /var AppTranslocation realpath)
+          p0, rt0 = launch_and_verify('CLEAN_TMP_SYMLINK_LAUNCH', pathlib.Path('/tmp/ck-mac-smoke/CampusKeep.app'))
+          p0.terminate()
+          try: p0.wait(timeout=5)
+          except subprocess.TimeoutExpired: p0.kill()
+          for _ in range(30):
+              try:
+                  os.kill(int(rt0['pid']), 0)
+                  time.sleep(0.2)
+              except ProcessLookupError:
+                  break
+
+          # Pass 1: clean macOS user launch from /Applications
           p1, rt1 = launch_and_verify('CLEAN_FIRST_LAUNCH')
           # Simulate abrupt host crash (SIGKILL) and verify watchdog cleans up child & second launch recovers cleanly
           p1.kill()

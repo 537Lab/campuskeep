@@ -74,9 +74,18 @@ final class LocalService {
         return URLSession(configuration:c,delegate:sessionDelegate,delegateQueue:nil)
     }()
     private func fail(_ code:String) throws -> Never { throw NSError(domain:"CampusKeepLocalService",code:1,userInfo:[NSLocalizedDescriptionKey:code]) }
+    /// 使用 POSIX realpath 展开系统级软链（如 /tmp -> /private/tmp、/var -> /private/var），
+    /// 避免 macOS Foundation 的 URL.resolvingSymlinksInPath() 漏展开 /var 导致 AppTranslocation 与 /tmp 误判 unsafe_ancestor。
+    static func canonicalPath(_ path:String) -> String {
+        if let resolved = Darwin.realpath(path, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        return URL(fileURLWithPath:path).standardized.resolvingSymlinksInPath().path
+    }
     private func securePath(_ path:String, directory:Bool, mutable:Bool=false) throws -> stat {
         guard path.hasPrefix("/"), URL(fileURLWithPath:path).standardized.path == path,
-              URL(fileURLWithPath:path).resolvingSymlinksInPath().path == path else { try fail("unsafe_path") }
+              Self.canonicalPath(path) == path else { try fail("unsafe_path") }
         let isTranslocated = path.contains("/AppTranslocation/")
         var ancestor=URL(fileURLWithPath:path).deletingLastPathComponent().path
         while ancestor != "/" {
@@ -101,7 +110,7 @@ final class LocalService {
         guard let url=Bundle.main.url(forResource:"ServiceManifest",withExtension:"json") else { try fail("trusted_manifest_missing") }
         if verifyBundleSignature {
             let check=Process();check.executableURL=URL(fileURLWithPath:"/usr/bin/codesign")
-            check.arguments=["--verify","--deep","--strict",Bundle.main.bundlePath]
+            check.arguments=["--verify","--deep","--strict",Self.canonicalPath(Bundle.main.bundlePath)]
             check.standardOutput=FileHandle.nullDevice;check.standardError=FileHandle.nullDevice
             try check.run()
             let sealDeadline=Date().addingTimeInterval(DesktopProfile.offlineRC ? 25 : 20)
@@ -117,21 +126,23 @@ final class LocalService {
                   let directory=Bundle.main.object(forInfoDictionaryKey:"CampusKeepDataDirectory") as? String,
                   directory == (DesktopProfile.channel == "beta" ? "Beta":"Stable"),
                   let resources=Bundle.main.resourceURL else {try fail("channel_manifest_invalid")}
-            let resolvedResources=resources.resolvingSymlinksInPath()
+            let resolvedResources=URL(fileURLWithPath:Self.canonicalPath(resources.path))
             let release=resolvedResources.appendingPathComponent("service")
             // Current portable builds bind a regular executable inside the signed App.
             // Absolute paths remain readable only for rollback of historic channel builds.
             let python:String
-            if m.python_executable.hasPrefix("/") {python=m.python_executable}
+            if m.python_executable.hasPrefix("/") {python=Self.canonicalPath(m.python_executable)}
             else {
                 guard m.python_executable.hasPrefix("python/bin/"),
                       !m.python_executable.split(separator:"/").contains("..") else {try fail("channel_python_invalid")}
-                python=resolvedResources.appendingPathComponent(m.python_executable).path
+                python=Self.canonicalPath(resolvedResources.appendingPathComponent(m.python_executable).path)
             }
-            let privateRoot=DesktopProfile.userHome.resolvingSymlinksInPath().appendingPathComponent("Library/Application Support/CampusKeep/"+directory)
+            let homeCanonical=URL(fileURLWithPath:Self.canonicalPath(DesktopProfile.userHome.path))
+            let privateRoot=homeCanonical.appendingPathComponent("Library/Application Support/CampusKeep/"+directory)
             try channelLock(privateRoot)
-            try initializeChannel(privateRoot)
-            let root=privateRoot.appendingPathComponent("data").path, config=privateRoot.appendingPathComponent("config.json").path
+            let canonicalPrivateRoot=try initializeChannel(privateRoot)
+            let root=Self.canonicalPath(canonicalPrivateRoot.appendingPathComponent("data").path)
+            let config=Self.canonicalPath(canonicalPrivateRoot.appendingPathComponent("config.json").path)
             let identity=try securePath(root,directory:true)
             m=ServiceManifest(version:2,python_executable:python,python_sha256:m.python_sha256,
                 release_directory:release.path,files:m.files,code_resources_sha256:m.code_resources_sha256,
@@ -174,10 +185,11 @@ final class LocalService {
               let data=try? JSONSerialization.data(withJSONObject:["event":event,"elapsed_ms":milliseconds,"pid":getpid()],options:[.sortedKeys]) else {return}
         try? FileHandle(fileDescriptor:fd,closeOnDealloc:false).write(contentsOf:data+Data("\n".utf8))
     }
-    private func initializeChannel(_ privateRoot:URL) throws {
+    private func initializeChannel(_ rawPrivateRoot:URL) throws -> URL {
         let fm=FileManager.default
-        let created = !fm.fileExists(atPath:privateRoot.path)
-        if created {try fm.createDirectory(at:privateRoot,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])}
+        let created = !fm.fileExists(atPath:rawPrivateRoot.path)
+        if created {try fm.createDirectory(at:rawPrivateRoot,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])}
+        let privateRoot=URL(fileURLWithPath:Self.canonicalPath(rawPrivateRoot.path))
         _=try securePath(privateRoot.path,directory:true)
         // Never adopt a nonempty, unidentified directory as a new writable channel.
         let marker=privateRoot.appendingPathComponent("channel.json")
@@ -205,11 +217,13 @@ final class LocalService {
             try JSONSerialization.data(withJSONObject:body,options:[.sortedKeys]).write(to:config,options:.atomic)
             try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:config.path)
         }
+        return privateRoot
     }
     private func channelLock(_ privateRoot:URL) throws {
         if channelLockFD>=0 {return}
-        let parent=privateRoot.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at:parent,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        let rawParent=privateRoot.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at:rawParent,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        let parent=URL(fileURLWithPath:Self.canonicalPath(rawParent.path))
         try? FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:parent.path)
         _=try securePath(parent.path,directory:true)
         let fd=open(parent.appendingPathComponent("."+privateRoot.lastPathComponent+".channel.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW|O_NONBLOCK,0o600)
@@ -261,7 +275,7 @@ final class LocalService {
         p.arguments=["-nP","-iTCP:\(DesktopProfile.port)","-sTCP:LISTEN","-Fpun"]
         let pipe=Pipe();p.standardOutput=pipe;p.standardError=FileHandle.nullDevice
         do {try p.run()} catch {return reject("inspection_launch_failed")}
-        let listenerDeadline=Date().addingTimeInterval(2)
+        let listenerDeadline=Date().addingTimeInterval(4)
         while p.isRunning && Date()<listenerDeadline {Thread.sleep(forTimeInterval:0.01)}
         if p.isRunning {p.terminate();return reject("inspection_timeout")}
         let data=pipe.fileHandleForReading.readDataToEndOfFile();p.waitUntilExit()
@@ -289,7 +303,9 @@ final class LocalService {
             guard offset<size else {return nil}
             let value=String(bytes:bytes[start..<offset],encoding:.utf8);offset += 1;return value
         }
-        guard let image=string(),image==m.python_executable else {return reject("image_mismatch")}
+        guard let rawImage=string() else {return reject("image_mismatch")}
+        let image=Self.canonicalPath(rawImage)
+        guard image==m.python_executable else {return reject("image_mismatch")}
         while offset<size,bytes[offset]==0 {offset += 1}
         var arguments=[String]()
         for _ in 0..<argc {guard let arg=string() else {return reject("argument_encoding_invalid")};arguments.append(arg)}
@@ -348,9 +364,11 @@ final class LocalService {
                     p.arguments=Array(Self.serviceArguments(m).dropFirst())
                     if let listener=listener {p.standardInput=listener}
                     p.environment=["HOME":DesktopProfile.userHome.path,"PATH":"/usr/bin:/bin","LANG":"en_US.UTF-8","PYTHONNOUSERSITE":"1","PYTHONDONTWRITEBYTECODE":"1","CAMPUSKEEP_CONFIG":m.config_path]
-                    if DesktopProfile.channelBuild, let resources=Bundle.main.resourceURL,
-                       m.python_executable.hasPrefix(resources.appendingPathComponent("python/bin/").path) {
-                        p.environment?["SSL_CERT_FILE"]=resources.appendingPathComponent("python/ssl/cert.pem").path
+                    if DesktopProfile.channelBuild, let resources=Bundle.main.resourceURL {
+                        let resolvedResources=URL(fileURLWithPath:Self.canonicalPath(resources.path))
+                        if m.python_executable.hasPrefix(resolvedResources.appendingPathComponent("python/bin/").path) {
+                            p.environment?["SSL_CERT_FILE"]=resolvedResources.appendingPathComponent("python/ssl/cert.pem").path
+                        }
                     }
                     p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
                     let logs=URL(fileURLWithPath:m.config_path).deletingLastPathComponent().appendingPathComponent("logs").path

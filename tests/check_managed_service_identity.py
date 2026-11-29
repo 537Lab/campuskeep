@@ -38,7 +38,9 @@ for rc in [false,true] {
     precondition(LocalService.shouldWaitForOwnedReadiness(running:true,beforeDeadline:true,absent:true,pending:false,offlineRC:rc))
     precondition(LocalService.shouldWaitForOwnedReadiness(running:true,beforeDeadline:true,absent:false,pending:true,offlineRC:rc))
 }
-print("PASS: 18 HTTP identity + 13 process rejection + 10 bounded readiness cases")
+precondition(LocalService.canonicalPath("/tmp") == "/private/tmp")
+precondition(LocalService.canonicalPath("/var") == "/private/var")
+print("PASS: 18 HTTP identity + 13 process rejection + 10 bounded readiness + 2 canonicalPath cases")
 '''
 
 def main():

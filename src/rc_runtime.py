@@ -509,7 +509,7 @@ def activate():
     if channel is not None:
         from app_channels import channel_root
         marker = json.loads((private/'channel.json').read_text(encoding="utf-8"))
-        if channel not in ('beta','stable') or private != channel_root(channel) or marker.get('channel') != channel or marker.get('version') != 1:
+        if channel not in ('beta','stable') or private != channel_root(channel).resolve() or marker.get('channel') != channel or marker.get('version') != 1:
             raise ValueError('channel_isolation_required')
     (private/'tmp').mkdir(mode=0o700, exist_ok=True)
     (private/'logs').mkdir(mode=0o700, exist_ok=True)

@@ -270,7 +270,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             guard message.frameInfo.isMainFrame,origin.protocol == "http",origin.host == "127.0.0.1",origin.port == DesktopProfile.port,
                   let current=web.url,current.host == "127.0.0.1",current.port == DesktopProfile.port,!windowClosed else {return}
             if message.body as? String == "ready" { presentPageIfReady() }
-            else if message.body as? String == "failed" { showConnectionError() }
+            else if message.body as? String == "failed" { showConnectionError("page_init_failed") }
             return
         }
         if message.name == "campuskeepAppearance" {
@@ -381,7 +381,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func webView(_ webView:WKWebView,decidePolicyFor response:WKNavigationResponse,decisionHandler:@escaping(WKNavigationResponsePolicy)->Void) {
         if response.isForMainFrame, let http=response.response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
-            decisionHandler(.cancel); showConnectionError(); return
+            decisionHandler(.cancel); showConnectionError("http_status_\(http.statusCode)"); return
         }
         decisionHandler(.allow)
     }
@@ -390,7 +390,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let failure=error as NSError
         // Closing the window or replacing a navigation deliberately cancels it.
         if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
-        showConnectionError()
+        showConnectionError("navigation_\(failure.code)")
     }
     func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) {
         navigationFailed(error)
@@ -402,7 +402,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // The document may have navigated since the last native menu action.
         if let fragment=webView.url?.fragment {route=fragment}
         hasLoadedPage=false;navigationFinished=false
-        if !windowClosed {showConnectionError()}
+        if !windowClosed {showConnectionError("web_content_terminated")}
     }
     func userNotificationCenter(_ center:UNUserNotificationCenter,didReceive response:UNNotificationResponse,withCompletionHandler completion:@escaping()->Void) {
         show(NativeNotificationCoordinator.destination(response.notification.request.content.userInfo));completion()

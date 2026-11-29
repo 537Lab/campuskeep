@@ -2,6 +2,13 @@
 
 所有正式版本的安装包与校验文件均可在 [GitHub Releases](https://github.com/537Lab/campuskeep/releases) 获取。
 
+## v6.10.9
+- **彻底修复 macOS 新用户首次双击打开报 `unsafe_ancestor` / `http://127.0.0.1:0/` 问题**：
+  - 将 Swift 原生路径规范化从 `URL.resolvingSymlinksInPath()` 替换为 POSIX `Darwin.realpath()`，解决 macOS 不展开 `/var -> /private/var`（Gatekeeper App Translocation 路径）与 `/tmp -> /private/tmp` 导致新用户从下载目录直接双击运行时被误判 `unsafe_ancestor` 的根因；
+  - 统一 `codesign` 路径、嵌入式 `SSL_CERT_FILE` 证书路径、`KERN_PROCARGS2` 进程路径以及 Python 侧 `channel_root().resolve()` 路径规范化；
+  - 补全网页加载失败、HTTP 异常与渲染进程异常时的精确诊断码透出；
+  - macOS 发布流水线同步增加 `/tmp` 软链路径与 `/Applications` 双路径零数据首次启动冒烟测试。
+
 ## v6.10.8
 - **关键修复**：修复 macOS 新用户首次冷启动打开应用时出现「无法连接 CampusKeep 本地页面 / `http://127.0.0.1:0/`」的严重问题：
   - 修复正式版在嵌入式 Python 首次冷启动超过 1.5 秒时被误判就绪失败并提前终止后端进程的核心缺陷；
