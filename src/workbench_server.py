@@ -633,7 +633,12 @@ def _start_parent_watchdog(server, initial_ppid):
                     server.shutdown()
                 except Exception:
                     pass
-                os.kill(os.getpid(), signal.SIGTERM)
+                # 给主线程优雅清理与退出窗口，避免向正在执行 finally 的主线程补发 SIGTERM
+                time.sleep(2.0)
+                try:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                except OSError:
+                    pass
                 return
     threading.Thread(target=_watch, daemon=True, name='campuskeep-parent-watchdog').start()
 
@@ -730,6 +735,7 @@ def main():
             try:server.serve_forever()
             except KeyboardInterrupt:pass
             finally:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 wb.closed=True
                 wb.briefs.closed=True
                 if wb.process and wb.process.poll() is None:

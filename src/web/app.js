@@ -3430,7 +3430,7 @@
           <div class="wizard-howto-title">如何获取 Canvas Access Token？（约 30 秒）</div>
           <ol>
             <li>在下方输入学校 Canvas 网址（如 <code>https://canvas.university.edu</code>），点击「打开学校 Token 页面」。</li>
-            <li>在浏览器登录 Canvas，滚到页面底部「已批准的集成 / Approved Integrations」点击「新建访问令牌」。</li>
+            <li>在浏览器登录 Canvas，滚到页面底部「已批准的集成 / Approved Integrations」点击「新建访问令牌」（有效期留空或选最长时间即可，到期后随时可在设置里无缝更新）。</li>
             <li>将生成的一串令牌复制粘贴到下方输入框，点击「保存并获取课程」。</li>
           </ol>
         </div>

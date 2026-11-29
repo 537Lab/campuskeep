@@ -32,8 +32,7 @@ def setup(wb, desktop, body):
         path = wb.root.parent / 'config.json'
         current = json.loads(path.read_text(encoding="utf-8"))
         cur_url = (current.get('canvas_url') or '').strip()
-        has_bound_principal = bool(wb.store.setting('desktop_principal'))
-        if cur_url not in ('', 'https://canvas.example.invalid', origin) and (current.get('rc2_desktop') is True and has_bound_principal):
+        if cur_url not in ('', 'https://canvas.example.invalid', origin) and (current.get('rc2_desktop') is True or wb.store.setting('desktop_principal')):
             raise ValueError('canvas_existing_workspace_origin_locked')
         updated = dict(current, canvas_url=origin, rc2_desktop=True)
         atomic(path, packed(updated))
