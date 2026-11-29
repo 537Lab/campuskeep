@@ -59,7 +59,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             self.web.stopLoading(); self.showConnectionError("connection_timeout")
         }
         connectionDeadline = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 35 : 15), execute: deadline)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 40 : 30), execute: deadline)
         localService.connect(allowStart:true) { [weak self] good,code in
             guard let self=self,self.connectionGeneration==generation,!self.windowClosed else {return}
             guard good else {self.showConnectionError(code);return}
@@ -76,8 +76,13 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private func showConnectionError(_ code: String = "") {
         serviceNeedsRefresh = true
         finishConnection()
-        let codeLine = code.isEmpty ? "" : "\n诊断码 / Code: \(code)"
-        showStatus("无法连接 CampusKeep 本地页面。现有资料保留。\n请点击重新连接以重试；未经验证的服务不会加载。\n本机地址：http://127.0.0.1:\(DesktopProfile.port)/\(codeLine)\n\nLocal service unavailable. Reconnect retries the trusted local service.", canRetry: true)
+        let effectiveCode = code.isEmpty ? localService.diagnostic : code
+        let codeLine = effectiveCode.isEmpty || effectiveCode == "not_checked" ? "" : "\n诊断码 / Code: \(effectiveCode)"
+        let addrLine = DesktopProfile.port > 0 ? "\n本机地址：http://127.0.0.1:\(DesktopProfile.port)/" : ""
+        let hint = effectiveCode == "channel_in_use_or_upgrading"
+            ? "\n检测到另一个 CampusKeep 实例正在运行，请先退出旧窗口后重试。"
+            : ""
+        showStatus("无法连接 CampusKeep 本地页面。现有资料保留。\n请点击重新连接以重试；未经验证的服务不会加载。\(addrLine)\(codeLine)\(hint)\n\nLocal service unavailable. Reconnect retries the trusted local service.", canRetry: true)
     }
     func createWindow() {
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:1180,height:820),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
@@ -184,10 +189,11 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         alert.runModal()
     }
     private func recheckService(refresh:Bool=false) {
-        guard !windowClosed,connectionDeadline == nil,!localService.isChecking else {return}
-        localService.connect(allowStart:false) { [weak self] good,_ in
+        // 尚未成功打开页面前，绝不用 allowStart:false 覆盖首次启动状态或抹掉诊断码。
+        guard hasLoadedPage,!windowClosed,connectionDeadline == nil,!localService.isChecking else {return}
+        localService.connect(allowStart:false) { [weak self] good,code in
             guard let self=self,!self.windowClosed else {return}
-            if !good {self.showConnectionError()}
+            if !good {self.showConnectionError(code)}
             else if self.hasLoadedPage && (refresh || self.serviceNeedsRefresh) {
                 self.serviceNeedsRefresh=false
                 self.web.evaluateJavaScript("refresh();if(typeof advanceReminderClock==='function')advanceReminderClock();notificationStatusRequested=false;if(typeof requestNotificationStatus==='function')requestNotificationStatus()")

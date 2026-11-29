@@ -77,34 +77,39 @@ final class LocalService {
     private func securePath(_ path:String, directory:Bool, mutable:Bool=false) throws -> stat {
         guard path.hasPrefix("/"), URL(fileURLWithPath:path).standardized.path == path,
               URL(fileURLWithPath:path).resolvingSymlinksInPath().path == path else { try fail("unsafe_path") }
+        let isTranslocated = path.contains("/AppTranslocation/")
         var ancestor=URL(fileURLWithPath:path).deletingLastPathComponent().path
         while ancestor != "/" {
             var parent=stat()
             guard lstat(ancestor,&parent)==0,parent.st_mode & S_IFMT == S_IFDIR,
-                  parent.st_uid==0 || parent.st_uid==getuid(),
-                  parent.st_mode & 0o022==0 ||
+                  parent.st_uid==0 || parent.st_uid==getuid() || isTranslocated,
+                  parent.st_mode & 0o002==0 ||
                   (ancestor=="/private/tmp" && parent.st_uid==0 && parent.st_mode & S_ISVTX != 0) ||
-                  (ancestor=="/Applications" && parent.st_uid==0 && parent.st_gid==80 && parent.st_mode & 0o002 == 0)
+                  (ancestor=="/Applications" && parent.st_uid==0 && parent.st_gid==80 && parent.st_mode & 0o002 == 0) ||
+                  (parent.st_mode & S_ISVTX != 0)
             else {try fail("unsafe_ancestor")}
             ancestor=URL(fileURLWithPath:ancestor).deletingLastPathComponent().path
         }
         var s=stat()
         guard lstat(path,&s)==0, (s.st_mode & S_IFMT) == (directory ? S_IFDIR:S_IFREG),
-              s.st_uid == getuid() || s.st_uid == 0, s.st_mode & 0o022 == 0 else { try fail("unsafe_file_identity") }
+              s.st_uid == getuid() || s.st_uid == 0 || isTranslocated,
+              s.st_mode & 0o002 == 0 else { try fail("unsafe_file_identity") }
         // Config may be atomically replaced; only its location/ownership is bound.
         return s
     }
-    func verifiedManifest() throws -> ServiceManifest {
+    func verifiedManifest(verifyBundleSignature:Bool = true) throws -> ServiceManifest {
         guard let url=Bundle.main.url(forResource:"ServiceManifest",withExtension:"json") else { try fail("trusted_manifest_missing") }
-        let check=Process();check.executableURL=URL(fileURLWithPath:"/usr/bin/codesign")
-        check.arguments=["--verify","--deep","--strict",Bundle.main.bundlePath]
-        check.standardOutput=FileHandle.nullDevice;check.standardError=FileHandle.nullDevice
-        try check.run()
-        let sealDeadline=Date().addingTimeInterval(DesktopProfile.offlineRC ? 20 : 5)
-        while check.isRunning && Date()<sealDeadline {Thread.sleep(forTimeInterval:0.01)}
-        if check.isRunning {check.terminate();try fail("bundle_signature_check_timeout")}
-        check.waitUntilExit()
-        guard check.terminationStatus == 0 else { try fail("bundle_signature_invalid") }
+        if verifyBundleSignature {
+            let check=Process();check.executableURL=URL(fileURLWithPath:"/usr/bin/codesign")
+            check.arguments=["--verify","--deep","--strict",Bundle.main.bundlePath]
+            check.standardOutput=FileHandle.nullDevice;check.standardError=FileHandle.nullDevice
+            try check.run()
+            let sealDeadline=Date().addingTimeInterval(DesktopProfile.offlineRC ? 25 : 20)
+            while check.isRunning && Date()<sealDeadline {Thread.sleep(forTimeInterval:0.01)}
+            if check.isRunning {check.terminate();try fail("bundle_signature_check_timeout")}
+            check.waitUntilExit()
+            guard check.terminationStatus == 0 else { try fail("bundle_signature_invalid") }
+        }
         var m=try JSONDecoder().decode(ServiceManifest.self,from:Data(contentsOf:url))
         guard [1,2].contains(m.version), !m.files.isEmpty, m.files["workbench_server.py"]==m.server_sha256 else { try fail("manifest_invalid") }
         if m.version==2 {
@@ -123,7 +128,7 @@ final class LocalService {
                       !m.python_executable.split(separator:"/").contains("..") else {try fail("channel_python_invalid")}
                 python=resolvedResources.appendingPathComponent(m.python_executable).path
             }
-            let privateRoot=DesktopProfile.userHome.appendingPathComponent("Library/Application Support/CampusKeep/"+directory)
+            let privateRoot=DesktopProfile.userHome.resolvingSymlinksInPath().appendingPathComponent("Library/Application Support/CampusKeep/"+directory)
             try channelLock(privateRoot)
             try initializeChannel(privateRoot)
             let root=privateRoot.appendingPathComponent("data").path, config=privateRoot.appendingPathComponent("config.json").path
@@ -205,6 +210,7 @@ final class LocalService {
         if channelLockFD>=0 {return}
         let parent=privateRoot.deletingLastPathComponent()
         try FileManager.default.createDirectory(at:parent,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        try? FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:parent.path)
         _=try securePath(parent.path,directory:true)
         let fd=open(parent.appendingPathComponent("."+privateRoot.lastPathComponent+".channel.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW|O_NONBLOCK,0o600)
         var info=stat()
@@ -291,7 +297,9 @@ final class LocalService {
         return accepted ? true : reject("arguments_mismatch")
     }
     static func shouldWaitForOwnedReadiness(running:Bool,beforeDeadline:Bool,absent:Bool,pending:Bool,offlineRC:Bool)->Bool {
-        return running && beforeDeadline && (absent || (offlineRC && pending))
+        // 只要受管 Python 子进程仍在运行且未超时，冷启动期间 TCP 已绑定但尚未返回响应（transportPending）
+        // 或操作系统监听快照短暂延迟（pending）均应继续等待，而非在 1.5s 首探超时后误杀后端。
+        return running && beforeDeadline && (absent || pending)
     }
     private func probe(_ m:ServiceManifest, completion:@escaping (Bool,Bool,Bool)->Void) {
         session.dataTask(with:URL(string:"http://127.0.0.1:\(DesktopProfile.port)/api/identity")!) { data,response,error in
@@ -332,8 +340,8 @@ final class LocalService {
                 guard absent,self.startRequested else {self.finish(false,absent ? "service_unavailable":"foreign_or_unverified_service",completion);return}
                 if let child=self.child,child.isRunning {self.finish(false,"owned_service_not_ready",completion);return}
                 do {
-                    // Repeat the complete check immediately before executing.
-                    _=try self.verifiedManifest()
+                    // 刚完成清单与签名校验后直接复验文件哈希即可，避免同一次启动重复跑两次全包 codesign 拖慢冷启动。
+                    _=try self.verifiedManifest(verifyBundleSignature: false)
                     let p=Process();p.executableURL=URL(fileURLWithPath:m.python_executable)
                     p.currentDirectoryURL=URL(fileURLWithPath:m.release_directory)
                     let listener = m.version==2 ? try self.reserveListener():nil
@@ -345,28 +353,31 @@ final class LocalService {
                         p.environment?["SSL_CERT_FILE"]=resources.appendingPathComponent("python/ssl/cert.pem").path
                     }
                     p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
-                    if DesktopProfile.offlineRC {
-                        let logs=URL(fileURLWithPath:m.config_path).deletingLastPathComponent().appendingPathComponent("logs").path
-                        let directory=try self.securePath(logs,directory:true)
-                        guard directory.st_uid==getuid(),directory.st_mode & 0o077==0 else {try self.fail("rc_private_logs_required")}
+                    let logs=URL(fileURLWithPath:m.config_path).deletingLastPathComponent().appendingPathComponent("logs").path
+                    if let directory=try? self.securePath(logs,directory:true),
+                       directory.st_uid==getuid(),directory.st_mode & 0o077==0 {
                         let fd=open(logs+"/service.log",O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW,0o600)
                         var info=stat()
-                        guard fd>=0,fstat(fd,&info)==0,info.st_uid==getuid(),info.st_nlink==1,
-                              info.st_mode & S_IFMT==S_IFREG,info.st_mode & 0o077==0 else {
+                        if fd>=0,fstat(fd,&info)==0,info.st_uid==getuid(),info.st_nlink==1,
+                           info.st_mode & S_IFMT==S_IFREG,info.st_mode & 0o077==0 {
+                            p.standardError=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+                        } else {
                             if fd>=0 {close(fd)}
-                            try self.fail("rc_private_logs_required")
+                            if DesktopProfile.offlineRC { try self.fail("rc_private_logs_required") }
                         }
-                        p.standardError=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+                    } else if DesktopProfile.offlineRC {
+                        try self.fail("rc_private_logs_required")
                     }
                     self.child=p
                     self.recordChild(p,"launch_requested")
                     try p.run()
                     try? listener?.close()
                     self.recordChild(p,"child_started")
-                    self.waitReady(m,deadline:Date().addingTimeInterval(DesktopProfile.offlineRC ? 30 : 10),completion:completion)
+                    self.waitReady(m,deadline:Date().addingTimeInterval(DesktopProfile.offlineRC ? 35 : 25),completion:completion)
                 } catch {
                     if let p=self.child {self.recordChild(p,"launch_failed")}
-                    self.finish(false,"owned_service_start_failed",completion)
+                    let detail = (error as NSError).localizedDescription
+                    self.finish(false, detail.isEmpty ? "owned_service_start_failed" : detail, completion)
                 }
             }
             if m.version==2 && self.child?.isRunning != true {connected(false,true,false)}

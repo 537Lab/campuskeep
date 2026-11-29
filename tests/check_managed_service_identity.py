@@ -36,7 +36,7 @@ for rc in [false,true] {
     precondition(!LocalService.shouldWaitForOwnedReadiness(running:true,beforeDeadline:false,absent:true,pending:true,offlineRC:rc))
     precondition(!LocalService.shouldWaitForOwnedReadiness(running:true,beforeDeadline:true,absent:false,pending:false,offlineRC:rc))
     precondition(LocalService.shouldWaitForOwnedReadiness(running:true,beforeDeadline:true,absent:true,pending:false,offlineRC:rc))
-    precondition(LocalService.shouldWaitForOwnedReadiness(running:true,beforeDeadline:true,absent:false,pending:true,offlineRC:rc)==rc)
+    precondition(LocalService.shouldWaitForOwnedReadiness(running:true,beforeDeadline:true,absent:false,pending:true,offlineRC:rc))
 }
 print("PASS: 18 HTTP identity + 13 process rejection + 10 bounded readiness cases")
 '''

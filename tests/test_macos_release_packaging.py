@@ -33,6 +33,13 @@ class MacOSReleasePackagingTest(unittest.TestCase):
         swift = (REPO / "macos/DesktopHost.swift").read_text(encoding="utf-8")
         self.assertIn("showConnectionError(code)", swift)
         self.assertIn("诊断码 / Code:", swift)
+        self.assertIn("guard hasLoadedPage,!windowClosed", swift)
+
+    def test_local_service_waits_for_cold_start_pending_in_stable_builds(self):
+        swift = (REPO / "macos/LocalService.swift").read_text(encoding="utf-8")
+        # 正式版冷启动期间 TCP 已绑定但 Python 尚在加载（pending=true）绝不可在 1.5s 误杀子进程
+        self.assertIn("return running && beforeDeadline && (absent || pending)", swift)
+        self.assertIn("/AppTranslocation/", swift)
 
     def test_public_release_includes_macos_build_configs_and_tools(self):
         import sys
