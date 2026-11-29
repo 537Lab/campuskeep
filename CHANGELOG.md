@@ -2,6 +2,12 @@
 
 所有正式版本的安装包与校验文件均可在 [GitHub Releases](https://github.com/537Lab/campuskeep/releases) 获取。
 
+## v6.10.10
+- **新增新用户首次打开欢迎页与分步配置引导**：
+  - 全新用户首次启动自动弹出 4 步向导：**欢迎介绍 → 连接学校 Canvas（内置 30 秒 Token 获取指引与学校网址直达）→ 选择本学期课程与同步习惯 → 外观切换与进阶能力入口**；老用户（已连接 Canvas 或已有课程/待办）升级后不受打扰；
+  - 完成后状态持久化至本机配置，不再重复弹出；同时支持在 **「设置 → Canvas 与同步」** 及 **「设置 → 更新与离线档案」** 随时点击「重新打开配置引导」再次查看；
+  - 优化未连接 Canvas 时的首屏提示横幅，移除零课程时出现「0/0 已就绪」的冗余提示。
+
 ## v6.10.9
 - **彻底修复 macOS 新用户首次双击打开报 `unsafe_ancestor` / `http://127.0.0.1:0/` 问题**：
   - 将 Swift 原生路径规范化从 `URL.resolvingSymlinksInPath()` 替换为 POSIX `Darwin.realpath()`，解决 macOS 不展开 `/var -> /private/var`（Gatekeeper App Translocation 路径）与 `/tmp -> /private/tmp` 导致新用户从下载目录直接双击运行时被误判 `unsafe_ancestor` 的根因；

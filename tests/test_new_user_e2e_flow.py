@@ -230,6 +230,16 @@ dis = wb.action({'action': 'cloud_sync_settings', 'type': 'disabled', 'auto_uplo
 assert dis['ok'] is True
 assert dis['cloud_sync']['config']['type'] == 'disabled'
 
+# 11. 验证新用户欢迎引导完成状态持久化与类型校验
+w_ok = wb.action({'action': 'workspace_preferences', 'setup_wizard_completed': True})
+assert w_ok['ok'] is True
+assert wb.overview()['workspace_preferences']['setup_wizard_completed'] is True
+try:
+    wb.action({'action': 'workspace_preferences', 'setup_wizard_completed': 'yes'})
+    raise AssertionError('should reject non-bool setup_wizard_completed')
+except ValueError:
+    pass
+
 print('NEW_USER_E2E_ALL_PASS')
 """ % (str(REPO / "src"),)
         if sys.platform == "win32":
@@ -238,6 +248,21 @@ print('NEW_USER_E2E_ALL_PASS')
         proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         self.assertIn("NEW_USER_E2E_ALL_PASS", proc.stdout)
+
+    def test_welcome_setup_wizard_markup_and_settings_reopen_entry(self):
+        html = (REPO / "src/web/index.html").read_text(encoding="utf-8")
+        js = (REPO / "src/web/app.js").read_text(encoding="utf-8")
+        css = (REPO / "src/web/app.css").read_text(encoding="utf-8")
+        self.assertIn('id="welcome-wizard"', html)
+        self.assertIn("shouldAutoOpenWelcomeWizard", js)
+        self.assertIn("setup_wizard_completed", js)
+        self.assertIn('id="reopen-welcome-guide-btn"', js)
+        self.assertIn('data-open-welcome-wizard="0"', js)
+        self.assertIn(".ck-welcome-modal", css)
+        # 严格零内联样式 CSP：向导模板中不允许出现 style=
+        wiz_start = js.index("function renderWelcomeWizard()")
+        wiz_end = js.index("function showModalHtml(", wiz_start)
+        self.assertNotIn("style=", js[wiz_start:wiz_end])
 
 
 if __name__ == "__main__":

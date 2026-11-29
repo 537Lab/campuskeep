@@ -50,6 +50,17 @@
   let updateBannerDismissed = false;
   let autoUpdateCheckedOnce = false;
 
+  // 新用户欢迎与配置引导状态
+  let welcomeWizardOpen = false;
+  let welcomeWizardStep = 0; // 0: 欢迎 | 1: 连接 Canvas | 2: 选课与同步 | 3: 可选增强
+  let welcomeWizardDismissedSession = false;
+  let welcomeWizardAutoChecked = false;
+  let welcomeWizardBusy = false;
+  let welcomeWizardError = '';
+  let welcomeWizardOriginDraft = '';
+  let welcomeWizardAutoSync = true;
+  let welcomeWizardAutoDl = true;
+
   // 学期档案状态
   let archivePreviewData = null;
   let archivePreviewLoading = false;
@@ -171,7 +182,7 @@
       try { el.hidePopover(); } catch {}
       try { el.showPopover(); } catch {}
     } else {
-      const openDialog = $('#modal')?.open ? $('#modal') : ($('#cmdk-dialog')?.open ? $('#cmdk-dialog') : null);
+      const openDialog = $('#welcome-wizard')?.open ? $('#welcome-wizard') : ($('#modal')?.open ? $('#modal') : ($('#cmdk-dialog')?.open ? $('#cmdk-dialog') : null));
       if (openDialog && el.parentElement !== openDialog) openDialog.appendChild(el);
       else if (!openDialog && el.parentElement !== document.body) document.body.appendChild(el);
     }
@@ -1320,8 +1331,32 @@
     </article>`;
   }
 
+  function hasConfiguredCanvas() {
+    const ds = S?.desktop_sync || {};
+    const origin = String(ds.origin || '').trim();
+    const validOrigin = Boolean(origin && !origin.includes('.invalid'));
+    const conn = ds.connection || {};
+    const connSaved = conn.status === 'saved' || (conn.status === 'legacy' && validOrigin);
+    return validOrigin && connSaved;
+  }
+
   function renderOnboardingBanner() {
     if (S?.demo_semester) return '';
+    const connSaved = hasConfiguredCanvas();
+    const hasCourses = courses().length > 0;
+    const avail = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
+    const total = fileEntries().length;
+    // 尚未连接 Canvas 且尚无课程时，提示打开配置引导而非显示“0/0 已就绪”
+    if (!connSaved && !hasCourses && total === 0) {
+      if (welcomeWizardOpen) return '';
+      return `<div class="notice-banner is-plan" id="onboarding-setup-bar">
+        <span>尚未连接学校 Canvas，打开配置引导 1 分钟完成课程与课件同步</span>
+        <div class="row-actions">
+          <button type="button" class="btn btn-xs btn-primary" data-open-welcome-wizard="0">打开配置引导</button>
+          <button type="button" class="btn btn-xs btn-soft" id="open-canvas-setup">直接填凭据</button>
+        </div>
+      </div>`;
+    }
     const prefs = S?.workspace_preferences || {};
     const autoMode = S?.auto_sync?.mode || 'manual';
     const cloudType = S?.cloud_sync?.config?.type || 'disabled';
@@ -1329,8 +1364,6 @@
     if (prefs.welcome_dismissed === true || prefs.auto_download_files === true || autoMode !== 'manual' || cloudType !== 'disabled') {
       return '';
     }
-    const avail = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
-    const total = fileEntries().length;
     return `<div class="notice-banner is-plan" id="onboarding-sync-bar">
       <span>开启新课件自动下载到本地（${avail}/${total} 已就绪）</span>
       <div class="row-actions">
@@ -2232,6 +2265,16 @@
             <button type="button" class="btn btn-ghost" id="test-notify-btn">测试通知</button>
           </div>
         </section>
+
+        <section class="section-card" id="welcome-guide-settings-section">
+          <div class="settings-guide-row">
+            <div class="settings-guide-copy">
+              <strong>欢迎页与新手配置引导</strong>
+              <span>随时重新查看欢迎介绍，或按步骤完成 Canvas 连接、课程选择与云盘/AI 进阶设置。</span>
+            </div>
+            <button type="button" class="btn btn-soft" id="reopen-welcome-guide-btn" data-open-welcome-wizard="0">重新打开配置引导</button>
+          </div>
+        </section>
       `;
     } else if (tab === 'cloud') {
       const qc = cs.quick_connect || {};
@@ -2599,6 +2642,7 @@
             <button type="button" class="btn btn-soft" id="check-update-btn" ${updBusy || S?.demo_semester ? 'disabled' : ''}>${upd.status === 'checking' ? '检查中…' : '检查更新'}</button>
             ${upd.status === 'ready' ? `<button type="button" class="btn btn-primary" id="apply-update-btn">重启更新 (v${E(upd.latest_version || '')})</button>` : ''}
             ${upd.available && upd.status !== 'ready' && canInplace ? `<button type="button" class="btn btn-primary" id="install-update-btn" ${updBusy ? 'disabled' : ''}>更新到 v${E(upd.latest_version || '')}</button>` : ''}
+            <button type="button" class="btn btn-soft" data-open-welcome-wizard="0">欢迎与配置引导</button>
             <a class="btn btn-soft" href="${E(upd.release_url || 'https://github.com/537Lab/campuskeep/releases/latest')}" target="_blank" rel="noopener noreferrer">发行说明 ↗</a>
           </div>
         </section>
@@ -3236,7 +3280,290 @@
     if (!(drawer?.kind === 'task' && draftState?.dirty && $('#task-edit'))) {
       renderDrawer();
     }
+    if (!welcomeWizardAutoChecked && S) {
+      welcomeWizardAutoChecked = true;
+      if (shouldAutoOpenWelcomeWizard()) {
+        openWelcomeWizard(0);
+      }
+    } else if (welcomeWizardOpen) {
+      const activeId = document.activeElement?.id || '';
+      if (activeId !== 'wizard-origin-input' && activeId !== 'wizard-token-input') {
+        renderWelcomeWizard();
+      }
+    }
     applyCustomVisualProps(document);
+  }
+
+  // ==================== 新用户欢迎与配置引导 ====================
+  function shouldAutoOpenWelcomeWizard() {
+    if (!S || S.demo_semester || welcomeWizardDismissedSession) return false;
+    const prefs = S.workspace_preferences || {};
+    if (prefs.setup_wizard_completed === true) return false;
+    const connSaved = hasConfiguredCanvas();
+    const hasCourses = courses().length > 0;
+    const hasTasks = (S.tasks || []).length > 0;
+    return !connSaved && !hasCourses && !hasTasks;
+  }
+
+  function openWelcomeWizard(step = 0) {
+    welcomeWizardStep = Math.max(0, Math.min(3, Number(step) || 0));
+    welcomeWizardOpen = true;
+    welcomeWizardError = '';
+    const ds = S?.desktop_sync || {};
+    const currentOrigin = ds.origin && !ds.origin.includes('.invalid') ? ds.origin : '';
+    if (!welcomeWizardOriginDraft && currentOrigin) welcomeWizardOriginDraft = currentOrigin;
+    renderWelcomeWizard();
+    const dlg = $('#welcome-wizard');
+    if (dlg && !dlg.open) dlg.showModal();
+  }
+
+  async function closeWelcomeWizard(markCompleted = true) {
+    welcomeWizardOpen = false;
+    welcomeWizardDismissedSession = true;
+    welcomeWizardBusy = false;
+    welcomeWizardError = '';
+    const dlg = $('#welcome-wizard');
+    if (dlg?.open) dlg.close();
+    if (markCompleted && !S?.demo_semester && S?.workspace_preferences?.setup_wizard_completed !== true) {
+      try {
+        await api({ action: 'workspace_preferences', setup_wizard_completed: true });
+        if (S) {
+          S.workspace_preferences = { ...(S.workspace_preferences || {}), setup_wizard_completed: true };
+        }
+      } catch {}
+    }
+    if (S) renderAll();
+  }
+
+  function renderWelcomeWizard() {
+    const dlg = $('#welcome-wizard');
+    if (!dlg || !welcomeWizardOpen) return;
+    const appInfo = S?.application || {};
+    const version = appInfo.version || S?.app_update?.current_version || '6.10.10';
+    const ds = S?.desktop_sync || {};
+    const connSaved = hasConfiguredCanvas();
+    const savedOrigin = ds.origin && !ds.origin.includes('.invalid') ? ds.origin : '';
+    const originVal = welcomeWizardOriginDraft || savedOrigin;
+    const originLocked = Boolean(ds.available && savedOrigin);
+    const normOrigin = normalizeCanvasOrigin(originVal);
+    const jumpUrl = normOrigin ? `${normOrigin}/profile/settings` : '';
+    const catalog = ds.course_catalog || [];
+    const selectedIds = new Set((ds.course_scope || []).map(Number).filter(Boolean));
+    const themeChoice = currentThemeChoice();
+    const isDemo = Boolean(S?.demo_semester);
+
+    const stepsMeta = [
+      { idx: 0, label: '欢迎' },
+      { idx: 1, label: '连接 Canvas' },
+      { idx: 2, label: '选择课程' },
+      { idx: 3, label: '准备就绪' },
+    ];
+
+    const stepsHtml = `<div class="wizard-steps" role="tablist" aria-label="配置步骤">
+      ${stepsMeta.map((st) => {
+        const active = welcomeWizardStep === st.idx;
+        const done = (st.idx === 0 && welcomeWizardStep > 0)
+          || (st.idx === 1 && connSaved)
+          || (st.idx === 2 && (selectedIds.size > 0 || courses().length > 0));
+        return `<button type="button" class="wizard-step-pill${active ? ' is-active' : ''}${!active && done ? ' is-done' : ''}" data-wizard-step="${st.idx}" role="tab" aria-selected="${active ? 'true' : 'false'}">
+          <span class="wizard-step-num">${!active && done ? '✓' : (st.idx + 1)}</span>
+          <span class="wizard-step-label">${E(st.label)}</span>
+        </button>`;
+      }).join('')}
+    </div>`;
+
+    let bodyHtml = '';
+    let footLeftHtml = '';
+    let footRightHtml = '';
+
+    if (welcomeWizardStep === 0) {
+      bodyHtml = `
+        <div class="wizard-hero">
+          <h2>欢迎使用 CampusKeep</h2>
+          <p>把分散在网页版 Canvas 里的作业截止、课件文件与课程通知，整理进一个清爽、可离线打开的本机学习工作台。</p>
+        </div>
+        <div class="wizard-pillars">
+          <div class="wizard-pillar">
+            <span class="wizard-pillar-badge" aria-hidden="true">
+              <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            </span>
+            <strong>待交与截止一览</strong>
+            <p>跨课程汇集未交、已提交与已评分作业，截止临近自动置顶提醒。</p>
+          </div>
+          <div class="wizard-pillar">
+            <span class="wizard-pillar-badge" aria-hidden="true">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+            </span>
+            <strong>课件自动落盘本地</strong>
+            <p>按课程与官方目录归档 PDF 与讲义，断网也能秒开查阅、不丢版本。</p>
+          </div>
+          <div class="wizard-pillar">
+            <span class="wizard-pillar-badge" aria-hidden="true">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M12 2a4 4 0 0 0-4 4v2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-2V6a4 4 0 0 0-4-4Z"/></svg>
+            </span>
+            <strong>云盘联动与按需总结</strong>
+            <p>可选将课程目录镜像至本机云盘配合外部工具复习，或按需提炼长通知。</p>
+          </div>
+        </div>
+        <div class="wizard-privacy-note">
+          <span><strong>纯本机运行：</strong>你的 Canvas Token 与所有课件资料仅保存在当前电脑的系统钥匙串与本地目录中，不经过第三方服务器。</span>
+        </div>
+      `;
+      footLeftHtml = `<button type="button" class="btn btn-ghost" data-wizard-close>稍后配置，先逛逛</button>`;
+      footRightHtml = `<button type="button" class="btn btn-primary" data-wizard-step="1">开始快速配置 →</button>`;
+    } else if (welcomeWizardStep === 1) {
+      bodyHtml = `
+        <div class="wizard-hero">
+          <h2>连接学校 Canvas</h2>
+          <p>只需填写学校 Canvas 网址并粘贴一次 Access Token，即可开始自动整理本学期课程与课件。</p>
+        </div>
+        ${connSaved && savedOrigin ? `
+          <div class="wizard-status-card">
+            <div class="wizard-status-copy">
+              <strong>已连接 Canvas</strong>
+              <span>${E(savedOrigin)} · 凭据已安全保存</span>
+            </div>
+            <span class="pill is-good">已就绪</span>
+          </div>
+        ` : ''}
+        <div class="wizard-howto">
+          <div class="wizard-howto-title">如何获取 Canvas Access Token？（约 30 秒）</div>
+          <ol>
+            <li>在下方输入学校 Canvas 网址（如 <code>https://canvas.university.edu</code>），点击「打开学校 Token 页面」。</li>
+            <li>在浏览器登录 Canvas，滚到页面底部「已批准的集成 / Approved Integrations」点击「新建访问令牌」。</li>
+            <li>将生成的一串令牌复制粘贴到下方输入框，点击「保存并获取课程」。</li>
+          </ol>
+        </div>
+        ${welcomeWizardError ? `<div class="wizard-error-bar">${E(welcomeWizardError)}</div>` : ''}
+        <form id="wizard-canvas-form" class="settings-stack">
+          <div class="field-group">
+            <label for="wizard-origin-input">学校 Canvas 网址</label>
+            <input id="wizard-origin-input" class="field-input" name="origin" type="text" placeholder="https://canvas.university.edu" value="${E(originVal)}" ${originLocked || isDemo ? 'readonly' : ''}>
+          </div>
+          <div class="row-actions">
+            <a id="wizard-token-jump-link" class="btn btn-sm btn-soft${jumpUrl ? '' : ' is-disabled'}" href="${E(jumpUrl || '#')}" target="_blank" rel="noopener noreferrer">打开学校 Token 页面 ↗</a>
+            ${!connSaved && !isDemo ? '<button type="button" class="btn btn-sm btn-soft" id="wizard-reuse-canvas-btn">复用本机已有凭据</button>' : ''}
+          </div>
+          <div class="field-group">
+            <label for="wizard-token-input">Access Token</label>
+            <input id="wizard-token-input" class="field-input" name="token" type="password" autocomplete="off" placeholder="${connSaved ? '留空沿用已保存凭据，或粘贴新 Token 更新' : '粘贴从 Canvas 生成的 Access Token'}" ${isDemo ? 'disabled' : ''}>
+          </div>
+        </form>
+      `;
+      footLeftHtml = `<button type="button" class="btn btn-ghost" data-wizard-step="0">← 上一步</button>`;
+      footRightHtml = `
+        <button type="button" class="btn btn-soft" data-wizard-step="2">${connSaved ? '下一步：选择课程' : '暂不连接，跳过'}</button>
+        ${!isDemo ? `<button type="submit" form="wizard-canvas-form" class="btn btn-primary" ${welcomeWizardBusy ? 'disabled' : ''}>${welcomeWizardBusy ? '正在连接并拉取课程…' : (connSaved ? '更新并获取课程 →' : '保存并获取课程 →')}</button>` : ''}
+      `;
+    } else if (welcomeWizardStep === 2) {
+      const listCourses = catalog.length ? catalog : courses();
+      const hasList = listCourses.length > 0;
+      bodyHtml = `
+        <div class="wizard-hero">
+          <h2>选择本学期课程与同步习惯</h2>
+          <p>勾选你当前正在修读的课程，我们会自动同步作业截止并把课件归档到本机目录。</p>
+        </div>
+        ${welcomeWizardError ? `<div class="wizard-error-bar">${E(welcomeWizardError)}</div>` : ''}
+        ${hasList ? `
+          <form id="wizard-courses-form" class="settings-stack">
+            <div class="row-actions">
+              <button type="button" class="btn btn-xs btn-soft" id="wizard-courses-select-all">全选</button>
+              <button type="button" class="btn btn-xs btn-soft" id="wizard-courses-clear-all">全不选</button>
+              ${!isDemo ? `<button type="button" class="btn btn-xs btn-ghost" id="wizard-refresh-courses-btn" ${welcomeWizardBusy ? 'disabled' : ''}>${welcomeWizardBusy ? '拉取中…' : '重新拉取课程'}</button>` : ''}
+            </div>
+            <div class="wizard-course-list">
+              ${listCourses.map((c) => {
+                const id = c.id || c.course_id;
+                const checked = selectedIds.size ? selectedIds.has(Number(id)) : true;
+                const code = cleanCourseCode(c.code || c.course_code || '');
+                const name = c.name || c.course_name || code;
+                return `<label class="wizard-course-item">
+                  <input type="checkbox" name="wizard_course" value="${E(id)}" ${checked ? 'checked' : ''}>
+                  <strong>${E(code || `课程 ${id}`)}</strong>
+                  <span>${E(name)}</span>
+                </label>`;
+              }).join('')}
+            </div>
+            <div class="wizard-pref-grid">
+              <label class="filter-chip${welcomeWizardAutoSync ? ' selected' : ''}">
+                <input type="checkbox" id="wizard-opt-auto-sync" ${welcomeWizardAutoSync ? 'checked' : ''} hidden>
+                ${welcomeWizardAutoSync ? '✓ ' : ''}打开应用 + 每 2 小时自动同步
+              </label>
+              <label class="filter-chip${welcomeWizardAutoDl ? ' selected' : ''}">
+                <input type="checkbox" id="wizard-opt-auto-dl" ${welcomeWizardAutoDl ? 'checked' : ''} hidden>
+                ${welcomeWizardAutoDl ? '✓ ' : ''}自动下载新课件到本地
+              </label>
+            </div>
+          </form>
+        ` : `
+          <div class="wizard-howto">
+            <div class="wizard-howto-title">${connSaved ? '尚未拉取到课程列表' : '尚未连接 Canvas'}</div>
+            <p class="meta">${connSaved ? '点击下方「立即拉取课程」，从 Canvas 读取你本学期的在修课程。' : '你可以先返回上一步填写 Canvas 域名与 Token，也可以先跳过，随时通过左侧栏「+」或「设置」再配置。'}</p>
+            ${connSaved && !isDemo ? `<div class="row-actions"><button type="button" class="btn btn-sm btn-primary" id="wizard-refresh-courses-btn" ${welcomeWizardBusy ? 'disabled' : ''}>${welcomeWizardBusy ? '正在拉取课程…' : '立即拉取课程'}</button></div>` : ''}
+          </div>
+        `}
+      `;
+      footLeftHtml = `<button type="button" class="btn btn-ghost" data-wizard-step="1">← 上一步</button>`;
+      footRightHtml = hasList && !isDemo
+        ? `<button type="button" class="btn btn-soft" data-wizard-step="3">稍后选择</button>
+           <button type="submit" form="wizard-courses-form" class="btn btn-primary" ${welcomeWizardBusy ? 'disabled' : ''}>${welcomeWizardBusy ? '保存并启动同步…' : '保存并开始同步 →'}</button>`
+        : `<button type="button" class="btn btn-primary" data-wizard-step="3">下一步 →</button>`;
+    } else {
+      bodyHtml = `
+        <div class="wizard-hero">
+          <h2>一切就绪，随时按需扩展</h2>
+          <p>日常打开 CampusKeep 即可查看待交与课件；以下进阶功能可按需启用，也随时可以在「设置」中重新打开本向导。</p>
+        </div>
+        <div class="wizard-theme-row">
+          <div class="wizard-theme-copy">
+            <strong>界面外观</strong>
+            <span>选择你偏好的明暗风格，立即生效</span>
+          </div>
+          <div class="wizard-theme-pills">
+            <button type="button" class="btn btn-xs ${themeChoice === 'light' ? 'btn-primary' : 'btn-soft'}" data-set-theme="light">浅色</button>
+            <button type="button" class="btn btn-xs ${themeChoice === 'dark' ? 'btn-primary' : 'btn-soft'}" data-set-theme="dark">深色</button>
+            <button type="button" class="btn btn-xs ${themeChoice === 'system' ? 'btn-primary' : 'btn-soft'}" data-set-theme="system">跟随系统</button>
+          </div>
+        </div>
+        <div class="wizard-extras">
+          <button type="button" class="wizard-extra-card" data-wizard-goto="settings?tab=cloud">
+            <strong>云盘同步 · 配合外部 AI</strong>
+            <span>把课程目录镜像到本机云盘，方便交给外部学习工具通读整门课讲义。</span>
+          </button>
+          <button type="button" class="wizard-extra-card" data-wizard-goto="timetable">
+            <strong>导入周课表（.ics）</strong>
+            <span>导入学校教务 .ics 日历文件或手动排课，一眼看清本周上课安排。</span>
+          </button>
+          <button type="button" class="wizard-extra-card" data-wizard-goto="settings?tab=ai">
+            <strong>按需 AI 摘要与翻译</strong>
+            <span>按需提炼英文长通知与作业要求，支持附带 PDF 讲义定位要点。</span>
+          </button>
+          <button type="button" class="wizard-extra-card" data-wizard-goto="settings?tab=appearance">
+            <strong>课程主题色</strong>
+            <span>为每门课挑选专属配色，待交、资料与课表全站同步高亮区分。</span>
+          </button>
+        </div>
+      `;
+      footLeftHtml = `<button type="button" class="btn btn-ghost" data-wizard-step="2">← 上一步</button>`;
+      footRightHtml = `<button type="button" class="btn btn-primary" id="wizard-finish-btn">进入工作台</button>`;
+    }
+
+    dlg.innerHTML = `<div class="wizard-shell">
+      <div class="wizard-top">
+        <div class="wizard-brand">
+          <img class="wizard-brand-logo" src="/favicon.svg" alt="CampusKeep">
+          <span class="wizard-brand-name">CampusKeep</span>
+          <span class="wizard-version-tag">v${E(version)}</span>
+        </div>
+        <button type="button" class="modal-close-btn" data-wizard-close aria-label="关闭欢迎引导">×</button>
+      </div>
+      ${stepsHtml}
+      <div class="wizard-body">${bodyHtml}</div>
+      <div class="wizard-foot">
+        <div>${footLeftHtml}</div>
+        <div class="wizard-foot-right">${footRightHtml}</div>
+      </div>
+    </div>`;
   }
 
   // ==================== 弹窗与交互动作 ====================
@@ -3595,6 +3922,93 @@
     if (el.closest('[data-close-modal]')) { closeModal(); return; }
     const modalEl = $('#modal');
     if (modalEl?.open && el === modalEl) { closeModal(); return; }
+
+    // 欢迎与配置引导事件
+    const openWizBtn = el.closest('[data-open-welcome-wizard]');
+    if (openWizBtn) {
+      openWelcomeWizard(Number(openWizBtn.dataset.openWelcomeWizard || 0));
+      return;
+    }
+    if (el.closest('[data-wizard-close],#wizard-finish-btn')) {
+      const finished = Boolean(el.closest('#wizard-finish-btn'));
+      await closeWelcomeWizard(true);
+      if (finished) toast('欢迎使用 CampusKeep，随时可在设置中重新打开引导');
+      return;
+    }
+    const wizardEl = $('#welcome-wizard');
+    if (wizardEl?.open && el === wizardEl) {
+      await closeWelcomeWizard(true);
+      return;
+    }
+    const wizStepBtn = el.closest('[data-wizard-step]');
+    if (wizStepBtn && welcomeWizardOpen) {
+      welcomeWizardError = '';
+      welcomeWizardStep = Math.max(0, Math.min(3, Number(wizStepBtn.dataset.wizardStep) || 0));
+      renderWelcomeWizard();
+      return;
+    }
+    const wizGotoBtn = el.closest('[data-wizard-goto]');
+    if (wizGotoBtn) {
+      const dest = wizGotoBtn.dataset.wizardGoto;
+      await closeWelcomeWizard(true);
+      if (dest) location.hash = dest;
+      return;
+    }
+    if (el.closest('#wizard-token-jump-link')) {
+      const jump = el.closest('#wizard-token-jump-link');
+      const inp = $('#wizard-origin-input');
+      const norm = normalizeCanvasOrigin(inp?.value || '');
+      if (!norm) {
+        e.preventDefault();
+        welcomeWizardError = '请先填写学校 Canvas 网址（例如 https://canvas.university.edu）';
+        renderWelcomeWizard();
+      } else {
+        jump.href = `${norm}/profile/settings`;
+      }
+      return;
+    }
+    if (el.closest('#wizard-reuse-canvas-btn')) {
+      welcomeWizardBusy = true;
+      welcomeWizardError = '';
+      renderWelcomeWizard();
+      try {
+        await api({ action: 'reuse_canvas_connection', confirm: true });
+        await api({ action: 'discover_courses', consent: true }).catch(() => {});
+        await refresh();
+        welcomeWizardStep = 2;
+        toast('已关联本机已有 Canvas 凭据');
+      } catch (err) {
+        welcomeWizardError = humanError(err);
+      } finally {
+        welcomeWizardBusy = false;
+        renderWelcomeWizard();
+      }
+      return;
+    }
+    if (el.closest('#wizard-courses-select-all')) {
+      document.querySelectorAll('#wizard-courses-form input[name="wizard_course"]').forEach((c) => { c.checked = true; });
+      return;
+    }
+    if (el.closest('#wizard-courses-clear-all')) {
+      document.querySelectorAll('#wizard-courses-form input[name="wizard_course"]').forEach((c) => { c.checked = false; });
+      return;
+    }
+    if (el.closest('#wizard-refresh-courses-btn')) {
+      welcomeWizardBusy = true;
+      welcomeWizardError = '';
+      renderWelcomeWizard();
+      try {
+        await api({ action: 'discover_courses', consent: true });
+        await refresh();
+        toast('已刷新 Canvas 课程列表');
+      } catch (err) {
+        welcomeWizardError = humanError(err);
+      } finally {
+        welcomeWizardBusy = false;
+        renderWelcomeWizard();
+      }
+      return;
+    }
 
     if (el.closest('[data-close-drawer]') || el.id === 'drawer-layer') {
       guardDirtyAndRun(() => { drawer = null; draftState = null; renderDrawer(); });
@@ -4564,6 +4978,8 @@
     if (t.id === 'archive-opt-files') { archiveIncludeFiles = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-notes') { archiveIncludeNotes = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-zip') { archiveCreateZip = t.checked; renderAll(); return; }
+    if (t.id === 'wizard-opt-auto-sync') { welcomeWizardAutoSync = t.checked; renderWelcomeWizard(); return; }
+    if (t.id === 'wizard-opt-auto-dl') { welcomeWizardAutoDl = t.checked; renderWelcomeWizard(); return; }
     if (t.id === 'pref-auto-dl') {
       try {
         await api({ action: 'workspace_preferences', auto_download_files: t.checked, welcome_dismissed: true });
@@ -4705,6 +5121,81 @@
       return;
     }
 
+    if (f.id === 'wizard-canvas-form') {
+      e.preventDefault();
+      if (welcomeWizardBusy) return;
+      const rawOrigin = (f.elements.origin?.value || '').trim();
+      const normOrigin = normalizeCanvasOrigin(rawOrigin);
+      const token = (f.elements.token?.value || '').trim();
+      const connSaved = hasConfiguredCanvas();
+      if (!f.elements.origin?.readOnly && !normOrigin) {
+        welcomeWizardError = '请输入有效的 HTTPS 学校 Canvas 网址（例如 https://canvas.university.edu）';
+        renderWelcomeWizard();
+        return;
+      }
+      if (!connSaved && !token) {
+        welcomeWizardError = '请粘贴从学校 Canvas 生成的 Access Token，或点击「复用本机已有凭据」';
+        renderWelcomeWizard();
+        return;
+      }
+      welcomeWizardBusy = true;
+      welcomeWizardError = '';
+      welcomeWizardOriginDraft = normOrigin || rawOrigin;
+      renderWelcomeWizard();
+      try {
+        if (normOrigin && !f.elements.origin?.readOnly) {
+          await api({ action: 'setup_canvas', origin: normOrigin, confirm: true });
+        }
+        if (token) {
+          await api({ action: 'canvas_credential', token });
+        }
+        await confirmLocalMutation();
+        await api({ action: 'discover_courses', consent: true }).catch(() => {});
+        await refresh();
+        welcomeWizardStep = 2;
+        toast('Canvas 连接已保存，已拉取课程列表');
+      } catch (err) {
+        welcomeWizardError = humanError(err);
+      } finally {
+        welcomeWizardBusy = false;
+        renderWelcomeWizard();
+      }
+      return;
+    }
+
+    if (f.id === 'wizard-courses-form') {
+      e.preventDefault();
+      if (welcomeWizardBusy) return;
+      const ids = [...f.querySelectorAll('input[name="wizard_course"]:checked')].map((i) => Number(i.value)).filter(Boolean);
+      if (!ids.length) {
+        welcomeWizardError = '请至少勾选一门要同步的课程，或点击「稍后选择」跳过';
+        renderWelcomeWizard();
+        return;
+      }
+      welcomeWizardBusy = true;
+      welcomeWizardError = '';
+      renderWelcomeWizard();
+      try {
+        await api({ action: 'select_courses', courses: ids });
+        if (welcomeWizardAutoSync) {
+          await api({ action: 'configure_auto_sync', mode: 'periodic', courses: ids, interval: 120, consent: true, recovery_consent: true }).catch(() => {});
+        }
+        await api({ action: 'workspace_preferences', auto_download_files: welcomeWizardAutoDl, welcome_dismissed: true }).catch(() => {});
+        syncChainNext = 'files';
+        await api({ action: 'manual_sync', mode: 'live', consent: true, courses: ids }).catch(() => { syncChainNext = null; });
+        await confirmLocalMutation();
+        await refresh();
+        welcomeWizardStep = 3;
+        toast(`已保存 ${ids.length} 门课程并开始后台同步`);
+      } catch (err) {
+        welcomeWizardError = humanError(err);
+      } finally {
+        welcomeWizardBusy = false;
+        renderWelcomeWizard();
+      }
+      return;
+    }
+
     if (f.id === 'canvas-setup-form') {
       e.preventDefault();
       const rawOrigin = f.elements.origin.value.trim();
@@ -4834,15 +5325,29 @@
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && drawer && !$('#modal')?.open && !$('#cmdk-dialog')?.open) {
+    if (e.key === 'Escape' && drawer && !$('#modal')?.open && !$('#welcome-wizard')?.open && !$('#cmdk-dialog')?.open) {
       guardDirtyAndRun(() => { drawer = null; draftState = null; renderDrawer(); });
     }
+  });
+
+  $('#welcome-wizard')?.addEventListener('cancel', (e) => {
+    e.preventDefault();
+    closeWelcomeWizard(true);
   });
 
   document.addEventListener('input', (e) => {
     const inp = e.target;
     if (inp && inp.id === 'canvas-origin-input') {
       const link = $('#canvas-token-jump-link');
+      if (link) {
+        const norm = normalizeCanvasOrigin(inp.value);
+        link.href = norm ? `${norm}/profile/settings` : '#';
+        link.classList.toggle('is-disabled', !norm);
+      }
+    }
+    if (inp && inp.id === 'wizard-origin-input') {
+      welcomeWizardOriginDraft = inp.value;
+      const link = $('#wizard-token-jump-link');
       if (link) {
         const norm = normalizeCanvasOrigin(inp.value);
         link.href = norm ? `${norm}/profile/settings` : '#';
@@ -4862,6 +5367,7 @@
     classifyTask,
     fmtDate,
     openNewTask: openNewTaskModal,
+    openWelcomeWizard,
     openTask,
     openNews,
     openFile,

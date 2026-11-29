@@ -1858,3 +1858,388 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   color: var(--ck-muted);
   font-size: 13px;
 }
+
+/* ==================== 新用户欢迎与配置引导 (Welcome Setup Wizard) ==================== */
+dialog.ck-welcome-modal {
+  width: min(680px, calc(100vw - 28px));
+  max-height: calc(100vh - 36px);
+  border-radius: 20px;
+}
+.wizard-shell {
+  padding: 24px 28px 22px;
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.wizard-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.wizard-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.wizard-brand-logo {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+.wizard-brand-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ck-ink);
+  letter-spacing: -0.01em;
+}
+.wizard-version-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ck-muted);
+  background: var(--ck-subtle-bg);
+  border: 1px solid var(--ck-line);
+  padding: 2px 8px;
+  border-radius: var(--ck-radius-pill);
+}
+.wizard-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.wizard-step-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-subtle-bg);
+  color: var(--ck-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.wizard-step-pill:hover {
+  background: var(--ck-subtle-hover);
+  color: var(--ck-ink);
+}
+.wizard-step-pill.is-active {
+  background: var(--ck-card-bg);
+  border-color: var(--ck-ink);
+  color: var(--ck-ink);
+  font-weight: 600;
+  box-shadow: var(--ck-shadow-xs);
+}
+html[data-theme="dark"] .wizard-step-pill.is-active {
+  border-color: var(--ck-primary);
+}
+.wizard-step-pill.is-done {
+  color: var(--ck-ink-2);
+}
+.wizard-step-num {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--ck-canvas-bg);
+  border: 1px solid var(--ck-line-strong);
+  color: var(--ck-muted);
+}
+.wizard-step-pill.is-active .wizard-step-num {
+  background: var(--ck-primary);
+  border-color: var(--ck-primary);
+  color: var(--ck-on-primary);
+}
+.wizard-step-pill.is-done .wizard-step-num {
+  background: var(--ck-emerald-soft);
+  border-color: var(--ck-emerald-border);
+  color: var(--ck-emerald);
+}
+.wizard-step-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wizard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.wizard-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wizard-hero h2 {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  color: var(--ck-ink);
+}
+.wizard-hero p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--ck-muted);
+}
+.wizard-pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.wizard-pillar {
+  padding: 14px;
+  border-radius: var(--ck-radius-md);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-subtle-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wizard-pillar-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--ck-canvas-bg);
+  border: 1px solid var(--ck-line);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ck-ink);
+}
+.wizard-pillar strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ck-ink);
+}
+.wizard-pillar p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ck-muted);
+}
+.wizard-privacy-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--ck-emerald-border);
+  background: var(--ck-emerald-soft);
+  color: var(--ck-ink-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.wizard-privacy-note strong {
+  color: var(--ck-emerald);
+}
+.wizard-howto {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-subtle-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ck-ink-2);
+}
+.wizard-howto-title {
+  font-weight: 600;
+  color: var(--ck-ink);
+}
+.wizard-howto ol {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wizard-status-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--ck-emerald-border);
+  background: var(--ck-emerald-soft);
+}
+.wizard-status-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.wizard-status-copy strong {
+  font-size: 14px;
+  color: var(--ck-ink);
+}
+.wizard-status-copy span {
+  font-size: 12.5px;
+  color: var(--ck-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wizard-course-list {
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--ck-line);
+  border-radius: 12px;
+  padding: 8px;
+  background: var(--ck-subtle-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wizard-course-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--ck-card-bg);
+  border: 1px solid var(--ck-line);
+  cursor: pointer;
+  font-size: 13px;
+}
+.wizard-course-item:hover {
+  border-color: var(--ck-line-strong);
+}
+.wizard-course-item strong {
+  color: var(--ck-ink);
+  font-weight: 600;
+}
+.wizard-course-item span {
+  color: var(--ck-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wizard-pref-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.wizard-extras {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.wizard-extra-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 13px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-subtle-bg);
+  color: var(--ck-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.wizard-extra-card:hover {
+  border-color: var(--ck-line-strong);
+  background: var(--ck-subtle-hover);
+}
+.wizard-extra-card strong {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.wizard-extra-card span {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ck-muted);
+}
+.wizard-theme-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-subtle-bg);
+}
+.wizard-theme-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wizard-theme-copy strong {
+  font-size: 13.5px;
+  color: var(--ck-ink);
+}
+.wizard-theme-copy span {
+  font-size: 12px;
+  color: var(--ck-muted);
+}
+.wizard-theme-pills {
+  display: inline-flex;
+  gap: 6px;
+}
+.wizard-error-bar {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ck-danger-border);
+  background: var(--ck-danger-soft);
+  color: var(--ck-danger);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.wizard-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ck-line);
+}
+.wizard-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.settings-guide-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.settings-guide-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.settings-guide-copy strong {
+  font-size: 14px;
+  color: var(--ck-ink);
+}
+.settings-guide-copy span {
+  font-size: 12.5px;
+  color: var(--ck-muted);
+}
+@media (max-width: 640px) {
+  .wizard-shell { padding: 18px; }
+  .wizard-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wizard-pillars { grid-template-columns: 1fr; }
+  .wizard-extras { grid-template-columns: 1fr; }
+  .wizard-theme-row { flex-direction: column; align-items: flex-start; }
+}

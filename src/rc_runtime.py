@@ -998,10 +998,11 @@ def configure(wb):
                 wb.store.set_setting('rc5_seen_changes', sorted(seen|set(selected)))
             return {'ok':True}
         if name == 'workspace_preferences':
-            allowed_keys = {'density', 'theme', 'welcome_dismissed', 'auto_download_files', 'course_tones'}
+            allowed_keys = {'density', 'theme', 'welcome_dismissed', 'setup_wizard_completed', 'auto_download_files', 'course_tones'}
             values = {k: body[k] for k in allowed_keys if k in body}
             if not values or set(body) - ({'action'} | allowed_keys): raise ValueError('invalid_preferences')
             if 'welcome_dismissed' in values and type(values['welcome_dismissed']) is not bool: raise ValueError('invalid_preferences')
+            if 'setup_wizard_completed' in values and type(values['setup_wizard_completed']) is not bool: raise ValueError('invalid_preferences')
             if 'auto_download_files' in values and type(values['auto_download_files']) is not bool: raise ValueError('invalid_preferences')
             if 'density' in values and values['density'] not in ('compact','comfortable'): raise ValueError('invalid_density')
             if 'theme' in values and values['theme'] not in ('light','dark','system'): raise ValueError('invalid_theme')
