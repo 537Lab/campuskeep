@@ -356,8 +356,10 @@ final class LocalService {
                 guard absent,self.startRequested else {self.finish(false,absent ? "service_unavailable":"foreign_or_unverified_service",completion);return}
                 if let child=self.child,child.isRunning {self.finish(false,"owned_service_not_ready",completion);return}
                 do {
-                    // 刚完成清单与签名校验后直接复验文件哈希即可，避免同一次启动重复跑两次全包 codesign 拖慢冷启动。
-                    _=try self.verifiedManifest(verifyBundleSignature: false)
+                    // m.version == 2 为同步直连启动，刚刚已完成完整清单与签名校验，避免 0ms 内重复哈希 17MB Python 与全部源码。
+                    if m.version != 2 {
+                        _=try self.verifiedManifest(verifyBundleSignature: false)
+                    }
                     let p=Process();p.executableURL=URL(fileURLWithPath:m.python_executable)
                     p.currentDirectoryURL=URL(fileURLWithPath:m.release_directory)
                     let listener = m.version==2 ? try self.reserveListener():nil
@@ -391,7 +393,7 @@ final class LocalService {
                     try p.run()
                     try? listener?.close()
                     self.recordChild(p,"child_started")
-                    self.waitReady(m,deadline:Date().addingTimeInterval(DesktopProfile.offlineRC ? 35 : 25),completion:completion)
+                    self.waitReady(m,startedAt:Date(),deadline:Date().addingTimeInterval(DesktopProfile.offlineRC ? 35 : 25),completion:completion)
                 } catch {
                     if let p=self.child {self.recordChild(p,"launch_failed")}
                     let detail = (error as NSError).localizedDescription
@@ -407,7 +409,7 @@ final class LocalService {
         completion(good,code)
         for callback in callbacks {callback(good,code)}
     }
-    private func waitReady(_ m:ServiceManifest,deadline:Date,completion:@escaping (Bool,String)->Void) {
+    private func waitReady(_ m:ServiceManifest,startedAt:Date,deadline:Date,completion:@escaping (Bool,String)->Void) {
         guard !stopped else {return}
         probe(m) { [weak self] good,absent,pending in
             guard let self=self,!self.stopped else {return}
@@ -424,7 +426,8 @@ final class LocalService {
                 if let p=self.child {self.recordChild(p,"readiness_failed",exited:true)}
                 self.terminateOwned();self.finish(false,"owned_service_readiness_failed",completion);return
             }
-            DispatchQueue.main.asyncAfter(deadline:.now()+0.2) {self.waitReady(m,deadline:deadline,completion:completion)}
+            let interval:Double = Date().timeIntervalSince(startedAt) < 3.0 ? 0.08 : 0.2
+            DispatchQueue.main.asyncAfter(deadline:.now()+interval) {self.waitReady(m,startedAt:startedAt,deadline:deadline,completion:completion)}
         }
     }
     private func terminateOwned() {

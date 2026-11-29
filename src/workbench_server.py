@@ -423,7 +423,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         use_gzip = len(payload) > 4096 and 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
         if use_gzip:
             import gzip
-            payload = gzip.compress(payload, compresslevel=4)
+            payload = gzip.compress(payload, compresslevel=1)
         try:
             self.send_response(status);self.send_header('Content-Type',mime);self.send_header('Content-Length',str(len(payload)))
             if use_gzip:
@@ -483,9 +483,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         page=page.replace('<main id="main-content">','<main id="main-content"><p class="rc2-mode-note">CampusKeep 候选版 · 资料保存在这台 Mac。点击同步并确认后获取 Canvas 更新；逐门显示采集进度与未完成情况。</p>')
                     elif OFFLINE_RC:
                         page=page.replace('<main id="main-content">','<main id="main-content"><p role="status">CampusKeep RC · 离线历史缓存 / Offline saved data · 网络同步、AI、凭据及提醒事项操作禁用。Effective DDL: DEFERRED。</p>')
+                    rev_cache = getattr(self.server, '_asset_rev_cache', None)
+                    if rev_cache is None:
+                        rev_cache = {}
+                        self.server._asset_rev_cache = rev_cache
                     for asset in ('app.js','command-palette.js','app.css'):
-                        if (path.parent/asset).is_file():
-                            revision=hashlib.sha256((path.parent/asset).read_bytes()).hexdigest()[:12]
+                        asset_path = path.parent/asset
+                        if asset_path.is_file():
+                            st = asset_path.stat()
+                            sig = (st.st_mtime_ns, st.st_size)
+                            cached = rev_cache.get(asset)
+                            if cached and cached[0] == sig:
+                                revision = cached[1]
+                            else:
+                                revision = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:12]
+                                rev_cache[asset] = (sig, revision)
                             page=page.replace('/'+asset+'"','/'+asset+'?v='+revision+'"')
                     return self.reply(200,page.encode(),mimetypes.guess_type(path)[0]+'; charset=utf-8')
                 return self.reply(200,path.read_bytes(),mimetypes.guess_type(path)[0]+'; charset=utf-8')

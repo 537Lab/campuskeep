@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 APP_NAME = "CampusKeep"
-VERSION = "6.10.10"
+VERSION = "6.10.11"
 IDENTIFIER_PREFIX = "io.github.537lab.campuskeep"
 BUNDLE_IDENTIFIER = IDENTIFIER_PREFIX + ".app"
 APP_BUNDLE_NAME = "CampusKeep.app"
