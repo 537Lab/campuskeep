@@ -207,8 +207,13 @@ class DesktopDownload:
             revision = version(meta)
             if entry.get('version') is not None and entry['version'] != revision:
                 raise ValueError('download_version_changed')
-            target = self.wb.root / 'courses' / entry['scope'] / 'files' / entry['file_id'] / revision / safe(meta.get('display_name') or meta.get('filename') or 'file')
-            target.parent.mkdir(parents=True, exist_ok=True)
+            from platform_compat import atomic_replace_with_retry, fit_path_for_windows
+            parent_dir = self.wb.root / 'courses' / entry['scope'] / 'files' / entry['file_id'] / revision
+            target = fit_path_for_windows(parent_dir, safe(meta.get('display_name') or meta.get('filename') or 'file'), reserve_suffix_units=44)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                raise ValueError('download_disk_write_failed') from None
             tmp = target.with_name(target.name + '.part-' + uuid.uuid4().hex)
             url, host = checked_url(meta.get('url'))
             same_origin_first_hop = urlsplit(url).netloc.lower() == urlsplit(client.origin).netloc.lower()
@@ -240,7 +245,11 @@ class DesktopDownload:
                             raise ValueError('canvas_read_failed')
                         if 'text/html' in response.headers.get('Content-Type', '').lower() and 'text/html' not in str(meta.get('content-type', '')):
                             raise ValueError('download_content_invalid')
-                        with tmp.open('xb') as output:
+                        try:
+                            output = tmp.open('xb')
+                        except OSError:
+                            raise ValueError('download_disk_write_failed') from None
+                        with output:
                             while True:
                                 check(); block = response.read(65536)
                                 if not block:
@@ -248,8 +257,15 @@ class DesktopDownload:
                                 count += len(block)
                                 if count > size or count > self.MAX_BYTES:
                                     raise ValueError('download_size_mismatch')
-                                magic = (magic + block)[:8]; digest.update(block); output.write(block)
-                            output.flush(); os.fsync(output.fileno())
+                                magic = (magic + block)[:8]; digest.update(block)
+                                try:
+                                    output.write(block)
+                                except OSError:
+                                    raise ValueError('download_disk_write_failed') from None
+                            try:
+                                output.flush(); os.fsync(output.fileno())
+                            except OSError:
+                                raise ValueError('download_disk_write_failed') from None
                         if count != size:
                             raise ValueError('download_size_mismatch')
                         if str(meta.get('filename', '')).lower().endswith('.pdf') and not magic.startswith(b'%PDF-'):
@@ -274,8 +290,8 @@ class DesktopDownload:
                 raise ValueError('account_changed')
             with self.wb.lock:
                 if target.exists():
-                    target = target.with_name(target.name + '.recovered-' + str(time.time_ns()))
-                os.replace(tmp, target); tmp = None
+                    target = fit_path_for_windows(target.parent, target.name + '.recovered-' + str(time.time_ns()), reserve_suffix_units=0)
+                atomic_replace_with_retry(tmp, target); tmp = None
                 store = Store(self.wb.root)
                 try:
                     store.db.execute('BEGIN IMMEDIATE')
@@ -297,7 +313,10 @@ class DesktopDownload:
             return current['key'], count
         finally:
             if tmp is not None:
-                tmp.unlink(missing_ok=True)
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def run_batch(self, entries, client=None, transport=None):
         """后台顺序执行批量文件下载，单文件受限时继续下一个，鉴权/限流异常立即中止。"""
@@ -367,6 +386,8 @@ class DesktopDownload:
             'download_ssl_error': '下载连接证书校验未通过，请检查网络代理或系统时间后重试。',
             'dns_non_public': '文件下载域名解析到了受限内网地址，请检查 VPN/代理设置后重试。',
             'redirect_url_invalid': 'Canvas 返回的下载地址格式异常，请在 Canvas 网页端直接下载。',
+            'download_disk_write_failed': '本机磁盘写入失败（可能空间不足、目录权限受限或被杀毒软件占用），请检查后重试。',
+            'local_path_too_long': '本机数据目录路径过长（超出 Windows 260 字符限制），请将数据目录移至较短路径后重试。',
             'local_files_unavailable': '本机文件目录暂不可读取，校验尚未完成；现有文件保留。请稍后重新查看本机状态。',
             'local_file_not_found': '本机文件身份暂无法确认，校验尚未完成；现有文件保留。请重新核对本机资料。',
             'local_file_changed': '本机文件或目录绑定在校验时发生变化；现有文件保留，暂未通过本机校验。请重新核对本机资料。',
@@ -410,8 +431,13 @@ class DesktopDownload:
             revision = version(meta)
             if entry.get('version') is not None and entry['version'] != revision:
                 raise ValueError('download_version_changed')
-            target = self.wb.root / 'courses' / entry['scope'] / 'files' / entry['file_id'] / revision / safe(meta.get('display_name') or meta.get('filename') or 'file')
-            target.parent.mkdir(parents=True, exist_ok=True)
+            from platform_compat import atomic_replace_with_retry, fit_path_for_windows
+            parent_dir = self.wb.root / 'courses' / entry['scope'] / 'files' / entry['file_id'] / revision
+            target = fit_path_for_windows(parent_dir, safe(meta.get('display_name') or meta.get('filename') or 'file'), reserve_suffix_units=44)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                raise ValueError('download_disk_write_failed') from None
             tmp = target.with_name(target.name + '.part-' + uuid.uuid4().hex)
             # Start with the fresh exact-file URL from Canvas. Redirects carry
             # no Canvas credentials, even when they return to the same origin.
@@ -439,14 +465,25 @@ class DesktopDownload:
                         if response.status != 200: raise ValueError('canvas_read_failed')
                         if 'text/html' in response.headers.get('Content-Type', '').lower() and 'text/html' not in str(meta.get('content-type', '')):
                             raise ValueError('download_content_invalid')
-                        with tmp.open('xb') as output:
+                        try:
+                            output = tmp.open('xb')
+                        except OSError:
+                            raise ValueError('download_disk_write_failed') from None
+                        with output:
                             while True:
                                 check(); block = response.read(65536)
                                 if not block: break
                                 count += len(block)
                                 if count > size or count > self.MAX_BYTES: raise ValueError('download_size_mismatch')
-                                magic = (magic + block)[:8]; digest.update(block); output.write(block)
-                            output.flush(); os.fsync(output.fileno())
+                                magic = (magic + block)[:8]; digest.update(block)
+                                try:
+                                    output.write(block)
+                                except OSError:
+                                    raise ValueError('download_disk_write_failed') from None
+                            try:
+                                output.flush(); os.fsync(output.fileno())
+                            except OSError:
+                                raise ValueError('download_disk_write_failed') from None
                         if count != size: raise ValueError('download_size_mismatch')
                         if str(meta.get('filename', '')).lower().endswith('.pdf') and not magic.startswith(b'%PDF-'):
                             raise ValueError('download_content_invalid')
@@ -462,8 +499,9 @@ class DesktopDownload:
             if client.get('/api/v1/users/self/profile')['data'].get('id') != principal: raise ValueError('account_changed')
             with self.wb.lock:
                 # Preserve local edits, following the existing sync downloader.
-                if target.exists(): target = target.with_name(target.name + '.recovered-' + str(time.time_ns()))
-                os.replace(tmp, target); tmp = None
+                if target.exists():
+                    target = fit_path_for_windows(target.parent, target.name + '.recovered-' + str(time.time_ns()), reserve_suffix_units=0)
+                atomic_replace_with_retry(tmp, target); tmp = None
                 store = Store(self.wb.root)
                 try:
                     store.db.execute('BEGIN IMMEDIATE')
@@ -482,7 +520,15 @@ class DesktopDownload:
             publish('已保存到本机，可离线打开。')
         except Exception as error:
             print(f'[CampusKeep download_error] type={type(error).__name__} code={error}', file=sys.stderr, flush=True)
-            state.update(status='failed', finished_at=now()); publish(self.failure(error))
+            state.update(status='failed', finished_at=now())
+            try:
+                publish(self.failure(error))
+            except OSError:
+                pass
         finally:
-            if tmp is not None: tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             client.close()

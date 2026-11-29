@@ -29,7 +29,7 @@ if str(SRC) not in sys.path:
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from platform_compat import default_base_dir
+from platform_compat import atomic_replace_with_retry, default_base_dir
 
 
 def _init_stdio_and_tls(log_dir: Path):
@@ -79,11 +79,11 @@ def _show_error_dialog(title: str, message: str):
 
 
 def _write_json_atomic(path: Path, payload: dict):
-    """使用唯一临时文件原子写入 JSON，避免并发启动时临时文件互相覆盖。"""
+    """使用唯一临时文件原子写入 JSON，并在 Windows 瞬时共享冲突时重试，避免并发启动互相覆盖。"""
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp')
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        os.replace(tmp, path)
+        atomic_replace_with_retry(tmp, path)
     except Exception:
         try:
             if tmp.exists():
@@ -91,6 +91,16 @@ def _write_json_atomic(path: Path, payload: dict):
         except Exception:
             pass
         raise
+
+
+def _create_json_if_missing(path: Path, payload: dict):
+    """排他创建初始配置文件，若并发实例已抢先创建则静默保留对方配置。"""
+    try:
+        with open(path, 'x', encoding='utf-8') as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
+        return True
+    except FileExistsError:
+        return False
 
 
 def find_edge_executable():
@@ -139,7 +149,7 @@ def ensure_workspace(base_dir: Path, demo: bool = False):
             'canvas_url': 'https://canvas.example.invalid',
             'data_root': str(data),
             'recordings_root': str(recordings),
-            'timezone': 'Asia/Shanghai',
+            'timezone': 'local',
             'cloud_adapter': {'type': 'disabled'},
             'app_channel': 'stable',
             'rc_offline': True,
@@ -152,10 +162,10 @@ def ensure_workspace(base_dir: Path, demo: bool = False):
             'rc531': True,
             'demo_semester': bool(demo),
         }
-        _write_json_atomic(cfg_path, cfg)
+        _create_json_if_missing(cfg_path, cfg)
         ch_marker = private / 'channel.json'
         if not ch_marker.is_file():
-            _write_json_atomic(ch_marker, {'version': 1, 'channel': 'stable'})
+            _create_json_if_missing(ch_marker, {'version': 1, 'channel': 'stable'})
     elif not demo:
         # 自动修复早期 Windows 版本写出的空 canvas_url + rc2_desktop=True 锁定态，避免用户无法配置 Canvas
         try:

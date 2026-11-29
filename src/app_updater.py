@@ -188,13 +188,20 @@ def validate_staged_macos_app(stage_dir, expected_version, run_codesign=None):
 
 
 def validate_staged_windows_dir(stage_dir):
-    """校验解压后的 Windows 便携包包含主程序可执行文件。"""
+    """校验解压后的 Windows 便携包包含主程序可执行文件与 PyInstaller 运行库目录。"""
     root = Path(stage_dir)
+    app_dir = None
     if (root / "CampusKeep.exe").is_file():
-        return root
-    for exe in sorted(root.rglob("CampusKeep.exe")):
-        return exe.parent
-    raise RuntimeError("update_missing_windows_exe")
+        app_dir = root
+    else:
+        for exe in sorted(root.rglob("CampusKeep.exe")):
+            app_dir = exe.parent
+            break
+    if app_dir is None:
+        raise RuntimeError("update_missing_windows_exe")
+    if not (app_dir / "_internal").is_dir():
+        raise RuntimeError("update_incomplete_windows_bundle")
+    return app_dir
 
 
 def build_macos_apply_script(target_app, staged_app, host_pid, service_pid, cleanup_dir):
@@ -250,28 +257,106 @@ fi
 """
 
 
+def _ps_single_quote(text):
+    """PowerShell 单引号字面量转义，免疫 %、$、中文路径与空格。"""
+    return "'" + str(text).replace("'", "''") + "'"
+
+
 def build_windows_apply_script(target_dir, staged_dir, exe_name, current_pid, cleanup_dir):
-    """生成带等待退出与覆盖重启的 Windows 批处理更新脚本。"""
-    return f"""@echo off
-setlocal
-set "TARGET={target_dir}"
-set "STAGED={staged_dir}"
-set "CLEANUP={cleanup_dir}"
-set "PID={int(current_pid)}"
+    """生成支持中文路径、原子备份回滚与返回码校验的 Windows PowerShell 更新脚本。"""
+    t = _ps_single_quote(str(target_dir))
+    s = _ps_single_quote(str(staged_dir))
+    c = _ps_single_quote(str(cleanup_dir))
+    e = _ps_single_quote(str(exe_name))
+    backup = _ps_single_quote(f"{target_dir}.backup.{os.getpid()}")
+    log_path = _ps_single_quote(str(Path(cleanup_dir).parent / f"apply_update_{os.getpid()}.log"))
+    return f"""$ErrorActionPreference = 'Stop'
+$target = {t}
+$staged = {s}
+$cleanup = {c}
+$backup = {backup}
+$exeName = {e}
+$logPath = {log_path}
+$targetPid = {int(current_pid)}
 
-for /L %%i in (1,1,40) do (
-  tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL
-  if errorlevel 1 goto apply
-  timeout /t 1 /nobreak >NUL
-)
-taskkill /PID %PID% /F >NUL 2>&1
-timeout /t 1 /nobreak >NUL
+function Write-Log($msg) {{
+  try {{ Add-Content -LiteralPath $logPath -Value ("[" + (Get-Date -Format 's') + "] " + $msg) -Encoding UTF8 }} catch {{}}
+}}
 
-:apply
-robocopy "%STAGED%" "%TARGET%" /E /IS /IT /R:3 /W:1 >NUL
-start "" "%TARGET%\\{exe_name}"
-rmdir /S /Q "%CLEANUP%" >NUL 2>&1
-del "%~f0" >NUL 2>&1
+for ($i = 0; $i -lt 40; $i++) {{
+  if ($targetPid -le 1) {{ break }}
+  $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+  if (-not $proc) {{ break }}
+  Start-Sleep -Milliseconds 500
+}}
+if ($targetPid -gt 1) {{
+  $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+  if ($proc) {{
+    try {{ Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }} catch {{}}
+    Start-Sleep -Seconds 1
+  }}
+}}
+
+function Invoke-Rollback($reason) {{
+  Write-Log ("$reason; rolling back from $backup")
+  if (-not (Test-Path -LiteralPath $backup)) {{
+    Write-Log "backup missing at $backup"
+    return $false
+  }}
+  & robocopy $backup $target /E /IS /IT /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+  $rbCode = $LASTEXITCODE
+  if ($rbCode -ge 8) {{
+    Write-Log "rollback failed with exit code $rbCode; backup kept at $backup"
+    return $false
+  }}
+  $exeFallback = Join-Path $target $exeName
+  if (Test-Path -LiteralPath $exeFallback) {{
+    try {{ Start-Process -FilePath $exeFallback }} catch {{}}
+  }}
+  return $true
+}}
+
+try {{
+  if (Test-Path -LiteralPath $backup) {{
+    Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+  }}
+  # 1. 同卷备份当前受管旧版（保留原样直至新版成功启动，绝不误删安装目录中无关文件）
+  & robocopy $target $backup /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+  if ($LASTEXITCODE -ge 8) {{
+    Write-Log "backup failed with exit code $LASTEXITCODE"
+    exit 1
+  }}
+  # 2. 覆盖写入已校验新版（不使用 /MIR，避免误删同目录无关文件；返回码 >= 8 判定失败并回滚）
+  & robocopy $staged $target /E /IS /IT /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+  if ($LASTEXITCODE -ge 8) {{
+    $ok = Invoke-Rollback "apply failed with exit code $LASTEXITCODE"
+    if (-not $ok) {{ exit 2 }}
+    exit 1
+  }}
+  # 3. 先启动新版进程并验证未立即闪退，再清理备份与 stage；缺失或闪退则回滚旧版
+  $exePath = Join-Path $target $exeName
+  if (-not (Test-Path -LiteralPath $exePath)) {{
+    $ok = Invoke-Rollback "new exe missing at $exePath"
+    if (-not $ok) {{ exit 2 }}
+    exit 1
+  }}
+  $started = Start-Process -FilePath $exePath -PassThru
+  Start-Sleep -Milliseconds 1200
+  if (-not $started -or $started.HasExited) {{
+    $code = if ($started) {{ $started.ExitCode }} else {{ 'null' }}
+    $ok = Invoke-Rollback "new exe exited prematurely (code=$code)"
+    if (-not $ok) {{ exit 2 }}
+    exit 1
+  }}
+  Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $cleanup -Recurse -Force -ErrorAction SilentlyContinue
+  try {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}
+  exit 0
+}} catch {{
+  $ok = Invoke-Rollback ("unexpected error: " + $_.Exception.Message)
+  if (-not $ok) {{ exit 2 }}
+  exit 1
+}}
 """
 
 
@@ -335,6 +420,7 @@ class AppUpdater:
             self._state.update(kwargs)
 
     def _fetch_latest_release(self):
+        from platform_compat import safe_proxy_handler
         req = urllib.request.Request(
             LATEST_RELEASE_API,
             headers={
@@ -342,7 +428,8 @@ class AppUpdater:
                 "User-Agent": f"CampusKeep/{settings.VERSION}",
             },
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        opener = urllib.request.build_opener(safe_proxy_handler(LATEST_RELEASE_API))
+        with opener.open(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         tag = str(data.get("tag_name") or "").strip()
         latest_ver = tag.lstrip("vV")
@@ -365,7 +452,8 @@ class AppUpdater:
             try:
                 _validate_download_url(checksum_url)
                 creq = urllib.request.Request(checksum_url, headers={"User-Agent": f"CampusKeep/{settings.VERSION}"})
-                with urllib.request.urlopen(creq, timeout=15) as cresp:
+                copener = urllib.request.build_opener(safe_proxy_handler(checksum_url))
+                with copener.open(creq, timeout=15) as cresp:
                     sums = parse_sha256sums(cresp.read().decode("utf-8", errors="replace"))
                 expected_sha = sums.get(asset_wanted)
             except Exception:
@@ -468,8 +556,10 @@ class AppUpdater:
                 stage_root.mkdir(mode=0o700, parents=True, exist_ok=True)
                 digest = hashlib.sha256()
                 with self.allow_network_ctx():
+                    from platform_compat import safe_proxy_handler
                     req = urllib.request.Request(download_url, headers={"User-Agent": f"CampusKeep/{settings.VERSION}"})
-                    with urllib.request.urlopen(req, timeout=180) as resp, open(zip_path, "wb") as out:
+                    opener = urllib.request.build_opener(safe_proxy_handler(download_url))
+                    with opener.open(req, timeout=180) as resp, open(zip_path, "wb") as out:
                         total = int(resp.headers.get("Content-Length") or st.get("total_bytes") or 0)
                         downloaded = 0
                         last_report = 0.0
@@ -577,7 +667,8 @@ class AppUpdater:
             finally:
                 self.launch_guard_setter("updater_helper_script", None)
         elif sys.platform == "win32":
-            script_path = self.private_dir / "tmp" / f"apply_update_{os.getpid()}.cmd"
+            script_path = self.private_dir / "tmp" / f"apply_update_{os.getpid()}.ps1"
+            script_path.parent.mkdir(parents=True, exist_ok=True)
             exe_name = Path(target.get("exe_path") or "CampusKeep.exe").name
             script_text = build_windows_apply_script(
                 target_dir=target["path"],
@@ -586,7 +677,18 @@ class AppUpdater:
                 current_pid=os.getpid(),
                 cleanup_dir=staged["cleanup_dir"],
             )
-            script_path.write_text(script_text, encoding="utf-8")
+            # UTF-8 with BOM 确保 Windows PowerShell 5.1 准确按 UTF-8 解析中文路径
+            script_path.write_text(script_text, encoding="utf-8-sig")
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-            subprocess.Popen(["cmd", "/c", str(script_path)], creationflags=flags, close_fds=True)
+            from platform_compat import windows_system_exe
+            ps_exe = windows_system_exe("powershell.exe")
+            self.launch_guard_setter("updater_helper_script", str(script_path))
+            try:
+                subprocess.Popen(
+                    [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+                    creationflags=flags,
+                    close_fds=True,
+                )
+            finally:
+                self.launch_guard_setter("updater_helper_script", None)
         return self.snapshot()

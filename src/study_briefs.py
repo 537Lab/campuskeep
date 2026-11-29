@@ -271,7 +271,12 @@ def call_provider(provider,payload,key):
     else:
         url=base+'/chat/completions';body={'model':provider['model'],'messages':[{'role':'system','content':system},{'role':'user','content':json.dumps(payload,ensure_ascii=False)}],'max_tokens':output_cap,'temperature':0.1,'stream':False}
     req=urllib.request.Request(url,json.dumps(body,ensure_ascii=False).encode(),{'Authorization':'Bearer '+key,'Content-Type':'application/json'})
-    with urllib.request.build_opener(NoRedirect()).open(req,timeout=90) as r:data=json.load(r)
+    from platform_compat import safe_proxy_handler
+    try:
+        from rc_runtime import manual_network
+    except ImportError:
+        from contextlib import nullcontext as manual_network
+    with manual_network(), urllib.request.build_opener(NoRedirect(), safe_proxy_handler(url)).open(req,timeout=90) as r:data=json.load(r)
     if provider.get('adapter')=='responses':
         text=''.join(c.get('text','') for out in data.get('output',[]) for c in out.get('content',[]) if c.get('type')=='output_text')
     else:text=data['choices'][0]['message']['content']

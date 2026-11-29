@@ -304,14 +304,41 @@ def check_launch(executable, argv):
                 return
     if getattr(_launch, "updater_helper_script", None):
         expected_script = Path(_launch.updater_helper_script).resolve()
-        if executable == "/bin/sh" and tuple(argv) == ("/bin/sh", str(_launch.updater_helper_script)):
-            import settings
-            tmp_root = (Path(settings.base_dir()) / "tmp").resolve()
-            if expected_script.is_relative_to(tmp_root) and expected_script.is_file():
+        import settings
+        tmp_root = (Path(settings.base_dir()) / "tmp").resolve()
+        if expected_script.is_relative_to(tmp_root) and expected_script.is_file():
+            if executable == "/bin/sh" and tuple(argv) == ("/bin/sh", str(_launch.updater_helper_script)):
                 return
+            if sys.platform == "win32":
+                from platform_compat import windows_system_exe
+                ps_exe = windows_system_exe("powershell.exe")
+                if (str(executable or "").lower() == ps_exe.lower()
+                        and expected_script.suffix.lower() == ".ps1"
+                        and tuple(argv) == (ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(_launch.updater_helper_script))):
+                    return
     if getattr(_launch, "osascript_notify_argv", None):
         expected_argv = tuple(_launch.osascript_notify_argv)
         if executable == "/usr/bin/osascript" and tuple(argv) == expected_argv and len(expected_argv) == 3 and expected_argv[1] == "-e" and str(expected_argv[2]).startswith("display notification "):
+            return
+        if sys.platform == "win32":
+            from platform_compat import windows_system_exe
+            ps_exe = windows_system_exe("powershell.exe")
+            if (str(executable or "").lower() == ps_exe.lower()
+                    and tuple(argv) == expected_argv
+                    and len(expected_argv) == 4
+                    and str(expected_argv[0]).lower() == ps_exe.lower()
+                    and expected_argv[1] == "-NoProfile"
+                    and expected_argv[2] == "-Command"
+                    and "ToastNotificationManager" in str(expected_argv[3])):
+                return
+    if sys.platform == "win32" and getattr(_launch, "win_native_argv", None):
+        from platform_compat import windows_system_exe
+        expected_win = tuple(_launch.win_native_argv)
+        allowed_exes = {windows_system_exe("explorer.exe").lower(), windows_system_exe("notepad.exe").lower()}
+        if (str(executable or "").lower() in allowed_exes
+                and tuple(argv) == expected_win
+                and expected_win
+                and str(expected_win[0]).lower() == str(executable or "").lower()):
             return
     if not capability or executable != "/usr/bin/open" or tuple(argv) != capability[0]:
         raise PermissionError("rc_process_disabled")
@@ -384,9 +411,14 @@ def dispatch_archive_reveal(target):
     if resolved.parent != exports_root or is_reparse_or_symlink(resolved) or not resolved.is_dir():
         raise ValueError("archive_path_unavailable")
     if sys.platform == "win32":
+        from platform_compat import windows_system_exe
         verify_safe_tree_windows(resolved)
-        if not open_path_native(resolved, reveal=True):
-            raise ValueError("archive_reveal_failed")
+        _launch.win_native_argv = (windows_system_exe("explorer.exe"), "/select," + str(resolved))
+        try:
+            if not open_path_native(resolved, reveal=True):
+                raise ValueError("archive_reveal_failed")
+        finally:
+            _launch.win_native_argv = None
         return {"ok": True, "status": "OPEN_REQUESTED"}
     argv = ["/usr/bin/open", "-R", str(resolved)]
     _launch.capability = (tuple(argv), resolved)
@@ -422,8 +454,14 @@ def dispatch_calendar_reveal(target, open_app=False):
     if resolved.suffix.lower() != ".ics" or is_reparse_or_symlink(resolved) or not resolved.is_file():
         return False
     if sys.platform == "win32":
+        from platform_compat import windows_system_exe
         verify_safe_tree_windows(resolved)
-        return bool(open_path_native(resolved, reveal=not open_app))
+        if not open_app:
+            _launch.win_native_argv = (windows_system_exe("explorer.exe"), "/select," + str(resolved))
+        try:
+            return bool(open_path_native(resolved, reveal=not open_app))
+        finally:
+            _launch.win_native_argv = None
     if sys.platform != "darwin":
         return bool(open_path_native(resolved, reveal=not open_app))
     argv = ["/usr/bin/open", str(resolved)] if open_app else ["/usr/bin/open", "-R", str(resolved)]
@@ -443,6 +481,8 @@ BLOCKED_OPEN_SUFFIXES = frozenset({
     ".app", ".command", ".pkg", ".mpkg", ".dmg", ".exe", ".msi", ".bat", ".cmd",
     ".vbs", ".vbe", ".scr", ".com", ".pif", ".dll", ".so", ".dylib", ".jar",
     ".apk", ".workflow", ".action", ".scpt", ".applescript", ".terminal",
+    ".lnk", ".hta", ".url", ".ps1", ".psm1", ".reg", ".wsf", ".wsh", ".jse",
+    ".msc", ".cpl", ".inf", ".scf", ".gadget",
 })
 
 TEXT_EDITOR_SUFFIXES = frozenset({
@@ -463,12 +503,21 @@ def dispatch_verified(verified, action):
         raise ValueError("local_file_executable_blocked")
     target = verified.path.parent if action == "open_local_folder" else verified.path
     if sys.platform == "win32":
-        from platform_compat import open_path_native, verify_safe_tree_windows
+        from platform_compat import open_path_native, verify_safe_tree_windows, windows_system_exe
         if not verified.unchanged():
             raise PermissionError("rc_file_open_disabled")
         verify_safe_tree_windows(target)
-        if not open_path_native(target, reveal=(action == "reveal_local_file")):
-            raise ValueError("local_file_open_failed")
+        reveal_mode = action == "reveal_local_file"
+        prefer_text = action == "open_local_file" and suffix in TEXT_EDITOR_SUFFIXES
+        if reveal_mode:
+            _launch.win_native_argv = (windows_system_exe("explorer.exe"), "/select," + str(target))
+        elif prefer_text:
+            _launch.win_native_argv = (windows_system_exe("notepad.exe"), str(target))
+        try:
+            if not open_path_native(target, reveal=reveal_mode, prefer_text_editor=prefer_text):
+                raise ValueError("local_file_open_failed")
+        finally:
+            _launch.win_native_argv = None
         return {"ok": True, "status": "OPEN_REQUESTED"}
     # 源码与纯文本文件在 macOS 强制以文本编辑器(-t)打开，绝不触发脚本执行
     open_flags = ["-R"] if action == "reveal_local_file" else (["-t"] if action == "open_local_file" and suffix in TEXT_EDITOR_SUFFIXES else [])
@@ -528,7 +577,7 @@ def activate():
         if isinstance(path, (str, bytes)) and flags & (os.O_WRONLY|os.O_RDWR|os.O_CREAT):
             target = Path(os.fsdecode(path))
             if not target.is_absolute():
-                base = Path(fcntl.fcntl(dir_fd, 50, bytes(1024)).split(b'\0')[0].decode()) if dir_fd is not None else private
+                base = Path(fcntl.fcntl(dir_fd, 50, bytes(1024)).split(b'\0')[0].decode()) if (dir_fd is not None and fcntl is not None) else private
                 target = base/target
             if target != Path(os.devnull) and not target.resolve().is_relative_to(private) and not _cloud_write_allowed(target):
                 raise PermissionError('rc_write_isolation')
@@ -561,7 +610,7 @@ def activate():
     sys.addaudithook(audit)
     import settings
     settings.base_dir = lambda: private
-    with (private/'logs'/'lifecycle.jsonl').open('a') as stream:
+    with (private/'logs'/'lifecycle.jsonl').open('a', encoding='utf-8') as stream:
         stream.write(json.dumps({'event':'offline_service_start', 'network':'disabled'})+'\n')
     return private
 
@@ -756,7 +805,7 @@ def configure(wb):
                 try:
                     ai_cfg = wb.ai_organizer.snapshot()
                     smode = ai_cfg.get('summary_mode')
-                    if ai_cfg.get('enabled') and ai_cfg.get('provider') == 'compatible' and smode in ('auto_announcements', 'auto_all'):
+                    if ai_cfg.get('enabled') and ai_cfg.get('provider') not in ('', 'disabled', 'mock', None) and smode in ('auto_announcements', 'auto_all'):
                         wb.ai_organizer.summarize_batch(scope='announcements' if smode == 'auto_announcements' else 'all', consent=True)
                 except Exception:
                     pass
@@ -1037,6 +1086,7 @@ def configure(wb):
             allowed = {'action', 'type', 'provider', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile', 'auto_upload'}
             if set(body) - allowed:
                 raise ValueError('invalid_preferences')
+            prev_cfg = cloud_config()
             cfg = {'type': ctype}
             for k in ('provider', 'folder', 'remote', 'rclone_bin', 'rclone_config', 'rclone_profile'):
                 v = body.get(k)
@@ -1044,6 +1094,13 @@ def configure(wb):
                     cfg[k] = v.strip()
             if isinstance(body.get('encrypted_config'), bool):
                 cfg['encrypted_config'] = body['encrypted_config']
+            # 保留既有的一键 OAuth rclone 绑定凭据与加密元数据（当未更换 remote 且前端表单未显式覆盖时）
+            if ctype == 'rclone' and prev_cfg.get('type') == 'rclone':
+                same_remote = not cfg.get('remote') or cfg.get('remote') == prev_cfg.get('remote')
+                if same_remote:
+                    for keep_k in ('provider', 'remote', 'rclone_bin', 'rclone_config', 'encrypted_config', 'rclone_profile'):
+                        if keep_k not in cfg and keep_k not in body and prev_cfg.get(keep_k) is not None:
+                            cfg[keep_k] = prev_cfg[keep_k]
             if isinstance(body.get('auto_upload'), bool):
                 cfg['auto_upload'] = body['auto_upload']
             else:
@@ -1088,7 +1145,26 @@ def configure(wb):
             return download.start_batch(body)
         if name in ('discover_courses','select_courses'):
             if files.state().get('status')=='running' or download.state().get('status')=='running': raise ValueError('sync_already_running')
-            return desktop.discover(body) if name=='discover_courses' else desktop.select_courses(body)
+            if name == 'discover_courses':
+                return desktop.discover(body)
+            res = desktop.select_courses(body)
+            # 改选课后同步更新已开启的自动同步课程列表，避免自动同步因旧课程范围不匹配而悄悄暂停
+            try:
+                sched_obj = getattr(daily, 'scheduler', None) or daily
+                if hasattr(sched_obj, 'preferences') and hasattr(sched_obj, 'configure'):
+                    prefs = sched_obj.preferences()
+                    new_scope = [int(c) for c in (desktop.state().get('course_scope') or []) if str(c).isdigit()]
+                    if prefs.get('mode') in ('launch', 'periodic') and new_scope:
+                        sched_obj.configure({
+                            'mode': prefs['mode'],
+                            'interval': prefs.get('interval', 120),
+                            'courses': new_scope,
+                            'consent': True,
+                            'recovery_consent': prefs.get('recovery_policy') == 'bounded_v1',
+                        })
+            except Exception:
+                pass
+            return res
         if name == 'manual_sync':
             if files.state().get('status') == 'running' or download.state().get('status') == 'running':
                 raise ValueError('sync_already_running')

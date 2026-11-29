@@ -522,7 +522,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if origin!=expected or not secrets.compare_digest(self.headers.get('X-Canvas-Study-Token',''),self.server.wb.token):return self.reply(403,{'error':'request_not_from_workbench'})
         try:
             length=int(self.headers.get('Content-Length','0'))
-            if length<2 or length>100000:raise ValueError('request_size')
+            if length<2 or length>2097152:raise ValueError('request_size')
             if self.path in ('/api/integration-settings','/api/integration-credential'):
                 if self.headers.get('Content-Type','').split(';')[0].strip().lower()!='application/json':
                     raise ValueError('integration_content_type')
@@ -542,7 +542,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except (ValueError,UnicodeError):raise ValueError('preferences_invalid') from None
                 return self.reply(200,(reminder_preferences if self.path=='/api/reminders-policy' else ui_preferences).save(payload))
             if self.path!='/api/action':return self.reply(404,{'error':'not_found'})
-            return self.reply(200,self.server.wb.action(json.loads(self.rfile.read(length))))
+            raw_body=self.rfile.read(length)
+            body=json.loads(raw_body)
+            if isinstance(body,dict) and body.get('action')=='timetable_import_ics':
+                ics_val=body.get('ics_text','')
+                if not isinstance(ics_val,str) or len(ics_val.encode('utf-8'))>1048576:
+                    raise ValueError('request_size')
+            elif length>100000:
+                raise ValueError('request_size')
+            return self.reply(200,self.server.wb.action(body))
         except sqlite3.Error:return self.reply(400,{'error':'local_source_unavailable'})
         except (OSError,ValueError,KeyError) as e:return self.reply(400,{'error':str(e) if isinstance(e,ValueError) else type(e).__name__})
     def stream(self,path,attachment=False,verified=None):

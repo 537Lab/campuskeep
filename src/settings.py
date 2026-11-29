@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 APP_NAME = "CampusKeep"
-VERSION = "6.10.16"
+VERSION = "6.10.17"
 IDENTIFIER_PREFIX = "io.github.537lab.campuskeep"
 BUNDLE_IDENTIFIER = IDENTIFIER_PREFIX + ".app"
 APP_BUNDLE_NAME = "CampusKeep.app"
@@ -106,6 +106,50 @@ def canvas_url():
         return "https://canvas.example.edu"
 
 
+_WINDOWS_TZ_TO_IANA = {
+    "China Standard Time": "Asia/Shanghai",
+    "Singapore Standard Time": "Asia/Singapore",
+    "Taipei Standard Time": "Asia/Taipei",
+    "Tokyo Standard Time": "Asia/Tokyo",
+    "Korea Standard Time": "Asia/Seoul",
+    "Pacific Standard Time": "America/Los_Angeles",
+    "Mountain Standard Time": "America/Denver",
+    "Central Standard Time": "America/Chicago",
+    "Eastern Standard Time": "America/New_York",
+    "Atlantic Standard Time": "America/Halifax",
+    "GMT Standard Time": "Europe/London",
+    "W. Europe Standard Time": "Europe/Berlin",
+    "Central Europe Standard Time": "Europe/Budapest",
+    "Romance Standard Time": "Europe/Paris",
+    "AUS Eastern Standard Time": "Australia/Sydney",
+    "E. Australia Standard Time": "Australia/Brisbane",
+    "Cen. Australia Standard Time": "Australia/Adelaide",
+    "W. Australia Standard Time": "Australia/Perth",
+    "New Zealand Standard Time": "Pacific/Auckland",
+    "India Standard Time": "Asia/Kolkata",
+    "UTC": "UTC",
+}
+
+
+def _windows_iana_timezone():
+    """在 Windows 下通过注册表读取当前系统时区并映射为带冬夏令时规则的 IANA ZoneInfo。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
+        ) as key:
+            win_tz, _ = winreg.QueryValueEx(key, "TimeZoneKeyName")
+        iana = _WINDOWS_TZ_TO_IANA.get(str(win_tz or "").strip())
+        if iana:
+            return ZoneInfo(iana)
+    except Exception:
+        pass
+    return None
+
+
 def timezone():
     try:
         name = load_config().get("timezone", "local")
@@ -121,6 +165,9 @@ def timezone():
                 return ZoneInfo(name)
             except (OSError, ValueError, ZoneInfoNotFoundError):
                 pass
+    win_tz = _windows_iana_timezone()
+    if win_tz is not None:
+        return win_tz
     localtime = Path("/etc/localtime")
     try:
         target = localtime.resolve()

@@ -74,7 +74,7 @@
 
 ## 致谢
 
-感谢 [@yafeili39-arch](https://github.com/yafeili39-arch) 对本项目的实机测试、问题反馈与贡献。
+感谢 [@ldk13856478627-cell](https://github.com/ldk13856478627-cell) 对本项目的实机测试、问题反馈与贡献。
 
 ---
 

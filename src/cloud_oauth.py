@@ -129,8 +129,10 @@ def ensure_rclone_binary(private_dir, on_progress=None):
 
     digest = hashlib.sha256()
     try:
+        from platform_compat import safe_proxy_handler
         req = urllib.request.Request(url, headers={"User-Agent": "CampusKeep-CloudSetup/6.6"})
-        with urllib.request.urlopen(req, timeout=90) as resp, open(tmp_zip, "wb") as out:
+        opener = urllib.request.build_opener(safe_proxy_handler(url))
+        with opener.open(req, timeout=90) as resp, open(tmp_zip, "wb") as out:
             while True:
                 chunk = resp.read(65536)
                 if not chunk:

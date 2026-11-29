@@ -18,8 +18,15 @@ from pathlib import Path
 from urllib.parse import quote
 
 from local_files import Catalog
-from platform_compat import is_reparse_or_symlink, open_path_native, safe_chmod
-from settings import canvas_url
+from platform_compat import (
+    atomic_replace_with_retry,
+    fit_path_for_windows,
+    is_reparse_or_symlink,
+    open_path_native,
+    safe_chmod,
+    sanitize_filename_segment,
+)
+from settings import canvas_url, timezone as app_timezone
 
 
 SAFE_FILENAME_RE = re.compile(r'[^A-Za-z0-9.\-_\u4e00-\u9fff\u3000-\u303f\uff00-\uffef ]+')
@@ -28,12 +35,9 @@ CREDENTIAL_KEYS = ('token', 'canvas_token', 'authorization', 'cookie', 'secret',
 
 
 def _safe_filename(name, fallback='material'):
-    """生成安全单段文件名，防止目录穿越与特殊字符问题。"""
+    """生成跨平台安全单段文件名：防目录穿越、Windows 保留名、截断尾点与 UTF-16 超长。"""
     base = Path(str(name or fallback)).name
-    cleaned = SAFE_FILENAME_RE.sub('_', base).strip('. ')
-    if not cleaned or cleaned in ('.', '..'):
-        return fallback
-    return cleaned[:160]
+    return sanitize_filename_segment(base, fallback=fallback, max_utf16_units=140, pattern=SAFE_FILENAME_RE)
 
 
 def _sha256_bytes(data):
@@ -49,16 +53,16 @@ def _sha256_file(path):
 
 
 def _format_ts(value):
-    """将 ISO 字符串或 Unix 时间戳格式化为可读本地时间。"""
+    """将 ISO 字符串或 Unix 时间戳按用户/系统本地时区格式化为可读本地时间。"""
     if value is None or value == '':
         return '未提供'
     try:
-        tz = dt.timezone(dt.timedelta(hours=8))
+        tz = app_timezone()
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return dt.datetime.fromtimestamp(value, tz).strftime('%Y-%m-%d %H:%M')
         parsed = dt.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=tz)
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
         return parsed.astimezone(tz).strftime('%Y-%m-%d %H:%M')
     except (ValueError, TypeError, OverflowError, OSError):
         return str(value)
@@ -518,7 +522,7 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
         exports_root.mkdir(parents=True, exist_ok=True)
         safe_chmod(exports_root, 0o700)
 
-        now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+        now = dt.datetime.now(app_timezone())
         exported_at = now.isoformat()
         archive_id = f"{now.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         dir_name = f"CampusKeep-Archive-{archive_id}"
@@ -536,7 +540,7 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
         manifest_files = []
 
         try:
-            # 1. 复制已验证本地原件（按 scope / file_id / version[:12] 严格隔离，同名不覆盖）
+            # 1. 复制已验证本地原件（按 scope / file_id / version[:12] 严格隔离，写临时文件验证后再发布）
             if include_files:
                 catalog = Catalog(wb.root, canvas_url())
                 for entry in dataset['available_files']:
@@ -545,13 +549,21 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
                     fid = _safe_filename(entry.get('file_id') or 'file', 'file')
                     ver = _safe_filename(str(entry.get('version') or 'v0')[:12], 'v0')
                     fname = _safe_filename(entry.get('name') or entry.get('filename') or 'material', 'material')
-                    rel = Path('files') / _safe_filename(sc, 'course') / fid / ver / fname
-                    dest = staging_dir / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    rel_parent = Path('files') / _safe_filename(sc, 'course') / fid / ver
+                    dest_parent = staging_dir / rel_parent
+                    dest_tmp = None
                     try:
+                        dest = fit_path_for_windows(dest_parent, fname, reserve_suffix_units=20)
+                        rel = dest.relative_to(staging_dir)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest_tmp = dest.with_name(f'.{dest.name}.{uuid.uuid4().hex[:8]}.tmp')
                         with catalog.open_verified(key) as verified:
-                            with dest.open('wb') as out_handle:
+                            with dest_tmp.open('wb') as out_handle:
                                 shutil.copyfileobj(verified.stream, out_handle)
+                                out_handle.flush()
+                                os.fsync(out_handle.fileno())
+                        atomic_replace_with_retry(dest_tmp, dest)
+                        dest_tmp = None
                         safe_chmod(dest, 0o600)
                         sha = _sha256_file(dest)
                         fsize = dest.stat().st_size
@@ -570,6 +582,11 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
                         })
                         manifest_files.append({'path': rel_str, 'size': fsize, 'sha256': sha})
                     except Exception as error:
+                        if dest_tmp is not None:
+                            try:
+                                dest_tmp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                         runtime_gaps.append({
                             'kind': 'file_copy_failed',
                             'scope': sc,
@@ -671,20 +688,22 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
 
-        # 6. 可选生成同级 ZIP 包（先写临时文件再原子替换）
+        # 6. 可选生成同级 ZIP 包（仅打包 MANIFEST 已核验清单文件 + MANIFEST.json，绝不打包未校验残片）
         zip_name = None
         if create_zip:
             zip_name = f'{dir_name}.zip'
             tmp_zip = exports_root / f'.{zip_name}.tmp'
             final_zip = exports_root / zip_name
+            allowed_rel_paths = sorted({m['path'] for m in manifest_files} | {'MANIFEST.json'})
             try:
                 with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-                    for file_path in sorted(final_dir.rglob('*')):
+                    for rel_str in allowed_rel_paths:
+                        file_path = final_dir / rel_str
                         if file_path.is_file():
-                            arcname = Path(dir_name) / file_path.relative_to(final_dir)
+                            arcname = Path(dir_name) / rel_str
                             zf.write(file_path, arcname.as_posix())
                 safe_chmod(tmp_zip, 0o600)
-                tmp_zip.replace(final_zip)
+                atomic_replace_with_retry(tmp_zip, final_zip)
             except Exception:
                 tmp_zip.unlink(missing_ok=True)
                 raise

@@ -54,7 +54,7 @@ class WindowsCompatTests(unittest.TestCase):
                     mock_run.return_value.returncode = 0
                     self.assertTrue(platform_compat.open_path_native(target, reveal=True))
                     mock_run.assert_called_once()
-                    self.assertEqual(mock_run.call_args[0][0][0], 'explorer.exe')
+                    self.assertTrue(mock_run.call_args[0][0][0].lower().endswith('\\explorer.exe'))
 
     def test_windows_desktop_demo_workspace_initialization(self):
         with tempfile.TemporaryDirectory() as tmp:

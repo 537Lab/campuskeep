@@ -290,7 +290,8 @@ def request_json(config, path, secret, payload=None):
     started = time.monotonic()
     try:
         from rc_runtime import manual_network
-        with manual_network(), urllib.request.build_opener(NoRedirect()).open(request, timeout=TIMEOUT_SECONDS) as response:
+        from platform_compat import safe_proxy_handler
+        with manual_network(), urllib.request.build_opener(NoRedirect(), safe_proxy_handler(request.full_url)).open(request, timeout=TIMEOUT_SECONDS) as response:
             chunks = []; count = 0
             while True:
                 remaining = TIMEOUT_SECONDS - (time.monotonic() - started)

@@ -99,20 +99,14 @@ class Response:
 
 
 def _system_https_proxy(host):
-    """检查系统是否配置了对该目标生效的 HTTP/HTTPS 代理。"""
+    """检查系统是否配置了对该目标生效的 HTTP/HTTPS 代理（安全忽略 socks5 等非 HTTP 代理并兼容无 scheme 的 Windows 代理）。"""
     try:
-        proxies=urllib.request.getproxies()
+        from platform_compat import safe_http_proxies
+        proxies=safe_http_proxies('https://'+str(host))
     except Exception:
         return None
-    if not proxies:
-        return None
-    if urllib.request.proxy_bypass(host):
-        return None
-    proxy=proxies.get('https') or proxies.get('all')
+    proxy=proxies.get('https')
     if not proxy:
-        return None
-    scheme=urlsplit(proxy).scheme.lower()
-    if scheme not in ('http','https'):
         return None
     return {'https':proxy}
 

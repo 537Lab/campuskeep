@@ -1088,18 +1088,31 @@
         if (!response.ok) throw Error(value?.error || 'state_failed');
         S = value;
         startupRenderFailed = false;
-        // 检查后台刚刚触发的到期个人提醒并同步弹出提示（macOS 原生 App 内直接走 UNUserNotificationCenter）
+        // 检查后台刚刚触发的到期个人提醒并同步弹出提示（禁用提醒时不重放历史通知，仅静默登记已见 ID）
         const recNotifs = Array.isArray(S?.notifications?.recent) ? S.notifications.recent : [];
+        const notifEnabled = S?.notifications?.enabled !== false;
         const nativeNotifBridge = window.webkit?.messageHandlers?.campuskeepNotifications;
         for (const nf of recNotifs) {
           if (nf?.id && !seenNotifIds.has(nf.id)) {
-            seenNotifIds.add(nf.id);
-            if (seenNotifIds.size > 1 || (Date.now() / 1000 - Number(nf.at || 0)) < 90) {
-              if (nativeNotifBridge) {
-                try {
-                  nativeNotifBridge.postMessage({ action: 'send_now', id: nf.id, title: 'CampusKeep 提醒', body: nf.body || nf.title || '个人提醒时间已到' });
-                } catch {}
+            if (!notifEnabled) {
+              seenNotifIds.add(nf.id);
+              continue;
+            }
+            const shouldDispatch = seenNotifIds.size >= 1 || (Date.now() / 1000 - Number(nf.at || 0)) < 90;
+            if (!shouldDispatch) {
+              seenNotifIds.add(nf.id);
+              continue;
+            }
+            let bridgeOk = true;
+            if (nativeNotifBridge) {
+              try {
+                nativeNotifBridge.postMessage({ action: 'send_now', id: nf.id, title: 'CampusKeep 提醒', body: nf.body || nf.title || '个人提醒时间已到' });
+              } catch {
+                bridgeOk = false;
               }
+            }
+            if (bridgeOk) {
+              seenNotifIds.add(nf.id);
               toast(nf.body || nf.title || '个人提醒时间已到');
             }
           }
@@ -2162,14 +2175,19 @@
     try {
       const res = await api({ action: 'semester_archive_preview' });
       archivePreviewData = res.preview || res;
+      const validScopes = (archivePreviewData.courses || []).map((c) => c.scope).filter(Boolean);
+      const validSet = new Set(validScopes);
       if (!archiveSelectedScopes) {
-        archiveSelectedScopes = new Set((archivePreviewData.courses || []).map((c) => c.scope).filter(Boolean));
+        archiveSelectedScopes = new Set(validScopes);
+      } else {
+        const kept = [...archiveSelectedScopes].filter((sc) => validSet.has(sc));
+        archiveSelectedScopes = new Set(kept.length ? kept : validScopes);
       }
-      renderAll();
     } catch {
       // 忽略静默错误
     } finally {
       archivePreviewLoading = false;
+      renderAll();
     }
   }
 
@@ -2506,7 +2524,7 @@
                 </div>
                 <div class="field-group">
                   <label for="ai-model">模型</label>
-                  <input id="ai-model" name="model" class="field-input" value="${E(isOauthProvider ? '' : (ai.model || ''))}" placeholder="gpt-4o-mini / deepseek-chat">
+                  <input id="ai-model" name="model" class="field-input" value="${E(aiSettingsDraft?.model ?? (isOauthProvider ? '' : (ai.model || '')))}" placeholder="gpt-4o-mini / deepseek-chat">
                 </div>
               </div>
               <div class="field-group">
@@ -3915,6 +3933,7 @@
     const goBtn = el.closest('[data-go]');
     if (goBtn) {
       if (goBtn.hasAttribute('data-close-drawer')) { drawer = null; draftState = null; }
+      if (goBtn.hasAttribute('data-close-modal')) { closeModal(); }
       location.hash = goBtn.dataset.go;
       return;
     }
@@ -4664,13 +4683,23 @@
       const bridge = window.webkit?.messageHandlers?.campuskeepNotifications;
       if (bridge) {
         try {
-          bridge.postMessage({ action: 'test' });
+          if (S?.application?.notifications === 'user_opt_in') {
+            bridge.postMessage({ action: 'test' });
+          } else {
+            bridge.postMessage({
+              action: 'send_now',
+              id: 'ck-test-' + Date.now(),
+              title: 'CampusKeep 通知测试',
+              body: '原生桌面提醒已就绪，到期任务将准时提示你。',
+            });
+          }
+          toast('已发送测试通知');
           return;
         } catch {}
       }
       try {
-        await api({ action: 'test_notification' });
-        toast('已发送测试通知');
+        const res = await api({ action: 'test_notification' });
+        toast(res?.delivered === false ? '测试通知发送失败，请检查系统通知权限' : '已发送测试通知');
       } catch (err) { toast(humanError(err)); }
       return;
     }
@@ -5186,6 +5215,8 @@
         await api({ action: 'select_courses', courses: ids });
         if (welcomeWizardAutoSync) {
           await api({ action: 'configure_auto_sync', mode: 'periodic', courses: ids, interval: 120, consent: true, recovery_consent: true }).catch(() => {});
+        } else if (S?.auto_sync?.mode && S.auto_sync.mode !== 'manual') {
+          await api({ action: 'configure_auto_sync', mode: 'manual', courses: [], interval: 120 }).catch(() => {});
         }
         await api({ action: 'workspace_preferences', auto_download_files: welcomeWizardAutoDl, welcome_dismissed: true }).catch(() => {});
         syncChainNext = 'files';

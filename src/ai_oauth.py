@@ -193,8 +193,9 @@ def _http_request(url: str, *, method: str = "GET", headers: dict[str, str] | No
         data = urllib.parse.urlencode(form_body).encode("utf-8")
     request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     from rc_runtime import manual_network
+    from platform_compat import safe_proxy_handler
     with manual_network():
-        opener = urllib.request.build_opener(NoRedirect())
+        opener = urllib.request.build_opener(NoRedirect(), safe_proxy_handler(url))
         try:
             with opener.open(request, timeout=timeout) as resp:
                 raw = resp.read(MAX_HTTP_BYTES + 1)
@@ -1163,7 +1164,8 @@ class OAuthManager:
         deltas: list[str] = []
         completed_text = ""
         try:
-            with manual_network(), urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as resp:
+            from platform_compat import safe_proxy_handler
+            with manual_network(), urllib.request.build_opener(NoRedirect(), safe_proxy_handler(url)).open(req, timeout=timeout) as resp:
                 total_bytes = 0
                 for raw_line in resp:
                     total_bytes += len(raw_line)

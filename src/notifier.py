@@ -5,6 +5,7 @@
 - 通过 (task_key, personal_due) 去重记录，绝不重复轰炸；
 - 支持单条任务生成含 VALARM 提醒的 .ics 并交由系统日历（macOS Apple 日历 / Windows 日历）直接打开导入。
 """
+from contextlib import nullcontext
 import datetime as dt
 import os
 import subprocess
@@ -40,7 +41,11 @@ def send_os_notification(title, body, *, launch_guard=None):
                 "$toast = [Windows.UI.Notifications.ToastNotification]::new($t);"
                 "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('CampusKeep').Show($toast);"
             )
-            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], timeout=8, check=False, capture_output=True)
+            from platform_compat import windows_system_exe
+            argv = [windows_system_exe("powershell.exe"), "-NoProfile", "-Command", ps]
+            guard = launch_guard(argv) if callable(launch_guard) else nullcontext()
+            with guard:
+                res = subprocess.run(argv, timeout=8, check=False, capture_output=True)
             return res.returncode == 0
         except Exception:
             return False
@@ -60,7 +65,10 @@ def build_single_task_ics(task):
         start_dt = None
         if raw_due:
             try:
-                start_dt = dt.datetime.fromisoformat(raw_due.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+                parsed = dt.datetime.fromisoformat(raw_due.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                start_dt = parsed.astimezone(dt.timezone.utc)
             except Exception:
                 start_dt = None
         if start_dt is None:
@@ -189,8 +197,8 @@ class ReminderNotifier:
             due = st.get("personal_due")
             if not isinstance(due, (int, float)) or due <= 0:
                 continue
-            # 到达提醒时间且在过去 24 小时窗口内
-            if not (now_ts - 86400 <= due <= now_ts + 30):
+            # 到达提醒时间且在过去 7 天补发窗口内（防周末合盖休眠超 24 小时后漏掉未完成任务提醒）
+            if not (now_ts - 7 * 86400 <= due <= now_ts + 30):
                 continue
             marker = f"{key}:{int(due)}"
             if notified.get(marker):
@@ -199,7 +207,9 @@ class ReminderNotifier:
             label = f"{course} · {title}".strip(" ·")
             note = str(st.get("note") or "").strip()
             body = f"提醒时间已到：{label}" + (f"（{note[:40]}）" if note else "")
-            send_os_notification("CampusKeep 提醒", body, launch_guard=self.launch_guard)
+            accepted = send_os_notification("CampusKeep 提醒", body, launch_guard=self.launch_guard)
+            if not accepted:
+                continue
             notified[marker] = int(now_ts)
             changed = True
             fired += 1

@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Read-only Canvas mirror. Standard library only; no LLM dependency."""
 import argparse, datetime as dt, hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, time
-from platform_compat import lock_file
+from platform_compat import atomic_replace_with_retry, fit_path_for_windows, lock_file, safe_proxy_handler, sanitize_filename_segment
 import concurrent.futures, threading, tempfile
 from html.parser import HTMLParser
 from pathlib import Path
@@ -25,16 +25,21 @@ def file_digest(p):
     with open(p,'rb') as f:
         for block in iter(lambda:f.read(1024*1024),b''): h.update(block)
     return h.hexdigest()
-def safe(s): return re.sub(r'[^\w.() -]', '_', str(s))[:150].strip('. ') or 'unnamed'
+def safe(s):
+    return sanitize_filename_segment(s, fallback='unnamed', max_utf16_units=140)
 def atomic(p, data):
     p = Path(p); p.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=p.name+'.', suffix='.tmp', dir=p.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf8') as f:
             f.write(data); f.flush(); os.fsync(f.fileno())
-        os.replace(name, p)
+        atomic_replace_with_retry(name, p)
     finally:
-        if os.path.exists(name): os.unlink(name)
+        if os.path.exists(name):
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
 def clean(x):
     # Signed download links and embedded access credentials must not persist in snapshots.
     if isinstance(x, dict):
@@ -130,7 +135,7 @@ class Redirect(HTTPRedirectHandler):
         return nxt
 class API:
     def __init__(self, base, token):
-        self.base=base.rstrip('/'); self.token=token; self.opener=build_opener(Redirect()); self.deadline=None
+        self.base=base.rstrip('/'); self.token=token; self.opener=build_opener(safe_proxy_handler(self.base), Redirect()); self.deadline=None
     def check_budget(self):
         ensure_awake()
         if self.deadline is not None and time.time() >= self.deadline:
@@ -140,7 +145,7 @@ class API:
             # C1 owns admission, budget, no-redirect opener and response bounds.
             # Reuse the existing Canvas request construction; never enter retry loop.
             headers={'User-Agent':'CampusKeep/1.0'}
-            if urlsplit(url).netloc==urlsplit(self.base).netloc:
+            if urlsplit(url).netloc.lower()==urlsplit(self.base).netloc.lower():
                 headers['Authorization']='Bearer '+self.token
             return boundary(Request(url,headers=headers))
         self.check_budget()
@@ -519,7 +524,8 @@ class Sync:
             if file_digest(Path(existing[0]))==existing[1]: return
         if not f.get('url'):
             self.errors.append((scope,'download_'+fid,'no_download_url')); return
-        target=self.s.root/'courses'/scope/'files'/fid/version/safe(f.get('display_name',f.get('filename','file')))
+        parent_dir=self.s.root/'courses'/scope/'files'/fid/version
+        target=fit_path_for_windows(parent_dir, safe(f.get('display_name',f.get('filename','file'))), reserve_suffix_units=40)
         target.parent.mkdir(parents=True,exist_ok=True); tmp=target.with_name(target.name+'.part')
         try:
             with self.api.request(f['url'],download=True) as r, open(tmp,'wb') as out:
@@ -536,13 +542,17 @@ class Sync:
             if f.get('size') is not None and n!=int(f['size']): raise Failure('file_size_mismatch')
             if target.exists() and file_digest(target)!=h.hexdigest():
                 # Protect any local edits to the managed file too.
-                target=target.with_name(target.name+'.recovered-'+str(time.time_ns()))
-            os.replace(tmp,target)
+                target=fit_path_for_windows(target.parent, target.name+'.recovered-'+str(time.time_ns()), reserve_suffix_units=0)
+            atomic_replace_with_retry(tmp,target)
             self.s.db.execute('INSERT OR REPLACE INTO downloads VALUES(?,?,?,?,?)',(scope,fid,version,str(target),h.hexdigest())); self.s.db.commit()
         except (Failure,OSError,URLError,TimeoutError) as e:
             self.errors.append((scope,'download_'+fid,str(e) if isinstance(e,Failure) else 'file_io_error'))
         finally:
-            if tmp.exists(): tmp.unlink()
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
     def run(self):
         self.defer_downloads=True
         self.s.db.execute('INSERT INTO runs VALUES(?,"running",NULL)',(self.stamp,)); self.s.db.commit()

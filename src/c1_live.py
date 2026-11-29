@@ -56,8 +56,10 @@ class DesktopReadClient:
         self.last_pages = []
         self.receipts = []
         self.api = None
-        # 允许常规系统 HTTP/HTTPS 代理，同时保持无自动重定向与严格 TLS 证书校验
-        self.opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), NoRedirect())
+        # 允许常规系统 HTTP/HTTPS 代理（安全过滤不兼容的 SOCKS5 代理，防止 unknown url type 崩溃），
+        # 同时保持无自动重定向与严格 TLS 证书校验
+        from platform_compat import safe_proxy_handler
+        self.opener = build_opener(safe_proxy_handler(self.origin), HTTPSHandler(context=ssl.create_default_context()), NoRedirect())
         self.terminal = False
         self.last_http_status = 0
         self.failed_paths = set()

@@ -1,0 +1,355 @@
+"""v6.10.17 全盘排雷专项回归单元测试（覆盖网络代理、跨平台文件系统、时区、更新、通知与设置项联动）。"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+import zipfile
+from pathlib import Path, PureWindowsPath
+from unittest.mock import MagicMock, patch
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
+
+import app_updater
+import notifier
+import platform_compat
+import rc_runtime
+import semester_archive
+import sync
+
+
+class DeepSweepFixesTests(unittest.TestCase):
+    def test_safe_http_proxies_filters_socks5_and_protects_loopback(self):
+        with patch.object(
+            platform_compat.urllib.request,
+            "getproxies",
+            return_value={
+                "http": "socks5://127.0.0.1:7890",
+                "https": "socks5h://127.0.0.1:7890",
+                "all": "socks5://127.0.0.1:7890",
+            },
+        ), patch.object(platform_compat.urllib.request, "proxy_bypass", return_value=False):
+            self.assertEqual(platform_compat.safe_http_proxies("https://canvas.example.edu"), {})
+
+        with patch.object(
+            platform_compat.urllib.request,
+            "getproxies",
+            return_value={"https": "127.0.0.1:7890", "http": "http://127.0.0.1:7890"},
+        ), patch.object(platform_compat.urllib.request, "proxy_bypass", return_value=False):
+            self.assertEqual(
+                platform_compat.safe_http_proxies("https://canvas.example.edu"),
+                {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+            )
+            # 本机回环服务（Ollama / OAuth 回调 / 127.1 / IPv4-mapped IPv6）绝不被代理劫持
+            self.assertEqual(platform_compat.safe_http_proxies("http://127.0.0.1:11434/v1"), {})
+            self.assertEqual(platform_compat.safe_http_proxies("http://localhost:1455/callback"), {})
+            self.assertTrue(platform_compat.is_loopback_url("http://127.1:11434"))
+            self.assertTrue(platform_compat.is_loopback_url("http://[::ffff:127.0.0.1]:11434"))
+            # 复用的 ProxyHandler 逐请求执行回环保护
+            handler = platform_compat.safe_proxy_handler("https://canvas.example.edu")
+            loop_req = platform_compat.urllib.request.Request("http://127.0.0.1:11434/v1")
+            self.assertIsNone(handler.proxy_open(loop_req, handler.proxies["http"], "http"))
+            self.assertFalse(loop_req.has_proxy())
+
+    def test_windows_reserved_names_trailing_dots_and_utf16_max_path(self):
+        for raw in ("CON", "PRN.txt", "AUX.pdf", "NUL", "COM1.txt", "COM9", "LPT1.pdf", "LPT9", "con .pdf", "COM¹.txt"):
+            cleaned = sync.safe(raw)
+            self.assertFalse(PureWindowsPath(cleaned).is_reserved(), f"reserved name leaked: {raw} -> {cleaned}")
+            arch = semester_archive._safe_filename(raw)
+            self.assertFalse(PureWindowsPath(arch).is_reserved(), f"archive reserved leaked: {raw} -> {arch}")
+
+        # 截断后不能再出现尾点
+        long_dot = "a" * 159 + ".pdf"
+        arch_clean = semester_archive._safe_filename(long_dot)
+        self.assertFalse(arch_clean.endswith("."))
+        self.assertTrue(arch_clean.endswith(".pdf"))
+
+        # 扩展汉字按 UTF-16 代码单元受控，不会变成 300 单元单段
+        astral = sync.safe("\U00020000" * 150)
+        self.assertLessEqual(len(astral.encode("utf-16-le")) // 2, 140)
+
+        # Windows 路径总长 + 临时后缀预算严格控制在 260 UTF-16 单元以内
+        root = Path("C:/CampusKeepTest/张 三/AppData/Local/CampusKeep/data/courses/course_123456/files/123456/" + "a" * 64)
+        fitted = platform_compat.fit_path_for_windows(root, sync.safe("讲义" * 73 + ".pdf"), reserve_suffix_units=44)
+        final_units = len(str(fitted).encode("utf-16-le")) // 2
+        part_units = len(str(fitted.with_name(fitted.name + ".part-" + "b" * 32)).encode("utf-16-le")) // 2
+        self.assertLessEqual(final_units, 210)
+        self.assertLessEqual(part_units, 255)
+        self.assertTrue(fitted.name.endswith(".pdf"))
+
+    def test_atomic_replace_retries_on_windows_permission_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "a.tmp"
+            dst = Path(td) / "a.json"
+            src.write_text("ok", encoding="utf-8")
+            attempts = {"n": 0}
+            real_replace = os.replace
+
+            def flaky(a, b):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise PermissionError("mock sharing violation")
+                return real_replace(a, b)
+
+            with patch.object(platform_compat.sys, "platform", "win32"), patch.object(
+                platform_compat.os, "replace", side_effect=flaky
+            ), patch.object(platform_compat.time, "sleep"):
+                platform_compat.atomic_replace_with_retry(src, dst)
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(dst.read_text(encoding="utf-8"), "ok")
+
+            # 持续失败耗尽重试次数（含 retries=1 与 retries=6）必须抛出 PermissionError，绝不静默返回
+            for n in (1, 6):
+                with patch.object(platform_compat.sys, "platform", "win32"), patch.object(
+                    platform_compat.os, "replace", side_effect=PermissionError("locked")
+                ) as rep, patch.object(platform_compat.time, "sleep"):
+                    with self.assertRaises(PermissionError):
+                        platform_compat.atomic_replace_with_retry(src, dst, retries=n)
+                    self.assertEqual(rep.call_count, n)
+
+    def test_windows_updater_script_unicode_rollback_and_launch_guard(self):
+        script = app_updater.build_windows_apply_script(
+            "C:/校园 %TMP%/CampusKeep",
+            "C:/CampusKeepTest/张 三/staged",
+            "CampusKeep.exe",
+            42,
+            "C:/CampusKeepTest/张 三/cleanup",
+        )
+        self.assertIn("-LiteralPath", script)
+        self.assertIn("$LASTEXITCODE -ge 8", script)
+        self.assertIn("rolling back", script)
+
+        with tempfile.TemporaryDirectory() as td:
+            priv = Path(td).resolve()
+            (priv / "tmp").mkdir(parents=True)
+            (priv / "data").mkdir(parents=True)
+            cfg = priv / "config.json"
+            cfg.write_text(json.dumps({"canvas_url": "https://canvas.example.invalid", "data_root": str(priv / "data")}), encoding="utf-8")
+            with patch.dict(os.environ, {"CAMPUSKEEP_CONFIG": str(cfg)}):
+                up = app_updater.AppUpdater.__new__(app_updater.AppUpdater)
+                up.private_dir = priv
+                up._lock = threading.Lock()
+                up._state = {"status": "ready"}
+                up._staged = {
+                    "version": "6.10.17",
+                    "staged_path": str(priv / "stage"),
+                    "cleanup_dir": str(priv / "stage"),
+                    "target": {"supported": True, "path": str(priv / "app"), "exe_path": str(priv / "app" / "CampusKeep.exe")},
+                }
+                up.launch_guard_setter = lambda a, v: setattr(rc_runtime._launch, a, v)
+                launched = []
+
+                def fake_popen(argv, **kw):
+                    rc_runtime.check_launch(argv[0], argv)
+                    launched.append(argv)
+
+                with patch.object(app_updater.sys, "platform", "win32"), patch.object(
+                    rc_runtime.sys, "platform", "win32"
+                ), patch.object(
+                    app_updater.subprocess, "Popen", side_effect=fake_popen
+                ), patch("settings.base_dir", return_value=priv):
+                    up.apply_staged()
+                self.assertEqual(len(launched), 1)
+                self.assertTrue(launched[0][0].lower().endswith("powershell.exe"))
+                self.assertTrue(launched[0][-1].endswith(".ps1"))
+                # 脚本必须以 UTF-8 BOM 写入以兼容 Windows PowerShell 5.1 中文路径
+                self.assertTrue(Path(launched[0][-1]).read_bytes().startswith(b"\xef\xbb\xbf"))
+
+        # 非系统目录伪造同名 powershell.exe / notepad.exe 必须被 check_launch 严格拒绝
+        with patch.object(rc_runtime.sys, "platform", "win32"):
+            with rc_runtime.allow_os_notification((platform_compat.windows_system_exe("powershell.exe"), "-NoProfile", "-Command", "ToastNotificationManager")):
+                with self.assertRaises(PermissionError):
+                    rc_runtime.check_launch("/untrusted/powershell.exe", ("powershell", "-NoProfile", "-Command", "ToastNotificationManager"))
+            rc_runtime._launch.win_native_argv = (platform_compat.windows_system_exe("notepad.exe"), "C:/demo/a.py")
+            try:
+                with self.assertRaises(PermissionError):
+                    rc_runtime.check_launch("/untrusted/notepad.exe", rc_runtime._launch.win_native_argv)
+            finally:
+                rc_runtime._launch.win_native_argv = None
+
+    def test_windows_notification_launch_guard_and_failed_not_deduped(self):
+        # 1. Windows Toast 必须经过 launch_guard 并被 check_launch 放行
+        argv_seen = []
+
+        def fake_run(argv, **kw):
+            rc_runtime.check_launch(argv[0], argv)
+            argv_seen.append(argv)
+            return SimpleNamespaceResult(0)
+
+        class SimpleNamespaceResult:
+            def __init__(self, rc):
+                self.returncode = rc
+
+        with patch.object(notifier.sys, "platform", "win32"), patch.object(
+            rc_runtime.sys, "platform", "win32"
+        ), patch.object(
+            notifier.subprocess, "run", side_effect=fake_run
+        ):
+            ok = notifier.send_os_notification("测试", "内容", launch_guard=rc_runtime.allow_os_notification)
+        self.assertTrue(ok)
+        self.assertEqual(len(argv_seen), 1)
+
+        # 2. 投递失败时不能计入 fired 或永久写入去重集合
+        class FakeStore:
+            def __init__(self):
+                self.saved = {}
+            def setting(self, k, d=None):
+                return self.saved.get(k, d)
+            def set_setting(self, k, v):
+                self.saved[k] = v
+            def task_states(self):
+                return {"t1": {"personal_due": 100, "status": "todo"}}
+            def tasks(self):
+                return [{"key": "t1", "title": "作业1", "course": "CS1000"}]
+
+        store = FakeStore()
+        wb = types.SimpleNamespace(store=store, lock=threading.RLock())
+        engine = notifier.ReminderNotifier(wb)
+        with patch.object(notifier.time, "time", return_value=101), patch.object(
+            notifier, "send_os_notification", return_value=False
+        ):
+            fired = engine.check_once()
+        self.assertEqual(fired, 0)
+        self.assertFalse(store.saved.get(notifier.NOTIFIED_KEY))
+
+        # 3. 休眠 48 小时后唤醒仍可补发未完成提醒（7 天窗口）
+        with patch.object(notifier.time, "time", return_value=100 + 48 * 3600), patch.object(
+            notifier, "send_os_notification", return_value=True
+        ):
+            fired2 = engine.check_once()
+        self.assertEqual(fired2, 1)
+
+    def test_windows_open_source_script_uses_notepad_and_blocks_lnk(self):
+        verified_lnk = types.SimpleNamespace(path=Path("C:/CampusKeepTest/demo/bad.lnk"), unchanged=lambda: True)
+        with patch.object(rc_runtime.sys, "platform", "win32"):
+            with self.assertRaises(ValueError):
+                rc_runtime.dispatch_verified(verified_lnk, "open_local_file")
+
+        verified_py = types.SimpleNamespace(path=Path("C:/CampusKeepTest/demo/lecture.py"), unchanged=lambda: True)
+        with patch.object(rc_runtime.sys, "platform", "win32"), patch.object(
+            platform_compat, "verify_safe_tree_windows", side_effect=lambda p: p
+        ), patch.object(platform_compat, "open_path_native", return_value=True) as opened:
+            res = rc_runtime.dispatch_verified(verified_py, "open_local_file")
+        self.assertTrue(res["ok"])
+        self.assertTrue(opened.call_args.kwargs.get("prefer_text_editor"))
+
+    def test_semester_archive_uses_configured_timezone_not_hardcoded_utc8(self):
+        import datetime as dt
+        import settings
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.json"
+            cfg.write_text(json.dumps({"canvas_url": "https://canvas.example.invalid", "timezone": "UTC"}), encoding="utf-8")
+            with patch.dict(os.environ, {"CAMPUSKEEP_CONFIG": str(cfg)}):
+                self.assertEqual(semester_archive._format_ts("2026-10-01T12:00:00Z"), "2026-10-01 12:00")
+            # 验证 Windows 注册表时区映射支持美西冬夏令时切换（PST -8 vs PDT -7）
+            la_tz = settings.ZoneInfo(settings._WINDOWS_TZ_TO_IANA["Pacific Standard Time"])
+            winter = dt.datetime(2026, 1, 15, 12, 0, tzinfo=dt.timezone.utc).astimezone(la_tz)
+            summer = dt.datetime(2026, 7, 15, 12, 0, tzinfo=dt.timezone.utc).astimezone(la_tz)
+            self.assertEqual(winter.utcoffset(), dt.timedelta(hours=-8))
+            self.assertEqual(summer.utcoffset(), dt.timedelta(hours=-7))
+
+    def test_frontend_settings_regressions_with_node(self):
+        script = r"""
+const fs = require("fs"), vm = require("vm"), assert = require("assert");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const handlers = {}, messages = [], actions = [];
+const content = { innerHTML: "" };
+const modal = { open: true, close() { this.open = false; } };
+let selectedScope = "course_1";
+const state = {
+  token: "offline",
+  tasks: [],
+  courses: [],
+  auto_sync: { mode: "periodic", interval: 120 },
+  desktop_sync: { course_scope: [1] },
+  notifications: { enabled: false, recent: [{ id: "old-a", at: 1 }, { id: "old-b", at: 2 }] },
+  workspace_preferences: { setup_wizard_completed: true, auto_download_files: false },
+  app_update: { policy: "manual", status: "idle" },
+  ai_settings: {
+    enabled: true,
+    provider: "compatible",
+    base_url: "http://127.0.0.1:11434/v1",
+    model: "old-model",
+    connection: { models: ["old-model", "new-model"] },
+    oauth: { providers: {}, flow: { status: "idle" } }
+  }
+};
+const document = {
+  querySelector(s) { return s === "#content" ? content : s === "#modal" ? modal : null; },
+  querySelectorAll() { return []; },
+  addEventListener(k, fn) { (handlers[k] ??= []).push(fn); },
+  documentElement: { dataset: { theme: "light" } },
+  body: {},
+  activeElement: null
+};
+const window = {
+  addEventListener() {},
+  matchMedia() { return { matches: false, addEventListener() {} }; },
+  webkit: { messageHandlers: { campuskeepNotifications: { postMessage(x) { messages.push(x); } } } }
+};
+const location = { hash: "#settings?tab=ai" };
+const sandbox = {
+  window, document, location,
+  navigator: { platform: "MacIntel" },
+  localStorage: { getItem() { return null; } },
+  URLSearchParams, console, AbortController,
+  setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+  fetch: async (url, opts) => {
+    const body = opts?.body ? JSON.parse(opts.body) : {};
+    if (opts?.body) actions.push(body);
+    if (url === "/api/state") return { ok: true, json: async () => state };
+    if (body.action === "semester_archive_preview") {
+      return { ok: true, json: async () => ({ ok: true, preview: { courses: [{ scope: selectedScope }], summary: { courses_count: 1 } } }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  }
+};
+sandbox.globalThis = sandbox;
+const hook = "\n window.__probe={setState(v){S=v;},renderAll,loadArchivePreview,getPreviewBusy(){return archivePreviewLoading;}};\n})();";
+vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
+(async () => {
+  // 1. 禁用提醒后刷新不重放历史通知
+  await window.CK.refresh();
+  assert(!messages.some((m) => m.action === "send_now"), "disabled notifications must not replay send_now");
+
+  // 2. 点击模型 chip 后重绘保留新模型
+  const picked = { dataset: { pickAiModel: "new-model" } };
+  await handlers.click[0]({ target: { closest(s) { return s === "[data-pick-ai-model]" ? picked : null; } } });
+  window.__probe.renderAll();
+  const modelTag = content.innerHTML.match(/<input id="ai-model"[^>]*>/)[0];
+  assert(modelTag.includes('value="new-model"'), "ai-model input must keep selected chip value");
+
+  // 3. 课表弹窗跳转课程关闭 modal
+  const go = { dataset: { go: "course?id=course_1" }, hasAttribute(a) { return a === "data-close-modal"; } };
+  await handlers.click[0]({ target: { closest(s) { return s === "[data-go]" ? go : null; } } });
+  assert.strictEqual(modal.open, false, "data-go with data-close-modal must close modal");
+
+  // 4. 归档预览刷新后按钮恢复可用且同步最新课程范围
+  location.hash = "#settings?tab=updates";
+  await window.__probe.loadArchivePreview(true);
+  selectedScope = "course_2";
+  await window.__probe.loadArchivePreview(true);
+  const refreshTag = content.innerHTML.match(/<button[^>]*id="archive-refresh-preview"[^>]*>/)[0];
+  assert(!refreshTag.includes("disabled"), "archive refresh button must not stick disabled");
+  await handlers.click[0]({ target: { closest(s) { return s === "#archive-export-btn" ? {} : null; } } });
+  const exportAct = actions.find((a) => a.action === "semester_archive_export");
+  assert.deepStrictEqual(exportAct.scopes, ["course_2"], "archive export must track refreshed course scope");
+
+  // 5. 新手引导取消自动同步显式下发 mode=manual
+  await handlers.change[0]({ target: { id: "wizard-opt-auto-sync", checked: false } });
+  await handlers.submit[0]({ target: { id: "wizard-courses-form", querySelectorAll() { return [{ value: "1" }]; } }, preventDefault() {} });
+  const autoAct = actions.find((a) => a.action === "configure_auto_sync");
+  assert(autoAct && autoAct.mode === "manual", "wizard unchecking auto sync must disable existing periodic mode");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run(["node", "-e", script, str(REPO / "src" / "web" / "app.js")], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

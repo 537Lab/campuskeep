@@ -35,7 +35,8 @@ final class SystemNotificationCenterAdapter: NotificationCenterAdapter {
         center.getNotificationSettings { settings in
             let state:String
             switch settings.authorizationStatus {
-            case .authorized,.provisional: state="authorized"
+            case .authorized: state="authorized"
+            case .provisional: state="provisional"
             case .denied: state="denied"
             case .notDetermined: state="not_requested"
             default: state="unknown"
@@ -96,9 +97,12 @@ final class NativeNotificationCoordinator {
               parts.queryItems?.allSatisfy({$0.name=="key" && !($0.value ?? "").isEmpty}) ?? true else {return "tasks"}
         return route
     }
+    private func canDeliver(_ permission: String) -> Bool {
+        return permission == "authorized" || permission == "provisional"
+    }
     func status(_ completion:@escaping(String)->Void) {
         center.status { permission in
-            self.state(!self.capable ? "channel_disabled" : permission != "authorized" ? permission : self.defaults.bool(forKey:self.enabledKey) ? "enabled":"disabled")
+            self.state(!self.capable ? "channel_disabled" : !self.canDeliver(permission) ? permission : self.defaults.bool(forKey:self.enabledKey) ? (permission == "provisional" ? "provisional" : "enabled") : "disabled")
             completion(permission)
         }
     }
@@ -115,7 +119,7 @@ final class NativeNotificationCoordinator {
             }
         }
         center.status { permission in
-            if permission == "authorized" {
+            if self.canDeliver(permission) {
                 deliver()
             } else if permission == "not_requested" {
                 self.center.authorize { granted in
@@ -161,7 +165,7 @@ final class NativeNotificationCoordinator {
         }
         center.status { permission in
             guard revision==self.generation else {return}
-            guard permission=="authorized" else {self.state(permission);return}
+            guard self.canDeliver(permission) else {self.state(permission);return}
             guard self.defaults.bool(forKey:self.enabledKey) else {self.state("disabled");return}
             self.state("enabled")
             let now=self.clock()
