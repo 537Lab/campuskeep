@@ -43,8 +43,8 @@
 ### 第 1 步：下载对应系统的独立安装包
 前往 **[GitHub Releases 最新版](https://github.com/537Lab/campuskeep/releases/latest)** 下载现成压缩包（内置完整运行环境，无需安装 Python）：
 
-- **macOS（Apple Silicon M1/M2/M3/M4）**：下载 `CampusKeep-macOS-arm64.zip`，解压后拖入「应用程序」双击打开。（首次如遇未公证提示，右键 `CampusKeep.app` → **打开**，或在「系统设置 → 隐私与安全性」底部点 **仍要打开**）
-- **Windows（x64）**：下载 `CampusKeep-Windows-x64.zip`，解压后双击运行 `CampusKeep.exe`。
+- **macOS（macOS 13.0+ · Apple Silicon M1/M2/M3/M4）**：下载 `CampusKeep-macOS-arm64.zip`，解压后拖入「应用程序」双击打开。（首次如遇未公证提示，右键 `CampusKeep.app` → **打开**，或在「系统设置 → 隐私与安全性」底部点 **仍要打开**；暂不支持 Intel x86_64 Mac）
+- **Windows（64 位 x64）**：下载 `CampusKeep-Windows-x64.zip`，解压后双击运行 `CampusKeep.exe`。
 
 ### 第 2 步：30 秒绑定学校 Canvas
 打开 CampusKeep → 左下角 **设置 → Canvas 凭据**：

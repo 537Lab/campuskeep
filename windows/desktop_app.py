@@ -52,23 +52,40 @@ def ensure_workspace(base_dir: Path, demo: bool = False):
     cfg_path = private / 'config.json'
     if not cfg_path.is_file():
         cfg = {
-            'canvas_url': 'https://canvas.example.invalid' if demo else '',
+            'canvas_url': 'https://canvas.example.invalid',
             'data_root': str(data),
             'recordings_root': str(recordings),
             'timezone': 'Asia/Shanghai',
             'cloud_adapter': {'type': 'disabled'},
             'app_channel': 'stable',
             'rc_offline': True,
-            'rc2_desktop': not bool(demo),
+            'rc2_desktop': False,
+            'rc4': True,
             'rc41': True,
+            'rc5': True,
             'rc52': True,
             'rc53': True,
+            'rc531': True,
             'demo_semester': bool(demo),
         }
-        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        tmp_cfg = private / '.config.json.tmp'
+        tmp_cfg.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        os.replace(tmp_cfg, cfg_path)
         ch_marker = private / 'channel.json'
         if not ch_marker.is_file():
             ch_marker.write_text(json.dumps({'version': 1, 'channel': 'stable'}) + '\n', encoding='utf-8')
+    elif not demo:
+        # 自动修复早期 Windows 版本写出的空 canvas_url + rc2_desktop=True 锁定态，避免用户无法配置 Canvas
+        try:
+            existing = json.loads(cfg_path.read_text(encoding='utf-8'))
+            if isinstance(existing, dict) and not (existing.get('canvas_url') or '').strip():
+                existing['canvas_url'] = 'https://canvas.example.invalid'
+                existing['rc2_desktop'] = False
+                tmp_cfg = private / '.config.json.tmp'
+                tmp_cfg.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+                os.replace(tmp_cfg, cfg_path)
+        except Exception:
+            pass
     os.environ['CAMPUSKEEP_CONFIG'] = str(cfg_path)
     if demo and not (data / 'history.sqlite3').is_file():
         from tools.build_demo import seed
@@ -116,10 +133,13 @@ def main(argv=None):
         wb = workbench_server.Workbench(data, recordings, Path(sys.executable))
         configure(wb)
 
-        port = args.port or pick_free_port()
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', port), workbench_server.Handler)
+        # 直接绑定 ('127.0.0.1', 0) 让内核原子分配可用端口，彻底消除先探测再释放重绑定的竞态
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', args.port or 0), workbench_server.Handler)
+        port = server.server_port
         server.wb = wb
         server.no_background = True
+        if not args.demo and getattr(wb, 'daily_driver', None):
+            threading.Thread(target=wb.daily_driver.run, daemon=True, name='campuskeep-win-automation').start()
         url = f'http://127.0.0.1:{port}/#due'
         print(json.dumps({'ok': True, 'url': url, 'data_root': str(data), 'demo': args.demo}, ensure_ascii=False), flush=True)
 

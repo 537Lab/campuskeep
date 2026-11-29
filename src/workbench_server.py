@@ -468,8 +468,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if q.path=='/file':
                 with wb.deck_file(args['key'][0]) as verified:return self.stream(verified.path,attachment=True,verified=verified)
             allowed={'/':'index.html','/app.js':'app.js','/command-palette.js':'command-palette.js','/app.css':'app.css','/favicon.svg':'favicon.svg','/favicon.png':'favicon.png'}
+            fixed_mimes={
+                'index.html':'text/html; charset=utf-8',
+                'app.js':'application/javascript; charset=utf-8',
+                'command-palette.js':'application/javascript; charset=utf-8',
+                'app.css':'text/css; charset=utf-8',
+                'favicon.svg':'image/svg+xml',
+                'favicon.png':'image/png',
+            }
             if q.path in allowed:
-                path=_web_root()/allowed[q.path]
+                name=allowed[q.path]
+                path=_web_root()/name
+                mime=fixed_mimes.get(name) or ((mimetypes.guess_type(path)[0] or 'application/octet-stream') + '; charset=utf-8')
                 if q.path=='/':
                     # A long-lived WKWebView can retain old JS across app updates.
                     # Version the asset URLs from the installed bytes, rather than
@@ -499,8 +509,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 revision = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:12]
                                 rev_cache[asset] = (sig, revision)
                             page=page.replace('/'+asset+'"','/'+asset+'?v='+revision+'"')
-                    return self.reply(200,page.encode(),mimetypes.guess_type(path)[0]+'; charset=utf-8')
-                return self.reply(200,path.read_bytes(),mimetypes.guess_type(path)[0]+'; charset=utf-8')
+                    return self.reply(200,page.encode(),mime)
+                return self.reply(200,path.read_bytes(),mime)
             return self.reply(404,{'error':'not_found'})
         except sqlite3.Error:return self.reply(400,{'error':'local_source_unavailable'})
         except (OSError,ValueError,KeyError) as e:return self.reply(400,{'error':str(e) if isinstance(e,ValueError) else type(e).__name__})

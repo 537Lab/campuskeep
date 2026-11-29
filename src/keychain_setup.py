@@ -82,7 +82,7 @@ def authorize_canvas(service_name):
     token = None
     return {'status':'ready', 'network_requests':0}
 
-from settings import KEYCHAIN_PREFIX, TOKEN_SERVICE, local_identity, canvas_token_service
+from settings import KEYCHAIN_PREFIX, TOKEN_SERVICE, base_dir, local_identity, canvas_token_service
 
 def account_name():
     return local_identity().pw_name

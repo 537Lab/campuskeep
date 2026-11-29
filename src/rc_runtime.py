@@ -1,7 +1,9 @@
 """Fail-closed, offline desktop profile; reuse the existing Store and Workbench."""
 import json
 import os
+import re
 from pathlib import Path
+from urllib.parse import quote as _uri_quote
 import stat
 import sys
 import tempfile
@@ -820,7 +822,7 @@ def configure(wb):
                 hist_db = wb.root / 'history.sqlite3'
                 cal_rows = []
                 if hist_db.is_file():
-                    with _sq.connect('file:' + str(hist_db) + '?mode=ro', uri=True) as _cdb:
+                    with _sq.connect('file:' + _uri_quote(str(hist_db)) + '?mode=ro', uri=True) as _cdb:
                         for (raw_body,) in _cdb.execute("select body from objects where kind='calendar_events' order by id limit 400"):
                             obj = json.loads(raw_body)
                             if isinstance(obj, dict):

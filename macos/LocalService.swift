@@ -87,11 +87,13 @@ final class LocalService {
         guard path.hasPrefix("/"), URL(fileURLWithPath:path).standardized.path == path,
               Self.canonicalPath(path) == path else { try fail("unsafe_path") }
         let isTranslocated = path.contains("/AppTranslocation/")
+        // 允许 /Applications 下由管理员账户安装、当前普通标准账户只读执行的已签名应用包（仍严禁 world-writable 0o002）
+        let isSharedAppInstall = !mutable && path.hasPrefix("/Applications/")
         var ancestor=URL(fileURLWithPath:path).deletingLastPathComponent().path
         while ancestor != "/" {
             var parent=stat()
             guard lstat(ancestor,&parent)==0,parent.st_mode & S_IFMT == S_IFDIR,
-                  parent.st_uid==0 || parent.st_uid==getuid() || isTranslocated,
+                  parent.st_uid==0 || parent.st_uid==getuid() || isTranslocated || isSharedAppInstall,
                   parent.st_mode & 0o002==0 ||
                   (ancestor=="/private/tmp" && parent.st_uid==0 && parent.st_mode & S_ISVTX != 0) ||
                   (ancestor=="/Applications" && parent.st_uid==0 && parent.st_gid==80 && parent.st_mode & 0o002 == 0) ||
@@ -101,7 +103,7 @@ final class LocalService {
         }
         var s=stat()
         guard lstat(path,&s)==0, (s.st_mode & S_IFMT) == (directory ? S_IFDIR:S_IFREG),
-              s.st_uid == getuid() || s.st_uid == 0 || isTranslocated,
+              s.st_uid == getuid() || s.st_uid == 0 || isTranslocated || isSharedAppInstall,
               s.st_mode & 0o002 == 0 else { try fail("unsafe_file_identity") }
         // Config may be atomically replaced; only its location/ownership is bound.
         return s
@@ -277,7 +279,7 @@ final class LocalService {
             return false
         }
         let p=Process();p.executableURL=URL(fileURLWithPath:"/usr/sbin/lsof")
-        p.arguments=["-nP","-iTCP:\(DesktopProfile.port)","-sTCP:LISTEN","-Fpun"]
+        p.arguments=["-nP","-i4TCP@127.0.0.1:\(DesktopProfile.port)","-sTCP:LISTEN","-Fpun"]
         let pipe=Pipe();p.standardOutput=pipe;p.standardError=FileHandle.nullDevice
         do {try p.run()} catch {return reject("inspection_launch_failed")}
         let listenerDeadline=Date().addingTimeInterval(4)
@@ -286,9 +288,9 @@ final class LocalService {
         let data=pipe.fileHandleForReading.readDataToEndOfFile();p.waitUntilExit()
         guard p.terminationStatus==0,let output=String(data:data,encoding:.utf8) else {return reject("inspection_failed",["status":p.terminationStatus])}
         let lines=output.split(separator:"\n").map(String.init)
-        let pids=lines.filter {$0.hasPrefix("p")}.compactMap {Int32($0.dropFirst())}
-        let uids=lines.filter {$0.hasPrefix("u")}.compactMap {UInt32($0.dropFirst())}
-        let names=lines.filter {$0.hasPrefix("n")}
+        let pids=Array(Set(lines.filter {$0.hasPrefix("p")}.compactMap {Int32($0.dropFirst())}))
+        let uids=Array(Set(lines.filter {$0.hasPrefix("u")}.compactMap {UInt32($0.dropFirst())}))
+        let names=Array(Set(lines.filter {$0.hasPrefix("n")}))
         guard pids.count==1,uids==[getuid()],names==["n127.0.0.1:\(DesktopProfile.port)"] else {
             return reject("snapshot_mismatch",["process_count":pids.count,"uid_matches":uids==[getuid()],"address_matches":names==["n127.0.0.1:\(DesktopProfile.port)"]])
         }
@@ -381,7 +383,7 @@ final class LocalService {
                     let logs=URL(fileURLWithPath:m.config_path).deletingLastPathComponent().appendingPathComponent("logs").path
                     if let directory=try? self.securePath(logs,directory:true),
                        directory.st_uid==getuid(),directory.st_mode & 0o077==0 {
-                        let fd=open(logs+"/service.log",O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW,0o600)
+                        let fd=open(logs+"/service.log",O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0o600)
                         var info=stat()
                         if fd>=0,fstat(fd,&info)==0,info.st_uid==getuid(),info.st_nlink==1,
                            info.st_mode & S_IFMT==S_IFREG,info.st_mode & 0o077==0 {

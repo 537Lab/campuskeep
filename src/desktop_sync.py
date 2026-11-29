@@ -107,9 +107,9 @@ class DesktopSync:
         return {'ok':True}
 
     def run_discovery(self, client=None):
-        client = client or self.read_client(budget=140,max_pages=50)
         state = self.state()
         try:
+            client = client or self.read_client(budget=140,max_pages=50)
             principal=client.get('/api/v1/users/self/profile')['data'].get('id')
             self.check_principal(principal)
             rows=client.list('/api/v1/courses?per_page=20')
@@ -129,7 +129,10 @@ class DesktopSync:
         except Exception as error:
             state.update(status='failed',operation='discover',message=self.failure(error),finished_at=now())
         finally:
-            state['requests']=client.used;client.close();self.save(state)
+            if client is not None:
+                state['requests']=client.used
+                client.close()
+            self.save(state)
 
     def save(self, value):
         atomic(self.path, packed(value))

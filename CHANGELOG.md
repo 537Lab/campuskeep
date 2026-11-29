@@ -2,6 +2,13 @@
 
 所有正式版本的安装包与校验文件均可在 [GitHub Releases](https://github.com/537Lab/campuskeep/releases) 获取。
 
+## v6.10.13
+- **全面红队加固（覆盖 macOS 13–26 与 Windows 全新用户阻断问题）**：
+  - **Windows 关键修复**：修复 Windows 新工作区首次初始化错误写入 `rc2_desktop=True` 导致首次绑定 Canvas 域名必然报错的 P0 阻断，并补全 `keychain_setup.py` 缺失的 `base_dir` 导入（根治 Windows DPAPI 保存 Token 必抛 `NameError`）；同时直接绑定 `('127.0.0.1', 0)` 消除端口竞态并启动后台自动同步调度线程；
+  - **macOS 跨版本与环境加固**：最低系统支持扩展至 **macOS 13.0 Ventura+**（新增 EventKit macOS 13/14+ 兼容分支）；过滤 Finder/LaunchServices 传入的 `-psn_` 等系统参数防双击闪退；为 macOS 14+ `WKWebView` 清空代理配置防全局代理劫持本机回环页白屏；`lsof` 精确限定 IPv4 `127.0.0.1` 并去重；兼容 `/Applications` 下管理员安装、普通账户只读运行；`service.log` 增加 `O_NONBLOCK|O_CLOEXEC` 防阻塞；签名前显式规范应用包目录权限；
+  - **跨平台运行时修复**：为静态 JS/CSS/HTML 启用固定 MIME 白名单防 Windows 注册表污染导致 `nosniff` 白屏；补齐 `rc_runtime.py` `import re`（修复自定义课程色 `#rrggbb` 报错）与 SQLite URI 特殊字符编码；修复 `discover` 线程初始化异常卡死与 `config.json` 形状容错；
+  - **CI 真实门禁升级**：macOS 发布冒烟强制校验 `-psn_` 传参启动 + `startup.jsonl` 出现原生 `service_verified` + 零 `listener_arguments_mismatch`；Windows 发布冒烟强制验证全新工作区 `setup_canvas` + DPAPI 凭据保存。
+
 ## v6.10.12
 - **决定性修复 macOS App Translocation / `/tmp` / `/var` 下原生窗口报「无法连接本地页面」的最后隐藏根因**：
   - 修复 `LocalService.acceptsProcess()` 未对子进程 `argv[0]` 做 POSIX `realpath` 规范化的问题：macOS `Foundation.Process` 在 `/private/tmp` 或 `/private/var`（含 Gatekeeper App Translocation）启动嵌入式 Python 时会将 `argv[0]` 映射回 `/tmp` 或 `/var`，导致受管监听器校验反复报 `listener_arguments_mismatch` 直至超时终止；

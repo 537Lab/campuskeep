@@ -3,7 +3,8 @@ import EventKit
 import CryptoKit
 
 // Only the dedicated CampusKeep reminder list and reminders with our key marker are managed.
-let mode = CommandLine.arguments.dropFirst().first ?? "app"
+// 过滤 Finder/LaunchServices/Cocoa 系统自动传入的 -psn_、-AppleLanguages 等横杠参数，避免新用户双击直接 exit(5)。
+let mode = CommandLine.arguments.dropFirst().first(where: { !$0.hasPrefix("-") }) ?? "app"
 if DesktopProfile.offlineRC && !["app", "verify-local-service", "notification_status"].contains(mode) { exit(5) }
 let listTitle = "CampusKeep 学习事项"
 if mode == "serve" {
@@ -17,7 +18,10 @@ func emit(_ value: [String: Any]) {
 }
 func authorized() -> Bool {
     let status = EKEventStore.authorizationStatus(for: .reminder)
-    return status == .fullAccess
+    if #available(macOS 14.0, *) {
+        return status == .fullAccess
+    }
+    return status == .authorized
 }
 func waitFor<T>(_ operation: (@escaping (T) -> Void) -> Void) -> T? {
     let lock=NSLock()
@@ -48,7 +52,11 @@ let store = EKEventStore()
 if mode == "authorize" {
     if authorized() { emit(["status": "authorized"]); exit(0) }
     let granted: Bool? = waitFor { callback in
-        store.requestFullAccessToReminders { ok, _ in callback(ok) }
+        if #available(macOS 14.0, *) {
+            store.requestFullAccessToReminders { ok, _ in callback(ok) }
+        } else {
+            store.requestAccess(to: .reminder) { ok, _ in callback(ok) }
+        }
     }
     emit(["status": granted == true ? "authorized" : "permission_not_granted"])
     exit(granted == true ? 0 : 2)

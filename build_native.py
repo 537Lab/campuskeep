@@ -25,8 +25,9 @@ def plist(source_commit=None):
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": VERSION,
         "CFBundleVersion": source_commit or "1",
-        "LSMinimumSystemVersion": "14.0",
+        "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
+        "NSRemindersUsageDescription": "Manage only CampusKeep's dedicated reminder list and its course deadlines.",
         "NSRemindersFullAccessUsageDescription": "Manage only CampusKeep's dedicated reminder list and its course deadlines.",
         "NSDocumentsFolderUsageDescription": "Read only recordings explicitly kept in the configured classroom folder.",
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
@@ -181,7 +182,7 @@ def build(output, sdk=None, service_manifest=None, offline_rc=False, service_sou
                 value['python_executable'] = runtime.relative_to(resources).as_posix()
                 value['python_sha256'] = __import__('hashlib').sha256(runtime.read_bytes()).hexdigest()
             (resources / 'ServiceManifest.json').write_text(json.dumps(value, indent=2))
-        command = ["xcrun", "swiftc", "-target", "arm64-apple-macosx14.0",
+        command = ["xcrun", "swiftc", "-target", "arm64-apple-macosx13.0",
                    "-module-cache-path", str(Path(temporary) / "swift-module-cache")]
         if sdk:
             command += ["-sdk", str(Path(sdk).expanduser())]
@@ -194,6 +195,13 @@ def build(output, sdk=None, service_manifest=None, offline_rc=False, service_sou
                         "-framework", "EventKit", "-framework", "UserNotifications",
                         "-o", str(binary)]
         subprocess.run(command, check=True)
+        # 显式规范应用包目录与主程序权限，避免异常构建环境 umask=000 产出世界可写目录
+        for directory in (bundle, bundle / "Contents", binary.parent, resources):
+            directory.chmod(0o755)
+        binary.chmod(0o755)
+        for plist_or_meta in (bundle / "Contents" / "Info.plist", resources / "ServiceManifest.json", resources / "BuildInfo.json", resources / "PythonRuntime.json"):
+            if plist_or_meta.is_file():
+                plist_or_meta.chmod(0o644)
         subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(bundle)], check=True)
         subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
         backup = None

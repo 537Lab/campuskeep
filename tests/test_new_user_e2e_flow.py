@@ -230,10 +230,13 @@ dis = wb.action({'action': 'cloud_sync_settings', 'type': 'disabled', 'auto_uplo
 assert dis['ok'] is True
 assert dis['cloud_sync']['config']['type'] == 'disabled'
 
-# 11. 验证新用户欢迎引导完成状态持久化与类型校验
+# 11. 验证新用户欢迎引导完成状态持久化与类型校验，以及自定义十六进制课程主题色无 NameError
 w_ok = wb.action({'action': 'workspace_preferences', 'setup_wizard_completed': True})
 assert w_ok['ok'] is True
 assert wb.overview()['workspace_preferences']['setup_wizard_completed'] is True
+tone_ok = wb.action({'action': 'workspace_preferences', 'course_tones': {'course_101': '#3b82f6'}})
+assert tone_ok['ok'] is True
+assert wb.overview()['workspace_preferences']['course_tones']['course_101'] == '#3b82f6'
 try:
     wb.action({'action': 'workspace_preferences', 'setup_wizard_completed': 'yes'})
     raise AssertionError('should reject non-bool setup_wizard_completed')

@@ -54,6 +54,35 @@ jobs:
               Stop-Process -Id $proc.Id -Force
             }
           }
+          # Pass 2: verify fresh non-demo Windows workspace can configure Canvas origin + DPAPI credential without NameError/lock
+          $freshProc = Start-Process -FilePath $exe -ArgumentList @("--no-browser", "--port", "18620") -PassThru
+          try {
+            $state = $null
+            for ($i = 0; $i -lt 25; $i++) {
+              if ($freshProc.HasExited) { break }
+              try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:18620/api/state" -UseBasicParsing -TimeoutSec 2
+                if ($r.StatusCode -eq 200) {
+                  $state = $r.Content | ConvertFrom-Json
+                  break
+                }
+              } catch {}
+              Start-Sleep -Seconds 1
+            }
+            if (-not $state) { throw "Windows fresh workspace did not become ready" }
+            $headers = @{ "Origin" = "http://127.0.0.1:18620"; "X-Canvas-Study-Token" = $state.token; "Content-Type" = "application/json" }
+            $setupBody = '{"action":"setup_canvas","origin":"https://canvas.example.edu","confirm":true}'
+            $r1 = Invoke-WebRequest -Method POST -Uri "http://127.0.0.1:18620/api/action" -Headers $headers -Body $setupBody -UseBasicParsing -TimeoutSec 5
+            if ($r1.StatusCode -ne 200) { throw "Windows setup_canvas failed: $($r1.StatusCode)" }
+            $credBody = '{"action":"canvas_credential","token":"synthetic-win-dpapi-test-token"}'
+            $r2 = Invoke-WebRequest -Method POST -Uri "http://127.0.0.1:18620/api/action" -Headers $headers -Body $credBody -UseBasicParsing -TimeoutSec 5
+            if ($r2.StatusCode -ne 200) { throw "Windows canvas_credential DPAPI save failed: $($r2.StatusCode)" }
+            Write-Host "WINDOWS_FRESH_SETUP_AND_DPAPI_PASS"
+          } finally {
+            if ($freshProc -and -not $freshProc.HasExited) {
+              Stop-Process -Id $freshProc.Id -Force
+            }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: CampusKeep-Windows-x64
@@ -120,18 +149,30 @@ jobs:
           assert manifest['version'] == 2, manifest['version']
           assert manifest['python_executable'] == 'python/bin/python3.13', manifest['python_executable']
           rt_file = pathlib.Path.home() / 'Library/Application Support/CampusKeep/Stable/logs/runtime.json'
+          startup_file = pathlib.Path.home() / 'Library/Application Support/CampusKeep/Stable/logs/startup.jsonl'
           svc_log = pathlib.Path.home() / 'Library/Application Support/CampusKeep/Stable/logs/service.log'
           opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
           def launch_and_verify(label, target_app=app):
               if rt_file.exists():
                   rt_file.unlink()
-              proc = subprocess.Popen([str(target_app / 'Contents/MacOS/CampusKeep')])
+              if startup_file.exists():
+                  startup_file.unlink()
+              proc = subprocess.Popen([str(target_app / 'Contents/MacOS/CampusKeep'), '-psn_0_12345'])
               ready_rt = None
-              for _ in range(50):
+              verified_native = False
+              for _ in range(60):
                   if proc.poll() is not None:
                       break
-                  if rt_file.is_file():
+                  if startup_file.is_file():
+                      for ln in startup_file.read_text(errors='ignore').splitlines():
+                          try:
+                              ev = json.loads(ln)
+                              if int(ev.get('pid', 0)) == proc.pid and ev.get('event') == 'service_verified':
+                                  verified_native = True
+                          except Exception:
+                              pass
+                  if rt_file.is_file() and verified_native:
                       try:
                           rt = json.loads(rt_file.read_text())
                           if int(rt.get('parent_pid', 0)) == proc.pid:
@@ -144,10 +185,13 @@ jobs:
                       except Exception:
                           pass
                   time.sleep(0.5)
-              if not ready_rt:
+              if not ready_rt or not verified_native:
                   log_txt = svc_log.read_text(errors='ignore')[-2000:] if svc_log.is_file() else '(no service.log)'
                   proc.kill()
-                  raise RuntimeError(f'{label}: native CampusKeep failed to launch from {target_app}; rc={proc.poll()} log={log_txt}')
+                  raise RuntimeError(f'{label}: native CampusKeep failed service_verified from {target_app}; rc={proc.poll()} verified={verified_native} log={log_txt}')
+              svc_txt = svc_log.read_text(errors='ignore') if svc_log.is_file() else ''
+              assert 'listener_arguments_mismatch' not in svc_txt, f'{label}: listener_arguments_mismatch in service.log'
+              assert 'Traceback' not in svc_txt, f'{label}: Traceback in service.log'
               port = ready_rt['port']
               with opener.open(f'http://127.0.0.1:{port}/', timeout=5) as r:
                   assert r.status == 200 and b'CampusKeep' in r.read()

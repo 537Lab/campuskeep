@@ -31,9 +31,9 @@ def setup(wb, desktop, body):
         if desktop.state().get('status') == 'running': raise ValueError('sync_already_running')
         path = wb.root.parent / 'config.json'
         current = json.loads(path.read_text(encoding="utf-8"))
-        if current.get('rc2_desktop') is True and current.get('canvas_url') != origin:
-            raise ValueError('canvas_existing_workspace_origin_locked')
-        if current.get('canvas_url') not in (None, '', 'https://canvas.example.invalid', origin):
+        cur_url = (current.get('canvas_url') or '').strip()
+        has_bound_principal = bool(wb.store.setting('desktop_principal'))
+        if cur_url not in ('', 'https://canvas.example.invalid', origin) and (current.get('rc2_desktop') is True and has_bound_principal):
             raise ValueError('canvas_existing_workspace_origin_locked')
         updated = dict(current, canvas_url=origin, rc2_desktop=True)
         atomic(path, packed(updated))

@@ -56,10 +56,11 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         showStatus("正在连接本地服务…", canRetry: false)
         let deadline = DispatchWorkItem { [weak self] in
             guard let self = self, self.connectionGeneration == generation, !self.windowClosed else { return }
+            self.connectionGeneration += 1
             self.web.stopLoading(); self.showConnectionError("connection_timeout")
         }
         connectionDeadline = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 40 : 30), execute: deadline)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 65 : 45), execute: deadline)
         localService.connect(allowStart:true) { [weak self] good,code in
             guard let self=self,self.connectionGeneration==generation,!self.windowClosed else {return}
             guard good else {self.showConnectionError(code);return}
@@ -80,7 +81,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let codeLine = effectiveCode.isEmpty || effectiveCode == "not_checked" ? "" : "\n诊断码 / Code: \(effectiveCode)"
         let addrLine = DesktopProfile.port > 0 ? "\n本机地址：http://127.0.0.1:\(DesktopProfile.port)/" : ""
         let hint = effectiveCode == "channel_in_use_or_upgrading"
-            ? "\n检测到另一个 CampusKeep 实例正在运行，请先退出旧窗口后重试。"
+            ? "\n检测到另一个 CampusKeep 实例正在运行，请按 ⌘Q 完全退出旧应用（仅关闭窗口不会退出）后再重试。"
             : ""
         showStatus("无法连接 CampusKeep 本地页面。现有资料保留。\n请点击重新连接以重试；未经验证的服务不会加载。\(addrLine)\(codeLine)\(hint)\n\nLocal service unavailable. Reconnect retries the trusted local service.", canRetry: true)
     }
@@ -94,6 +95,10 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             // Business preferences persist in the isolated Store, never WebKit caches.
             configuration.websiteDataStore = .nonPersistent()
             window.isRestorable = false
+        }
+        if #available(macOS 14.0, *) {
+            // 本地回环页面 http://127.0.0.1:<port>/ 严禁经由系统 HTTP/PAC 代理转发，防止开全局代理时白屏。
+            configuration.websiteDataStore.proxyConfigurations = []
         }
         configuration.userContentController.add(self,name:"campuskeepReconnect")
         configuration.userContentController.add(self,name:"campuskeepNotifications")

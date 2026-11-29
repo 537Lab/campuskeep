@@ -34,10 +34,13 @@ def configured_channel():
     """Legacy RCs keep their previous namespaces and roots."""
     from settings import config_path
     try:
-        value = json.loads(config_path().read_text(encoding="utf-8")).get('app_channel')
+        raw = json.loads(config_path().read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        value = raw.get('app_channel')
     except (OSError, ValueError, TypeError):
         return None
-    if value is not None and value not in CHANNELS:
+    if value is not None and (not isinstance(value, str) or value not in CHANNELS):
         raise ValueError('unknown_app_channel')
     return value
 
