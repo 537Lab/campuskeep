@@ -436,7 +436,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():return self.reply(403,{'error':'invalid_host'})
         q=urllib.parse.urlsplit(self.path);args=urllib.parse.parse_qs(q.query);wb=self.server.wb
-        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/identity','/api/state','/api/preferences','/api/settings','/api/calendar.ics'):
+        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/ping','/api/identity','/api/state','/api/preferences','/api/settings','/api/calendar.ics'):
             return self.reply(403,{'error':'rc_offline_operation_disabled'})
         try:
             if q.path=='/api/calendar.ics':

@@ -370,6 +370,9 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
             res = channel_credentials.save(wb, cfg, {"action": "canvas_credential", "token": "13277~abc123\r\ndef456\n"})
         self.assertTrue(res["ok"])
         self.assertEqual(saved_tokens, ["13277~abc123def456"])
+        # 确保 OFFLINE_RC 模式下 /api/ping 在白名单内
+        ws_src = (REPO / "src" / "workbench_server.py").read_text(encoding="utf-8")
+        self.assertIn("'/api/ping'", ws_src)
 
 
 if __name__ == "__main__":
