@@ -409,6 +409,51 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
         self.assertIn("fs.get('status') in _PIPELINE_DONE_STATES", rc_src)
         self.assertIn("fd.get('status') in _PIPELINE_DONE_STATES", rc_src)
 
+    def test_batch_download_rotates_client_and_exceeds_50_file_cap(self):
+        """验证批量下载突破 50 份上限且在单会话 140 请求预算临近耗尽时自动轮换客户端持续完成。"""
+        import desktop_files
+        self.assertGreaterEqual(desktop_files.DesktopDownload.MAX_BATCH_FILES, 1000)
+
+        created_clients = []
+
+        class FakeClient:
+            def __init__(self, budget=140):
+                self.budget = budget
+                self.used = 0
+                self.expires = time.monotonic() + 600
+                self.closed = False
+                self.origin = "https://canvas.example.edu"
+                created_clients.append(self)
+
+            def get(self, path):
+                self.used += 1
+                if path == "/api/v1/users/self/profile":
+                    return {"data": {"id": 42}}
+                raise AssertionError(f"unexpected get {path}")
+
+            def close(self):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as td:
+            wb = types.SimpleNamespace(root=Path(td), closed=False)
+            desktop = types.SimpleNamespace(read_client=lambda budget=140: FakeClient(budget=budget))
+            dl = desktop_files.DesktopDownload(wb, desktop, types.SimpleNamespace(state=lambda: {"status": "idle"}))
+
+            def fake_download_single(entry, client, transport, principal, publish, deadline, verify_principal=True):
+                # 模拟每个文件消耗 5 次请求（meta + redirects + body），60 份共需 300 次请求 > 140
+                client.used += 5
+                return entry["key"], 128
+
+            dl._download_single = fake_download_single
+            entries = [{"key": f"k{i}", "name": f"file_{i}.pdf"} for i in range(60)]
+            dl.run_batch(entries, transport=object())
+            st = dl.state()
+            self.assertEqual(st["status"], "success")
+            self.assertEqual(st["batch"]["done"], 60)
+            self.assertEqual(st["batch"]["failed"], 0)
+            self.assertGreaterEqual(len(created_clients), 3)
+            self.assertTrue(all(c.closed for c in created_clients))
+
 
 if __name__ == "__main__":
     unittest.main()

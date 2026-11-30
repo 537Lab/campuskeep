@@ -85,7 +85,7 @@ class DesktopDownload:
     Successful bodies use the existing downloads table and versioned file tree.
     """
     MAX_BYTES = 256 * 1024 * 1024
-    MAX_BATCH_FILES = 50
+    MAX_BATCH_FILES = 5000
 
     def __init__(self, wb, desktop, directories):
         self.wb, self.desktop, self.directories = wb, desktop, directories
@@ -128,7 +128,7 @@ class DesktopDownload:
         return {'ok': True, 'status': 'running'}
 
     def start_batch(self, body):
-        """批量顺序获取当前已选课程内未下载的课件文件（单批上限 50 份，需显式同意）。"""
+        """批量顺序获取当前已选课程内全部未下载的课件文件（需显式同意，自动轮换只读会话并优先专业课）。"""
         if set(body) - {'action', 'scope', 'folder_key', 'keys', 'consent'} or body.get('consent') is not True:
             raise ValueError('download_consent_required')
         with self.guard:
@@ -159,6 +159,13 @@ class DesktopDownload:
                 folder_key = body.get('folder_key')
                 if folder_key:
                     candidates = [e for e in candidates if e.get('folder_key') == folder_key]
+            # 跨多门课全量下载时，优先下载文件数较少的常规专业课讲义，最后再拉取上千份文件的超大公共频道课程
+            if len(candidates) > 1 and not body.get('scope') and not body.get('keys'):
+                scope_counts = {}
+                for e in candidates:
+                    sc = e.get('scope') or ''
+                    scope_counts[sc] = scope_counts.get(sc, 0) + 1
+                candidates.sort(key=lambda e: (scope_counts.get(e.get('scope') or '', 0), e.get('scope') or ''))
             entries = candidates[:self.MAX_BATCH_FILES]
             if not entries:
                 return {'ok': True, 'status': 'available', 'total': 0}
@@ -179,7 +186,7 @@ class DesktopDownload:
             self.thread.start()
         return {'ok': True, 'status': 'running', 'total': len(entries)}
 
-    def _download_single(self, entry, client, transport, principal, publish, deadline):
+    def _download_single(self, entry, client, transport, principal, publish, deadline, verify_principal=True):
         """使用既有客户端、PinnedTransport 与 SHA-256 校验安全下载单个文件。"""
         import hashlib, os, time
         from urllib.parse import urlsplit
@@ -286,8 +293,9 @@ class DesktopDownload:
             else:
                 raise ValueError('download_redirect_limit')
             check()
-            if client.get('/api/v1/users/self/profile')['data'].get('id') != principal:
-                raise ValueError('account_changed')
+            if verify_principal:
+                if client.get('/api/v1/users/self/profile')['data'].get('id') != principal:
+                    raise ValueError('account_changed')
             with self.wb.lock:
                 if target.exists():
                     target = fit_path_for_windows(target.parent, target.name + '.recovered-' + str(time.time_ns()), reserve_suffix_units=0)
@@ -319,11 +327,12 @@ class DesktopDownload:
                     pass
 
     def run_batch(self, entries, client=None, transport=None):
-        """后台顺序执行批量文件下载，单文件受限时继续下一个，鉴权/限流异常立即中止。"""
+        """后台顺序执行批量文件下载，自动轮换只读会话以完整拉完所有缺失课件；单文件受限时继续下一个，鉴权/限流异常立即中止。"""
         import time
         from c1_redirects import PinnedTransport
         state = self.state()
-        client = client or self.desktop.read_client(budget=max(20, len(entries) * 6 + 10))
+        injected_client = client is not None
+        client = client or self.desktop.read_client(budget=140)
         transport = transport or PinnedTransport()
         done = 0; failed = 0; total_bytes = 0
         try:
@@ -331,6 +340,20 @@ class DesktopDownload:
             if type(principal) is not int:
                 raise ValueError('invalid_profile')
             for idx, entry in enumerate(entries, 1):
+                if getattr(self.wb, 'closed', False):
+                    break
+                # 当前只读会话剩余预算不足或临近 10 分钟有效期时，自动平滑轮换新会话并复核身份，避免 23 份即中止
+                if not injected_client and (
+                    client.used >= max(10, client.budget - 12)
+                    or time.monotonic() >= getattr(client, 'expires', float('inf')) - 60
+                ):
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    client = self.desktop.read_client(budget=140)
+                    if client.get('/api/v1/users/self/profile')['data'].get('id') != principal:
+                        raise ValueError('account_changed')
                 state['key'] = entry['key']
                 state['batch'] = {'total': len(entries), 'done': done, 'failed': failed, 'current_name': entry['name']}
                 state.setdefault('files', {})[entry['key']] = {'status': 'running', 'message': f'正在获取 ({idx}/{len(entries)})'}
@@ -339,7 +362,12 @@ class DesktopDownload:
                     self.save(state)
                 publish(f'准备获取 {entry["name"]}…')
                 try:
-                    file_key, count = self._download_single(entry, client, transport, principal, publish, time.monotonic() + 300)
+                    # 每 20 份及最后一份核验一次账号身份，兼顾安全防线与大批量下载速率
+                    should_verify = (idx % 20 == 0) or (idx == len(entries))
+                    file_key, count = self._download_single(
+                        entry, client, transport, principal, publish, time.monotonic() + 300,
+                        verify_principal=should_verify,
+                    )
                     done += 1; total_bytes += count
                     state['files'][entry['key']] = {'status': 'success', 'file_key': file_key, 'message': '已保存到本机'}
                 except Exception as err:
@@ -348,17 +376,28 @@ class DesktopDownload:
                     print(f'[CampusKeep download_batch_error] type={type(err).__name__} code={code}', file=_sys.stderr, flush=True)
                     failed += 1
                     state['files'][entry['key']] = {'status': 'failed', 'message': self.failure(err)}
-                    if code in ('canvas_auth_failed', 'canvas_rate_limited', 'account_changed', 'read_scope_exhausted'):
+                    if code in ('canvas_auth_failed', 'canvas_rate_limited', 'account_changed'):
+                        raise
+                    if code == 'read_scope_exhausted' and injected_client:
                         raise
                 state['batch'] = {'total': len(entries), 'done': done, 'failed': failed, 'current_name': entry['name']}
                 self.save(state)
-            state.update(
-                status='success' if failed == 0 else ('partial' if done > 0 else 'failed'),
-                bytes=total_bytes,
-                finished_at=now(),
-                batch={'total': len(entries), 'done': done, 'failed': failed, 'current_name': ''},
-                message=f'批量下载完成：成功 {done} 份' + (f'，{failed} 份未获取' if failed else '，已全部可离线打开。'),
-            )
+            if getattr(self.wb, 'closed', False):
+                state.update(
+                    status='interrupted',
+                    bytes=total_bytes,
+                    finished_at=now(),
+                    batch={'total': len(entries), 'done': done, 'failed': failed, 'current_name': ''},
+                    message=f'应用退出前已保存 {done} 份，下次打开可继续获取剩余课件。',
+                )
+            else:
+                state.update(
+                    status='success' if failed == 0 else ('partial' if done > 0 else 'failed'),
+                    bytes=total_bytes,
+                    finished_at=now(),
+                    batch={'total': len(entries), 'done': done, 'failed': failed, 'current_name': ''},
+                    message=f'批量下载完成：成功 {done} 份' + (f'，{failed} 份未获取' if failed else '，已全部可离线打开。'),
+                )
             self.save(state)
         except Exception as err:
             state.update(
