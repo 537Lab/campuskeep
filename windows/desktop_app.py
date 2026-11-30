@@ -2,7 +2,7 @@
 """CampusKeep Windows 桌面应用启动器。
 
 支持两种模式：
-1. 默认工作区模式：数据保存在 %LOCALAPPDATA%\\CampusKeep，自动初始化配置、启动本地安全回环服务，并用 Edge App 模式（无地址栏原生窗口）或默认浏览器打开。
+1. 默认工作区模式：默认数据保存在 %LOCALAPPDATA%\\CampusKeep（也支持通过 --base-dir、CAMPUSKEEP_BASE_DIR 或程序同级 campuskeep-base-dir.txt 指定外接盘等自定义目录），自动初始化配置、启动本地安全回环服务，并以系统内置 WebView2 渲染真正的独立原生桌面应用窗口（无外部浏览器壳，极少数缺失 WebView2 的系统自动降级到浏览器模式）。
 2. 合成演示模式（--demo）：在独立子目录构建 3 门课、20 个作业的离线演示学期，零配置即可体验 CampusKeep 6.0 全部功能。
 """
 import argparse
@@ -20,6 +20,7 @@ import urllib.request
 import uuid
 import webbrowser
 from pathlib import Path
+from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if (HERE.parent / 'src').is_dir() else Path(getattr(sys, '_MEIPASS', HERE.parent))
@@ -189,8 +190,103 @@ def pick_free_port():
         return s.getsockname()[1]
 
 
+def _set_app_user_model_id():
+    """注册独立 Windows AppUserModelID，确保任务栏独立分组与独立原生应用图标/通知身份。"""
+    if sys.platform != 'win32':
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('io.github.537lab.campuskeep.app')
+    except Exception:
+        pass
+
+
+def _focus_existing_window(title: str = 'CampusKeep') -> bool:
+    """重复双击时直接唤起已打开的 CampusKeep 原生独立窗口，无需重新打开浏览器。"""
+    if sys.platform != 'win32':
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, str(title))
+        if hwnd:
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+class _NativeWindowBridge:
+    """向原生桌面窗口暴露最小受控桥接，仅允许用默认浏览器打开外部 http/https 链接。"""
+
+    def open_external(self, url: str) -> bool:
+        text = str(url or '').strip()
+        if not text.startswith(('https://', 'http://')):
+            return False
+        try:
+            return bool(webbrowser.open(text))
+        except Exception:
+            return False
+
+
+def _find_window_icon() -> Optional[str]:
+    for cand in (HERE / 'CampusKeep.ico', ROOT / 'windows' / 'CampusKeep.ico', ROOT / 'CampusKeep.ico'):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _ensure_webview2_loopback_bypass():
+    """确保 WebView2 始终直连本地回环地址，不受 Clash/V2Ray 等 Windows 系统全局代理干扰。"""
+    existing = (os.environ.get('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS') or '').strip()
+    if '--proxy-bypass-list' not in existing:
+        bypass = '--proxy-bypass-list=127.0.0.1;localhost'
+        os.environ['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = f'{existing} {bypass}'.strip()
+
+
+def _run_native_window(url: str, storage_dir: Path) -> bool:
+    """使用 Windows 系统内置 WebView2 运行时创建真正的独立原生桌面应用窗口（不依赖外部 Edge 浏览器进程）。"""
+    _ensure_webview2_loopback_bypass()
+    try:
+        import webview
+    except Exception as exc:
+        print(f'[CampusKeep native_window_unavailable] {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+        return False
+    try:
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        if isinstance(getattr(webview, 'settings', None), dict):
+            webview.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER'] = True
+            webview.settings['ALLOW_DOWNLOADS'] = True
+        webview.create_window(
+            'CampusKeep',
+            url=url,
+            js_api=_NativeWindowBridge(),
+            width=1280,
+            height=840,
+            min_size=(960, 620),
+            resizable=True,
+            focus=True,
+            text_select=True,
+            zoomable=True,
+            background_color='#F7F8FA',
+        )
+        icon_path = _find_window_icon()
+        start_kwargs = {
+            'gui': 'edgechromium',
+            'private_mode': False,
+            'storage_path': str(storage_dir),
+        }
+        if icon_path:
+            start_kwargs['icon'] = icon_path
+        webview.start(**start_kwargs)
+        return True
+    except Exception as exc:
+        print(f'[CampusKeep native_window_fallback] {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+        return False
+
+
 def launch_ui(url: str, profile_dir: Path):
-    """优先使用 Microsoft Edge --app 模式启动独立桌面窗口，失败时优雅回退默认浏览器。"""
+    """兜底浏览器模式（仅当极少数精简版 Windows 缺失 WebView2 Runtime 时触发）。"""
     edge = find_edge_executable()
     if edge:
         try:
@@ -220,21 +316,71 @@ def launch_ui(url: str, profile_dir: Path):
     return None, False
 
 
+def _resolve_windows_base_dir(cli_base_dir=None):
+    """解析 Windows 数据工作区根目录：--base-dir > CAMPUSKEEP_BASE_DIR > 安装目录同级 campuskeep-base-dir.txt > 默认 %LOCALAPPDATA%\\CampusKeep。"""
+    raw = (cli_base_dir or '').strip()
+    source = 'cli'
+    if not raw:
+        raw = (os.environ.get('CAMPUSKEEP_BASE_DIR') or '').strip()
+        source = 'env'
+    if not raw:
+        # 支持程序放在 D:\Application\CampusKeep、数据目录指向外接 E:\CampusKeep 的便携部署方式
+        exe_dir = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else HERE.parent
+        hint_file = exe_dir / 'campuskeep-base-dir.txt'
+        if hint_file.is_file():
+            try:
+                for line in hint_file.read_text(encoding='utf-8-sig').splitlines():
+                    text = line.strip()
+                    if text and not text.startswith('#'):
+                        raw = text
+                        source = 'pointer_file'
+                        break
+            except OSError:
+                pass
+    if raw:
+        target = Path(raw).expanduser()
+        anchor = Path(target.anchor) if target.anchor else None
+        if anchor is not None and not anchor.exists():
+            raise RuntimeError(f'external_drive_missing:{target}')
+        os.environ['CAMPUSKEEP_BASE_DIR'] = str(target)
+        return target, True
+    return default_base_dir('CampusKeep'), False
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='CampusKeep Windows Desktop Launcher')
     parser.add_argument('--demo', action='store_true', help='启动离线合成演示学期')
     parser.add_argument('--port', type=int, default=0, help='指定本地回环端口（默认自动分配）')
     parser.add_argument('--no-browser', action='store_true', help='仅启动服务，不弹出界面')
+    parser.add_argument('--base-dir', default='', help='自定义数据与课件存储根目录（例如 E:\\CampusKeep）')
     args = parser.parse_args(argv)
 
-    base = default_base_dir('CampusKeep')
+    _set_app_user_model_id()
+    try:
+        base, custom_base = _resolve_windows_base_dir(args.base_dir)
+    except RuntimeError as exc:
+        if str(exc).startswith('external_drive_missing:'):
+            missing_dir = str(exc).split(':', 1)[1]
+            _show_error_dialog(
+                'CampusKeep 未检测到数据盘',
+                f'当前配置的数据目录不可用：\n{missing_dir}\n\n请先插好外接硬盘（确认盘符一致）后再重新打开 CampusKeep。',
+            )
+            return
+        raise
     _init_stdio_and_tls(base)
+
+    # 原生 WebView2 缓存与回退 profile 保持在系统 SSD 本地目录，避免拖慢外接机械硬盘且跨重启秒开
+    local_app = os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA')
+    local_cache_root = (Path(local_app) / 'CampusKeep') if local_app else base
+    webview_storage_dir = local_cache_root / 'webview2-data'
+    edge_profile_dir = local_cache_root / 'edge-app-profile'
 
     private = base / ('demo-private' if args.demo else '')
     if not args.no_browser and not args.port:
         existing_url = _probe_existing_instance(private)
         if existing_url:
-            launch_ui(existing_url, base / 'edge-app-profile')
+            if not _focus_existing_window('CampusKeep'):
+                launch_ui(existing_url, edge_profile_dir)
             return
 
     cfg_path, data, recordings = ensure_workspace(base, demo=args.demo)
@@ -250,7 +396,8 @@ def main(argv=None):
         if 'workbench_writer_already_running' in str(exc):
             existing_url = _probe_existing_instance(private)
             if existing_url and not args.no_browser:
-                launch_ui(existing_url, base / 'edge-app-profile')
+                if not _focus_existing_window('CampusKeep'):
+                    launch_ui(existing_url, edge_profile_dir)
                 return
             _show_error_dialog(
                 'CampusKeep 已在运行',
@@ -309,18 +456,18 @@ def main(argv=None):
         if args.no_browser:
             thread.join()
         else:
-            proc, _ = launch_ui(url, base / 'edge-app-profile')
-            if proc is not None:
-                proc.wait()
-            # 无论 Edge 进程是秒退移交主进程、冷启动耗时较长后移交，还是回退默认浏览器，
-            # 均统一进入「前端心跳保活」守望：只要任一 CampusKeep 页面仍打开，每 15 秒一次的 /api/ping
-            # 会持续刷新 last_activity，绝不误杀在线服务（杜绝切去 Canvas 复制 Token 回来报 Failed to fetch）。
-            # 仅当全部窗口关闭且彻底静默超过宽限期（已连上 90 秒 / 尚未连上 180 秒）后才优雅退出。
-            while thread.is_alive():
-                time.sleep(2.0)
-                idle_limit = 90.0 if ever_connected[0] else 180.0
-                if time.monotonic() - last_activity[0] > idle_limit:
-                    break
+            # 优先启动真正的原生独立桌面窗口（WebView2），窗口生命周期即服务生命周期，彻底摆脱外部浏览器依赖。
+            # 仅在极少数缺失 WebView2 Runtime 的精简系统上回退浏览器 + 心跳保活模式。
+            native_ok = _run_native_window(url, webview_storage_dir)
+            if not native_ok:
+                proc, _ = launch_ui(url, edge_profile_dir)
+                if proc is not None:
+                    proc.wait()
+                while thread.is_alive():
+                    time.sleep(2.0)
+                    idle_limit = 90.0 if ever_connected[0] else 180.0
+                    if time.monotonic() - last_activity[0] > idle_limit:
+                        break
     except KeyboardInterrupt:
         pass
     finally:

@@ -34,9 +34,16 @@ def build(output_dir: Path):
     icon_path = ROOT / 'windows' / 'CampusKeep.ico'
     icon_args = ['--icon', str(icon_path)] if icon_path.is_file() else []
     import importlib.util
-    if importlib.util.find_spec('tzdata') is None:
-        raise RuntimeError('build_windows_requires_tzdata_package')
+    for req_pkg in ('tzdata', 'webview'):
+        if importlib.util.find_spec(req_pkg) is None:
+            raise RuntimeError(f'build_windows_requires_{req_pkg}_package')
     tzdata_args = ['--collect-data', 'tzdata', '--hidden-import', 'tzdata']
+    webview_args = [
+        '--collect-all', 'webview',
+        '--collect-all', 'pythonnet',
+        '--collect-all', 'clr_loader',
+    ]
+    ico_data_args = ['--add-data', f'{icon_path}{sep}windows'] if icon_path.is_file() else []
     cmd = [
         sys.executable, '-m', 'PyInstaller',
         '--noconfirm', '--clean', '--windowed',
@@ -46,6 +53,8 @@ def build(output_dir: Path):
         '--paths', str(ROOT),
         '--collect-data', 'certifi',
         *tzdata_args,
+        *webview_args,
+        *ico_data_args,
         '--add-data', f'{ROOT / "src" / "web"}{sep}src/web',
         '--add-data', f'{ROOT / "src" / "desktop_demo.json"}{sep}.',
         '--add-data', f'{ROOT / "tools" / "__init__.py"}{sep}tools',

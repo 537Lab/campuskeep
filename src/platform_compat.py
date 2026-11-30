@@ -44,6 +44,9 @@ def platform_name():
 
 
 def default_base_dir(app_name='CampusKeep'):
+    override = (os.environ.get('CAMPUSKEEP_BASE_DIR') or '').strip()
+    if override and app_name == 'CampusKeep':
+        return Path(override).expanduser()
     if sys.platform == 'darwin':
         from settings import user_home
         return user_home() / 'Library' / 'Application Support' / app_name

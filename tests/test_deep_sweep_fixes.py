@@ -374,6 +374,41 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
         ws_src = (REPO / "src" / "workbench_server.py").read_text(encoding="utf-8")
         self.assertIn("'/api/ping'", ws_src)
 
+    def test_windows_custom_base_dir_pointer_and_env(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("win_desktop_app", str(REPO / "windows" / "desktop_app.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            custom = Path(td) / "ExtCampusKeep"
+            with patch.dict(os.environ, {"CAMPUSKEEP_BASE_DIR": ""}, clear=False):
+                resolved, is_custom = mod._resolve_windows_base_dir(str(custom))
+                self.assertTrue(is_custom)
+                self.assertEqual(resolved, custom)
+                self.assertEqual(platform_compat.default_base_dir("CampusKeep"), custom)
+            os.environ.pop("CAMPUSKEEP_BASE_DIR", None)
+
+    def test_canvas_school_directory_presets_and_picker(self):
+        js = (REPO / "src" / "web" / "app.js").read_text(encoding="utf-8")
+        css = (REPO / "src" / "web" / "app.css").read_text(encoding="utf-8")
+        self.assertIn("const CANVAS_SCHOOL_PRESETS = [", js)
+        self.assertIn("renderSchoolPickerHtml('wizard'", js)
+        self.assertIn("renderSchoolPickerHtml('canvas'", js)
+        self.assertIn("syncTokenJumpButton(", js)
+        self.assertIn(".school-picker", css)
+        import re
+        origins = re.findall(r"origin:\s*'(https://[^']+)'", js)
+        self.assertGreaterEqual(len(origins), 20)
+        for origin in origins:
+            self.assertNotIn(".invalid", origin)
+            self.assertNotIn("/profile", origin)
+
+    def test_sync_pipeline_advances_on_partial_course_permissions(self):
+        rc_src = (REPO / "src" / "rc_runtime.py").read_text(encoding="utf-8")
+        self.assertIn("_PIPELINE_DONE_STATES = ('success', 'partial')", rc_src)
+        self.assertIn("fs.get('status') in _PIPELINE_DONE_STATES", rc_src)
+        self.assertIn("fd.get('status') in _PIPELINE_DONE_STATES", rc_src)
+
 
 if __name__ == "__main__":
     unittest.main()

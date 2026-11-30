@@ -767,12 +767,14 @@ def configure(wb):
         return {'ok': True, 'cloud_sync': cloud_snapshot()}
 
     # 后台自动流水线：无论由「打开自动同步 / 定时同步」还是手动触发，
-    # 作业同步成功后自动推进：官方多级目录更新 -> 本地增量下载缺失课件 -> 云盘自动镜像/上传
+    # 作业同步完成后（包含部分课程无 Files 权限的 partial 容错态）自动推进：
+    # 官方多级目录更新 -> 本地增量下载缺失课件 -> 云盘自动镜像/上传
     pipeline_guard = threading.Lock()
+    _PIPELINE_DONE_STATES = ('success', 'partial')
     pipeline_seen = {
-        'desktop': desktop.state().get('finished_at') if desktop.state().get('status') == 'success' else None,
-        'files': files.state().get('finished_at') if files.state().get('status') == 'success' else None,
-        'download': download.state().get('finished_at') if download.state().get('status') == 'success' else None,
+        'desktop': desktop.state().get('finished_at') if desktop.state().get('status') in _PIPELINE_DONE_STATES else None,
+        'files': files.state().get('finished_at') if files.state().get('status') in _PIPELINE_DONE_STATES else None,
+        'download': download.state().get('finished_at') if download.state().get('status') in _PIPELINE_DONE_STATES else None,
     }
 
     def auto_download_enabled():
@@ -798,7 +800,7 @@ def configure(wb):
             fd = download.state()
             if any(x.get('status') == 'running' for x in (ds, fs, fd)) or cloud_runtime.get('status') == 'running':
                 return
-            ds_done = ds.get('finished_at') if ds.get('status') == 'success' else None
+            ds_done = ds.get('finished_at') if ds.get('status') in _PIPELINE_DONE_STATES else None
             if ds_done and ds_done != pipeline_seen['desktop']:
                 pipeline_seen['desktop'] = ds_done
                 # 若用户开启了「同步后自动总结新公告/全部」，后台按有界策略触发批量总结
@@ -816,7 +818,7 @@ def configure(wb):
                         return
                     except Exception:
                         pass
-            fs_done = fs.get('finished_at') if fs.get('status') == 'success' else None
+            fs_done = fs.get('finished_at') if fs.get('status') in _PIPELINE_DONE_STATES else None
             if fs_done and fs_done != pipeline_seen['files']:
                 pipeline_seen['files'] = fs_done
                 if auto_download_enabled():
@@ -829,7 +831,7 @@ def configure(wb):
                         pass
                 trigger_cloud_if_enabled()
                 return
-            fd_done = fd.get('finished_at') if fd.get('status') == 'success' else None
+            fd_done = fd.get('finished_at') if fd.get('status') in _PIPELINE_DONE_STATES else None
             if fd_done and fd_done != pipeline_seen['download']:
                 pipeline_seen['download'] = fd_done
                 trigger_cloud_if_enabled()

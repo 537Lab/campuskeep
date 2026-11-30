@@ -58,6 +58,7 @@
   let welcomeWizardBusy = false;
   let welcomeWizardError = '';
   let welcomeWizardOriginDraft = '';
+  let welcomeWizardSchoolQuery = '';
   let welcomeWizardAutoSync = true;
   let welcomeWizardAutoDl = true;
 
@@ -1139,7 +1140,7 @@
           const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
           if (retryableMissing.length > 0 && retryableMissing.length <= 30 && selected.length) {
             autoDlBackfillAttempted = true;
-            api({ action: 'download_course_files', consent: true, courses: selected }).catch(() => {});
+            api({ action: 'download_course_files', consent: true }).catch(() => {});
           }
         }
       } catch (err) {
@@ -1188,13 +1189,14 @@
       const autoDlOn = S?.workspace_preferences?.auto_download_files !== false;
       const cloudCfg = S?.cloud_sync?.config || { type: 'disabled' };
       const autoCloudOn = cloudCfg.type !== 'disabled' && cloudCfg.auto_upload !== false;
-      if (syncChainNext === 'files' && S?.desktop_sync?.status === 'success') {
+      const isDoneOk = (st) => st === 'success' || st === 'partial';
+      if (syncChainNext === 'files' && isDoneOk(S?.desktop_sync?.status)) {
         syncChainNext = autoDlOn ? 'download' : (autoCloudOn ? 'cloud' : null);
         const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
         if (selected.length) {
           api({ action: 'sync_files', consent: true, courses: selected }).then(() => refresh()).catch(() => { syncChainNext = null; });
         }
-      } else if (syncChainNext === 'download' && S?.file_sync?.status === 'success') {
+      } else if (syncChainNext === 'download' && isDoneOk(S?.file_sync?.status)) {
         syncChainNext = autoCloudOn ? 'cloud' : null;
         api({ action: 'download_course_files', consent: true }).then((res) => {
           if (res?.status === 'available' && autoCloudOn) {
@@ -1203,7 +1205,7 @@
           }
           return refresh();
         }).catch(() => { syncChainNext = null; });
-      } else if (syncChainNext === 'cloud' && (S?.file_download?.status === 'success' || S?.file_sync?.status === 'success')) {
+      } else if (syncChainNext === 'cloud' && (isDoneOk(S?.file_download?.status) || isDoneOk(S?.file_sync?.status))) {
         syncChainNext = null;
         api({ action: 'cloud_sync_run', consent: true }).then(() => refresh()).catch(() => {});
       } else {
@@ -3439,10 +3441,12 @@
       footLeftHtml = `<button type="button" class="btn btn-ghost" data-wizard-close>稍后配置，先逛逛</button>`;
       footRightHtml = `<button type="button" class="btn btn-primary" data-wizard-step="1">开始快速配置 →</button>`;
     } else if (welcomeWizardStep === 1) {
+      const matchedSchool = findSchoolByOrigin(normOrigin);
+      const jumpLabel = matchedSchool ? `打开 ${matchedSchool.name} Token 申请页 ↗` : '打开学校 Token 申请页 ↗';
       bodyHtml = `
         <div class="wizard-hero">
           <h2>连接学校 Canvas</h2>
-          <p>只需填写学校 Canvas 网址并粘贴一次 Access Token，即可开始自动整理本学期课程与课件。</p>
+          <p>选择你的学校，点按钮直达学校 Token 申请页，复制粘贴一次即可自动同步课程与课件。</p>
         </div>
         ${connSaved && savedOrigin ? `
           <div class="wizard-status-card">
@@ -3454,21 +3458,22 @@
           </div>
         ` : ''}
         <div class="wizard-howto">
-          <div class="wizard-howto-title">如何获取 Canvas Access Token？（约 30 秒）</div>
+          <div class="wizard-howto-title">30 秒完成连接</div>
           <ol>
-            <li>在下方输入学校 Canvas 网址（如 <code>https://canvas.university.edu</code>），点击「打开学校 Token 页面」。</li>
-            <li>在浏览器登录 Canvas，滚到页面底部「已批准的集成 / Approved Integrations」点击「新建访问令牌」（有效期留空或选最长时间即可，到期后随时可在设置里无缝更新）。</li>
-            <li>将生成的一串令牌复制粘贴到下方输入框，点击「保存并获取课程」。</li>
+            <li>在下方搜索并点击你的学校（若未收录，可直接把平时浏览 Canvas 的任意课程链接粘到网址栏）。</li>
+            <li>点击「打开学校 Token 申请页」，登录后滚到页面底部「已批准的集成 / Approved Integrations」点「新建访问令牌」。</li>
+            <li>将生成的一串令牌粘贴到下方输入框，点击「保存并获取课程」。</li>
           </ol>
         </div>
         ${welcomeWizardError ? `<div class="wizard-error-bar">${E(welcomeWizardError)}</div>` : ''}
         <form id="wizard-canvas-form" class="settings-stack">
+          ${!originLocked && !isDemo ? renderSchoolPickerHtml('wizard', normOrigin, welcomeWizardSchoolQuery) : ''}
           <div class="field-group">
-            <label for="wizard-origin-input">学校 Canvas 网址</label>
-            <input id="wizard-origin-input" class="field-input" name="origin" type="text" placeholder="https://canvas.university.edu" value="${E(originVal)}" ${originLocked || isDemo ? 'readonly' : ''}>
+            <label for="wizard-origin-input">学校 Canvas 网址 <span class="field-hint">选校后自动填入，也支持粘贴任意 Canvas 课程页链接</span></label>
+            <input id="wizard-origin-input" class="field-input" name="origin" type="text" placeholder="选学校自动填入，或直接粘贴任意 Canvas 课程链接" value="${E(originVal)}" ${originLocked || isDemo ? 'readonly' : ''}>
           </div>
           <div class="row-actions">
-            <a id="wizard-token-jump-link" class="btn btn-sm btn-soft${jumpUrl ? '' : ' is-disabled'}" href="${E(jumpUrl || '#')}" target="_blank" rel="noopener noreferrer">打开学校 Token 页面 ↗</a>
+            <a id="wizard-token-jump-link" class="btn btn-sm ${jumpUrl ? 'btn-primary' : 'btn-soft is-disabled'}" href="${E(jumpUrl || '#')}" target="_blank" rel="noopener noreferrer">${E(jumpLabel)}</a>
             ${!connSaved && !isDemo ? '<button type="button" class="btn btn-sm btn-soft" id="wizard-reuse-canvas-btn">复用本机已有凭据</button>' : ''}
           </div>
           <div class="field-group">
@@ -3667,6 +3672,116 @@
     `, S?.demo_semester ? '' : '<button type="button" class="btn btn-xs btn-soft" id="discover-courses-btn">发现课程</button>');
   }
 
+  // 常见高校官方 Canvas LMS 域名目录（全部为公开官方入口，仅用于便捷选校与自动拼装 /profile/settings）
+  const CANVAS_SCHOOL_PRESETS = [
+    // 港澳与内地
+    { name: '香港城市大学', short: 'CityU', region: '港澳内地', origin: 'https://canvas.cityu.edu.hk', aliases: 'cityu hk 城大 香港城市' },
+    { name: '香港科技大学', short: 'HKUST', region: '港澳内地', origin: 'https://canvas.ust.hk', aliases: 'hkust ust 科大 港科大 港科广 gz' },
+    { name: '上海交通大学', short: 'SJTU', region: '港澳内地', origin: 'https://oc.sjtu.edu.cn', aliases: 'sjtu 交大 上交 上海交大' },
+    { name: '复旦大学', short: 'Fudan', region: '港澳内地', origin: 'https://elearning.fudan.edu.cn', aliases: 'fudan 复旦 elearning' },
+    { name: '昆山杜克大学', short: 'DKU', region: '港澳内地', origin: 'https://canvas.duke.edu', aliases: 'dku duke kunshan 昆山杜克' },
+    // 新加坡与澳新
+    { name: '新加坡国立大学', short: 'NUS', region: '新加坡/澳新', origin: 'https://canvas.nus.edu.sg', aliases: 'nus 新加坡国立 国大' },
+    { name: '墨尔本大学', short: 'UniMelb', region: '新加坡/澳新', origin: 'https://canvas.lms.unimelb.edu.au', aliases: 'unimelb melbourne 墨大 墨尔本' },
+    { name: '悉尼大学', short: 'USYD', region: '新加坡/澳新', origin: 'https://canvas.sydney.edu.au', aliases: 'usyd sydney 悉大 悉尼' },
+    { name: '皇家墨尔本理工大学', short: 'RMIT', region: '新加坡/澳新', origin: 'https://rmit.instructure.com', aliases: 'rmit' },
+    { name: '悉尼科技大学', short: 'UTS', region: '新加坡/澳新', origin: 'https://uts.instructure.com', aliases: 'uts' },
+    { name: '奥克兰大学', short: 'UoA', region: '新加坡/澳新', origin: 'https://canvas.auckland.ac.nz', aliases: 'auckland uoa 奥克兰' },
+    // 英国与加拿大
+    { name: '牛津大学', short: 'Oxford', region: '英国/加拿大', origin: 'https://canvas.ox.ac.uk', aliases: 'oxford ox 牛津' },
+    { name: '曼彻斯特大学', short: 'Manchester', region: '英国/加拿大', origin: 'https://canvas.manchester.ac.uk', aliases: 'manchester uom 曼大 曼彻斯特' },
+    { name: '利物浦大学', short: 'Liverpool', region: '英国/加拿大', origin: 'https://canvas.liverpool.ac.uk', aliases: 'liverpool 利物浦' },
+    { name: '多伦多大学', short: 'UofT', region: '英国/加拿大', origin: 'https://q.utoronto.ca', aliases: 'uoft utoronto quercus 多大 多伦多' },
+    { name: '不列颠哥伦比亚大学', short: 'UBC', region: '英国/加拿大', origin: 'https://canvas.ubc.ca', aliases: 'ubc 英属哥伦比亚' },
+    // 美国
+    { name: '斯坦福大学', short: 'Stanford', region: '美国', origin: 'https://canvas.stanford.edu', aliases: 'stanford 斯坦福' },
+    { name: '麻省理工学院', short: 'MIT', region: '美国', origin: 'https://canvas.mit.edu', aliases: 'mit 麻省理工' },
+    { name: '哈佛大学', short: 'Harvard', region: '美国', origin: 'https://canvas.harvard.edu', aliases: 'harvard 哈佛' },
+    { name: '耶鲁大学', short: 'Yale', region: '美国', origin: 'https://canvas.yale.edu', aliases: 'yale 耶鲁' },
+    { name: '哥伦比亚大学', short: 'Columbia', region: '美国', origin: 'https://courseworks.columbia.edu', aliases: 'columbia courseworks 哥大 哥伦比亚' },
+    { name: '宾夕法尼亚大学', short: 'UPenn', region: '美国', origin: 'https://canvas.upenn.edu', aliases: 'upenn penn 宾大 宾夕法尼亚' },
+    { name: '康奈尔大学', short: 'Cornell', region: '美国', origin: 'https://canvas.cornell.edu', aliases: 'cornell 康奈尔' },
+    { name: '卡内基梅隆大学', short: 'CMU', region: '美国', origin: 'https://canvas.cmu.edu', aliases: 'cmu 卡内基梅隆' },
+    { name: '加州大学伯克利分校', short: 'UC Berkeley', region: '美国', origin: 'https://bcourses.berkeley.edu', aliases: 'ucb berkeley bcourses 伯克利' },
+    { name: '加州大学洛杉矶分校', short: 'UCLA', region: '美国', origin: 'https://bruinlearn.ucla.edu', aliases: 'ucla bruinlearn 洛杉矶' },
+    { name: '加州大学圣地亚哥分校', short: 'UCSD', region: '美国', origin: 'https://canvas.ucsd.edu', aliases: 'ucsd 圣地亚哥' },
+    { name: '加州大学尔湾分校', short: 'UCI', region: '美国', origin: 'https://canvas.eee.uci.edu', aliases: 'uci irvine 尔湾' },
+    { name: '加州大学戴维斯分校', short: 'UC Davis', region: '美国', origin: 'https://canvas.ucdavis.edu', aliases: 'ucd ucdavis 戴维斯' },
+    { name: '华盛顿大学', short: 'UW', region: '美国', origin: 'https://canvas.uw.edu', aliases: 'uw washington 华大 华盛顿' },
+    { name: '密歇根大学', short: 'UMich', region: '美国', origin: 'https://umich.instructure.com', aliases: 'umich michigan 密歇根' },
+    { name: '伊利诺伊大学香槟分校', short: 'UIUC', region: '美国', origin: 'https://canvas.illinois.edu', aliases: 'uiuc illinois 香槟' },
+    { name: '佐治亚理工学院', short: 'Georgia Tech', region: '美国', origin: 'https://canvas.gatech.edu', aliases: 'gatech gt 佐治亚理工' },
+    { name: '得克萨斯大学奥斯汀分校', short: 'UT Austin', region: '美国', origin: 'https://canvas.utexas.edu', aliases: 'utexas ut austin 奥斯汀' },
+    { name: '杜克大学', short: 'Duke', region: '美国', origin: 'https://canvas.duke.edu', aliases: 'duke 杜克' },
+    { name: '约翰斯·霍普金斯大学', short: 'JHU', region: '美国', origin: 'https://canvas.jhu.edu', aliases: 'jhu hopkins 霍普金斯' },
+  ];
+
+  function findSchoolByOrigin(origin) {
+    const norm = normalizeCanvasOrigin(origin);
+    if (!norm) return null;
+    return CANVAS_SCHOOL_PRESETS.find((s) => s.origin.toLowerCase() === norm.toLowerCase()) || null;
+  }
+
+  function filterSchoolPresets(query) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return CANVAS_SCHOOL_PRESETS;
+    return CANVAS_SCHOOL_PRESETS.filter((s) => {
+      const hay = `${s.name} ${s.short} ${s.region} ${s.origin} ${s.aliases}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  function renderSchoolChipsHtml(prefix, currentOrigin, query) {
+    const normCurrent = normalizeCanvasOrigin(currentOrigin);
+    const matches = filterSchoolPresets(query);
+    if (!matches.length) {
+      const parsedFromSearch = normalizeCanvasOrigin(query);
+      if (parsedFromSearch) {
+        return `<div class="school-empty">
+          <button type="button" class="school-chip is-selected" data-school-pick="${E(prefix)}" data-school-origin="${E(parsedFromSearch)}">
+            <strong>使用已识别网址</strong>
+            <span>${E(parsedFromSearch)}</span>
+          </button>
+        </div>`;
+      }
+      return `<div class="school-empty">暂未收录该校？直接把你平时打开 Canvas 的任意课程链接粘贴到下方「学校 Canvas 网址」框即可，系统会自动提取域名。</div>`;
+    }
+    return matches.map((s) => {
+      const selected = normCurrent && normCurrent.toLowerCase() === s.origin.toLowerCase();
+      return `<button type="button" class="school-chip${selected ? ' is-selected' : ''}" data-school-pick="${E(prefix)}" data-school-origin="${E(s.origin)}" data-school-name="${E(s.name)}" title="${E(s.origin)}">
+        <span class="school-chip-top"><strong>${E(s.name)}</strong><span class="school-chip-tag">${E(s.short)}</span></span>
+        <span class="school-chip-host">${E(s.origin.replace(/^https:\/\//, ''))}</span>
+      </button>`;
+    }).join('');
+  }
+
+  function renderSchoolPickerHtml(prefix, currentOrigin, query = '') {
+    return `
+      <div class="school-picker" data-school-picker="${E(prefix)}">
+        <div class="school-picker-head">
+          <label for="${E(prefix)}-school-search">快速选择学校</label>
+          <span class="school-picker-tip">支持搜中文名、缩写（如 CityU / HKUST / SJTU / NUS / UCLA）</span>
+        </div>
+        <input id="${E(prefix)}-school-search" class="field-input school-search-input" type="search" autocomplete="off" placeholder="搜索学校名称或缩写，找不到可直接粘贴下方网址…" value="${E(query)}">
+        <div id="${E(prefix)}-school-grid" class="school-grid" role="listbox" aria-label="学校列表">
+          ${renderSchoolChipsHtml(prefix, currentOrigin, query)}
+        </div>
+      </div>
+    `;
+  }
+
+  function syncTokenJumpButton(prefix, rawOrigin) {
+    const link = $(`#${prefix}-token-jump-link`);
+    if (!link) return;
+    const norm = normalizeCanvasOrigin(rawOrigin);
+    const school = findSchoolByOrigin(norm);
+    link.href = norm ? `${norm}/profile/settings` : '#';
+    link.classList.toggle('is-disabled', !norm);
+    link.classList.toggle('btn-primary', Boolean(norm));
+    link.classList.toggle('btn-soft', !norm);
+    link.textContent = school ? `打开 ${school.name} Token 申请页 ↗` : '打开学校 Token 申请页 ↗';
+  }
+
   function normalizeCanvasOrigin(raw) {
     const s = String(raw || '').trim();
     if (!s) return '';
@@ -3704,18 +3819,21 @@
     const originLocked = Boolean(ds.available && currentOrigin && ds.account_bound);
     const normOrigin = normalizeCanvasOrigin(currentOrigin);
     const jumpUrl = normOrigin ? `${normOrigin}/profile/settings` : '';
+    const matchedSchool = findSchoolByOrigin(normOrigin);
+    const jumpLabel = matchedSchool ? `打开 ${matchedSchool.name} Token 申请页 ↗` : '打开学校 Token 申请页 ↗';
     showModalHtml('Canvas 连接', `
       <form id="canvas-setup-form" class="settings-stack">
+        ${!originLocked ? renderSchoolPickerHtml('canvas', normOrigin, '') : ''}
         <div class="field-group">
-          <label for="canvas-origin-input">学校 Canvas 域名</label>
-          <input id="canvas-origin-input" class="field-input" name="origin" type="text" required placeholder="https://canvas.university.edu" value="${E(currentOrigin)}" ${originLocked ? 'readonly' : ''}>
+          <label for="canvas-origin-input">学校 Canvas 网址 <span class="field-hint">选校后自动填入，或直接粘贴任意 Canvas 课程页链接</span></label>
+          <input id="canvas-origin-input" class="field-input" name="origin" type="text" required placeholder="选学校自动填入，或粘贴任意 Canvas 课程链接" value="${E(currentOrigin)}" ${originLocked ? 'readonly' : ''}>
         </div>
         <div class="row-actions">
-          <a id="canvas-token-jump-link" class="btn btn-sm btn-soft${jumpUrl ? '' : ' is-disabled'}" href="${E(jumpUrl || '#')}" target="_blank" rel="noopener noreferrer">打开学校 Token 页面 ↗</a>
+          <a id="canvas-token-jump-link" class="btn btn-sm ${jumpUrl ? 'btn-primary' : 'btn-soft is-disabled'}" href="${E(jumpUrl || '#')}" target="_blank" rel="noopener noreferrer">${E(jumpLabel)}</a>
         </div>
         <div class="field-group">
-          <label for="canvas-token-input">Access Token</label>
-          <input id="canvas-token-input" class="field-input" name="token" type="password" autocomplete="off" placeholder="留空沿用现存凭据">
+          <label for="canvas-token-input">Access Token <span class="field-hint">在打开的页面底部「已批准的集成 / Approved Integrations」点「新建访问令牌」</span></label>
+          <input id="canvas-token-input" class="field-input" name="token" type="password" autocomplete="off" placeholder="粘贴生成的 Access Token（留空沿用现存凭据）">
         </div>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary">保存并同步</button>
@@ -3947,6 +4065,17 @@
       return;
     }
 
+    // Windows 独立桌面窗口内点击外部链接，显式交给系统默认浏览器打开，避免在应用窗口内套娃弹窗
+    const extLink = el.closest('a[target="_blank"][href^="http"]');
+    if (extLink && window.pywebview?.api?.open_external) {
+      const href = extLink.getAttribute('href') || '';
+      if (href.startsWith('https://') || href.startsWith('http://')) {
+        e.preventDefault();
+        window.pywebview.api.open_external(href).catch(() => {});
+        return;
+      }
+    }
+
     if (el.closest('[data-close-modal]')) { closeModal(); return; }
     const modalEl = $('#modal');
     if (modalEl?.open && el === modalEl) { closeModal(); return; }
@@ -3982,13 +4111,34 @@
       if (dest) location.hash = dest;
       return;
     }
+    const schoolPickBtn = el.closest('[data-school-pick]');
+    if (schoolPickBtn) {
+      const prefix = schoolPickBtn.dataset.schoolPick;
+      const pickedOrigin = schoolPickBtn.dataset.schoolOrigin || '';
+      const pickedName = schoolPickBtn.dataset.schoolName || '';
+      const originInp = $(`#${prefix}-origin-input`);
+      if (originInp && !originInp.readOnly) {
+        originInp.value = pickedOrigin;
+        if (prefix === 'wizard') welcomeWizardOriginDraft = pickedOrigin;
+      }
+      syncTokenJumpButton(prefix, pickedOrigin);
+      const grid = $(`#${prefix}-school-grid`);
+      if (grid) {
+        grid.querySelectorAll('[data-school-pick]').forEach((btn) => {
+          btn.classList.toggle('is-selected', (btn.dataset.schoolOrigin || '').toLowerCase() === pickedOrigin.toLowerCase());
+        });
+      }
+      if (pickedName) toast(`已选择 ${pickedName}，可点击下方按钮直达 Token 申请页`);
+      return;
+    }
+
     if (el.closest('#wizard-token-jump-link')) {
       const jump = el.closest('#wizard-token-jump-link');
       const inp = $('#wizard-origin-input');
       const norm = normalizeCanvasOrigin(inp?.value || '');
       if (!norm) {
         e.preventDefault();
-        welcomeWizardError = '请先填写学校 Canvas 网址（例如 https://canvas.university.edu）';
+        welcomeWizardError = '请先在上方选择你的学校，或粘贴任意 Canvas 课程页链接';
         renderWelcomeWizard();
       } else {
         jump.href = `${norm}/profile/settings`;
@@ -4845,7 +4995,7 @@
       const norm = normalizeCanvasOrigin(inp?.value || '');
       if (!norm) {
         e.preventDefault();
-        toast('请先填写学校 Canvas 网址（例如 https://canvas.university.edu）');
+        toast('请先在上方选择你的学校，或粘贴任意 Canvas 课程页链接');
       } else {
         tokenJump.href = `${norm}/profile/settings`;
       }
@@ -5386,21 +5536,33 @@
 
   document.addEventListener('input', (e) => {
     const inp = e.target;
+    if (inp && (inp.id === 'canvas-school-search' || inp.id === 'wizard-school-search')) {
+      const prefix = inp.id === 'wizard-school-search' ? 'wizard' : 'canvas';
+      if (prefix === 'wizard') welcomeWizardSchoolQuery = inp.value;
+      const originVal = $(`#${prefix}-origin-input`)?.value || '';
+      const grid = $(`#${prefix}-school-grid`);
+      if (grid) grid.innerHTML = renderSchoolChipsHtml(prefix, originVal, inp.value);
+      return;
+    }
     if (inp && inp.id === 'canvas-origin-input') {
-      const link = $('#canvas-token-jump-link');
-      if (link) {
-        const norm = normalizeCanvasOrigin(inp.value);
-        link.href = norm ? `${norm}/profile/settings` : '#';
-        link.classList.toggle('is-disabled', !norm);
+      syncTokenJumpButton('canvas', inp.value);
+      const grid = $('#canvas-school-grid');
+      if (grid) {
+        const norm = normalizeCanvasOrigin(inp.value).toLowerCase();
+        grid.querySelectorAll('[data-school-pick]').forEach((btn) => {
+          btn.classList.toggle('is-selected', Boolean(norm) && (btn.dataset.schoolOrigin || '').toLowerCase() === norm);
+        });
       }
     }
     if (inp && inp.id === 'wizard-origin-input') {
       welcomeWizardOriginDraft = inp.value;
-      const link = $('#wizard-token-jump-link');
-      if (link) {
-        const norm = normalizeCanvasOrigin(inp.value);
-        link.href = norm ? `${norm}/profile/settings` : '#';
-        link.classList.toggle('is-disabled', !norm);
+      syncTokenJumpButton('wizard', inp.value);
+      const grid = $('#wizard-school-grid');
+      if (grid) {
+        const norm = normalizeCanvasOrigin(inp.value).toLowerCase();
+        grid.querySelectorAll('[data-school-pick]').forEach((btn) => {
+          btn.classList.toggle('is-selected', Boolean(norm) && (btn.dataset.schoolOrigin || '').toLowerCase() === norm);
+        });
       }
     }
   });

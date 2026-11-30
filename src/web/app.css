@@ -2068,6 +2068,97 @@ html[data-theme="dark"] .wizard-step-pill.is-active {
   flex-direction: column;
   gap: 4px;
 }
+.school-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.school-picker-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.school-picker-head label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ck-ink);
+}
+.school-picker-tip,
+.field-hint {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--ck-muted);
+}
+.school-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 7px;
+  max-height: 168px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--ck-line);
+  border-radius: 12px;
+  background: var(--ck-subtle-bg);
+}
+.school-chip {
+  appearance: none;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-card-bg);
+  color: var(--ck-ink);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+.school-chip:hover {
+  border-color: var(--ck-line-strong);
+}
+.school-chip.is-selected {
+  border-color: var(--ck-accent, #2563eb);
+  background: var(--ck-accent-soft, rgba(37, 99, 235, 0.08));
+  box-shadow: 0 0 0 1px var(--ck-accent, #2563eb);
+}
+.school-chip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.school-chip-top strong {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.school-chip-tag {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--ck-subtle-bg);
+  color: var(--ck-muted);
+  flex-shrink: 0;
+}
+.school-chip-host {
+  font-size: 11px;
+  color: var(--ck-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.school-empty {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ck-muted);
+  padding: 6px 4px;
+}
 .wizard-status-card {
   display: flex;
   align-items: center;
