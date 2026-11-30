@@ -70,14 +70,22 @@ jobs:
               Start-Sleep -Seconds 1
             }
             if (-not $state) { throw "Windows fresh workspace did not become ready" }
+            $ping = Invoke-WebRequest -Uri "http://127.0.0.1:18620/api/ping" -UseBasicParsing -TimeoutSec 5
+            if ($ping.StatusCode -ne 200) { throw "Windows /api/ping failed: $($ping.StatusCode)" }
             $headers = @{ "Origin" = "http://127.0.0.1:18620"; "X-Canvas-Study-Token" = $state.token; "Content-Type" = "application/json" }
             $setupBody = '{"action":"setup_canvas","origin":"https://canvas.example.edu","confirm":true}'
             $r1 = Invoke-WebRequest -Method POST -Uri "http://127.0.0.1:18620/api/action" -Headers $headers -Body $setupBody -UseBasicParsing -TimeoutSec 5
             if ($r1.StatusCode -ne 200) { throw "Windows setup_canvas failed: $($r1.StatusCode)" }
-            $credBody = '{"action":"canvas_credential","token":"synthetic-win-dpapi-test-token"}'
+            # 模拟用户从 Canvas 网页双行折行复制的 Token，真实触发 64 位 Windows DPAPI 加密写入与读回校验
+            $credBody = '{"action":"canvas_credential","token":"13277~syntheticLine1\r\nsyntheticLine2End"}'
             $r2 = Invoke-WebRequest -Method POST -Uri "http://127.0.0.1:18620/api/action" -Headers $headers -Body $credBody -UseBasicParsing -TimeoutSec 5
             if ($r2.StatusCode -ne 200) { throw "Windows canvas_credential DPAPI save failed: $($r2.StatusCode)" }
-            Write-Host "WINDOWS_FRESH_SETUP_AND_DPAPI_PASS"
+            $after = (Invoke-WebRequest -Uri "http://127.0.0.1:18620/api/state" -UseBasicParsing -TimeoutSec 5).Content | ConvertFrom-Json
+            if ($after.desktop_sync.connection.status -ne "saved") { throw "Expected connection status saved, got $($after.desktop_sync.connection.status)" }
+            $r3 = Invoke-WebRequest -Method POST -Uri "http://127.0.0.1:18620/api/action" -Headers $headers -Body '{"action":"semester_archive_preview"}' -UseBasicParsing -TimeoutSec 5
+            if ($r3.StatusCode -ne 200) { throw "Windows semester_archive_preview failed: $($r3.StatusCode)" }
+            if ($freshProc.HasExited) { throw "CampusKeep.exe exited unexpectedly during token setup!" }
+            Write-Host "WINDOWS_FRESH_SETUP_PING_AND_DPAPI_PASS"
           } finally {
             if ($freshProc -and -not $freshProc.HasExited) {
               Stop-Process -Id $freshProc.Id -Force

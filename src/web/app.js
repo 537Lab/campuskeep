@@ -152,11 +152,20 @@
     timetable_invalid_time_range: '下课时间须晚于上课时间',
     timetable_ics_invalid: '课表文件无效或体积过大',
     timetable_ics_empty: '未在 .ics 文件中找到有效课程日程',
+    internal_service_error: '本机服务处理请求时发生异常，请重试或重新打开 CampusKeep',
   };
 
   function humanError(err) {
-    const code = typeof err === 'string' ? err : (err?.message || '操作未完成');
-    return ERROR_LABELS[code] || code;
+    const raw = typeof err === 'string' ? err : (err?.message || '操作未完成');
+    if (ERROR_LABELS[raw]) return ERROR_LABELS[raw];
+    const lower = String(raw).toLowerCase();
+    if (lower.includes('failed to fetch') || lower.includes('load failed') || lower.includes('networkerror')) {
+      return '无法连接到本机 CampusKeep 服务：请先重新双击打开 CampusKeep，并确认代理软件未拦截本机地址 127.0.0.1';
+    }
+    if (err?.name === 'AbortError' || lower.includes('aborted')) {
+      return '本机服务响应超时，请稍后重试';
+    }
+    return raw;
   }
 
   const $ = (s) => document.querySelector(s);
@@ -5155,7 +5164,7 @@
       if (welcomeWizardBusy) return;
       const rawOrigin = (f.elements.origin?.value || '').trim();
       const normOrigin = normalizeCanvasOrigin(rawOrigin);
-      const token = (f.elements.token?.value || '').trim();
+      const token = (f.elements.token?.value || '').replace(/[\r\n]+/g, '').trim();
       const connSaved = hasConfiguredCanvas();
       if (!f.elements.origin?.readOnly && !normOrigin) {
         welcomeWizardError = '请输入有效的 HTTPS 学校 Canvas 网址（例如 https://canvas.university.edu）';
@@ -5238,7 +5247,7 @@
       e.preventDefault();
       const rawOrigin = f.elements.origin.value.trim();
       const origin = normalizeCanvasOrigin(rawOrigin) || rawOrigin;
-      const token = f.elements.token.value.trim();
+      const token = f.elements.token.value.replace(/[\r\n]+/g, '').trim();
       try {
         if (origin && !f.elements.origin.readOnly) {
           const setupPayload = { action: 'setup_canvas', origin, confirm: true };
@@ -5400,6 +5409,18 @@
   window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
     if (currentThemeChoice() === 'system') applyTheme('system');
   });
+
+  // 轻量常驻保活心跳：只要桌面窗口/浏览器标签页保持打开，每 15 秒刷新一次本机服务活动时间，
+  // 防止 Windows 端切去浏览器获取 Canvas Token 或长时间停留期间本机服务提前退出导致 Failed to fetch。
+  function sendKeepAlivePing() {
+    if (typeof fetch !== 'function') return;
+    fetch('/api/ping', { cache: 'no-store' }).catch(() => {});
+  }
+  setInterval(sendKeepAlivePing, 15000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') sendKeepAlivePing();
+  });
+  window.addEventListener('focus', sendKeepAlivePing);
 
   window.CK = {
     state: () => S,

@@ -42,7 +42,8 @@ def setup(wb, desktop, body):
             wb.store.set_setting('desktop_discovery', {})
         updated = dict(current, canvas_url=origin, rc2_desktop=True)
         atomic(path, packed(updated))
-        path.chmod(0o600)
+        from platform_compat import safe_chmod
+        safe_chmod(path, 0o600)
         desktop.config = updated
         desktop.configured = True
     return {'ok':True, 'network_requests':0, 'origin':origin}
@@ -125,13 +126,17 @@ def snapshot(wb, config):
 def save(wb, config, body):
     if not configured_channel() or set(body) != {'action', 'token'} or body.get('action') != 'canvas_credential':
         raise ValueError('canvas_credential_invalid')
-    token = body.get('token')
-    if not isinstance(token, str) or not token.strip() or len(token) > 8192 or any(c.isspace() for c in token.strip()):
+    raw_token = body.get('token')
+    if not isinstance(raw_token, str):
+        raise ValueError('canvas_credential_invalid')
+    # 兼容 Canvas 网页超长 Token 折行复制时带入的换行符（仍拒绝混入普通空格的误粘贴文本）
+    token = raw_token.replace('\r', '').replace('\n', '').strip()
+    if not token or len(token) > 8192 or any(c.isspace() for c in token):
         raise ValueError('canvas_credential_invalid')
     from keychain_setup import save as keychain_save
     service = canvas_token_service()
     try:
-        keychain_save(token.strip(), service)
+        keychain_save(token, service)
         from keychain_setup import forget_canvas
         forget_canvas(service)
     except Exception:

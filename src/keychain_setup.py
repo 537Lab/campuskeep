@@ -153,28 +153,61 @@ def _dpapi_path(service_name):
     return target
 
 def _dpapi_protect(plaintext_bytes):
+    from ctypes import wintypes
+
     class DATA_BLOB(ctypes.Structure):
-        _fields_=[('cbData',ctypes.c_uint32),('pbData',ctypes.POINTER(ctypes.c_ubyte))]
-    crypt32=ctypes.windll.crypt32; kernel32=ctypes.windll.kernel32
-    buf=ctypes.create_string_buffer(plaintext_bytes)
-    in_blob=DATA_BLOB(len(plaintext_bytes),ctypes.cast(buf,ctypes.POINTER(ctypes.c_ubyte)))
-    out_blob=DATA_BLOB()
-    if not crypt32.CryptProtectData(ctypes.byref(in_blob),'CampusKeep',None,None,None,0x01,ctypes.byref(out_blob)):
+        _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_ubyte))]
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR, ctypes.POINTER(DATA_BLOB),
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB),
+    ]
+    crypt32.CryptProtectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+
+    raw = bytes(plaintext_bytes)
+    buf = (ctypes.c_ubyte * max(1, len(raw))).from_buffer_copy(raw if raw else b'\x00')
+    in_blob = DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
+    out_blob = DATA_BLOB()
+    if not crypt32.CryptProtectData(ctypes.byref(in_blob), 'CampusKeep', None, None, None, 0x01, ctypes.byref(out_blob)):
         raise RuntimeError('dpapi_protect_failed')
-    try: return ctypes.string_at(out_blob.pbData,out_blob.cbData)
-    finally: kernel32.LocalFree(out_blob.pbData)
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
+
 
 def _dpapi_unprotect(cipher_bytes):
+    from ctypes import wintypes
+
     class DATA_BLOB(ctypes.Structure):
-        _fields_=[('cbData',ctypes.c_uint32),('pbData',ctypes.POINTER(ctypes.c_ubyte))]
-    crypt32=ctypes.windll.crypt32; kernel32=ctypes.windll.kernel32
-    buf=ctypes.create_string_buffer(cipher_bytes)
-    in_blob=DATA_BLOB(len(cipher_bytes),ctypes.cast(buf,ctypes.POINTER(ctypes.c_ubyte)))
-    out_blob=DATA_BLOB()
-    if not crypt32.CryptUnprotectData(ctypes.byref(in_blob),None,None,None,None,0x01,ctypes.byref(out_blob)):
+        _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_ubyte))]
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(DATA_BLOB), ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(DATA_BLOB),
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB),
+    ]
+    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+
+    raw = bytes(cipher_bytes)
+    buf = (ctypes.c_ubyte * max(1, len(raw))).from_buffer_copy(raw if raw else b'\x00')
+    in_blob = DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
+    out_blob = DATA_BLOB()
+    if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
         raise KeychainAccessError(-25293)
-    try: return ctypes.string_at(out_blob.pbData,out_blob.cbData)
-    finally: kernel32.LocalFree(out_blob.pbData)
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
 
 @serialized
 def read(service_name=None):
@@ -202,7 +235,7 @@ def save(token,service_name=None):
     service_name=service_name or canvas_token_service()
     if sys.platform=='win32':
         import uuid
-        from platform_compat import verify_safe_tree_windows
+        from platform_compat import atomic_replace_with_retry, verify_safe_tree_windows
         path=_dpapi_path(service_name)
         path.parent.mkdir(parents=True,exist_ok=True)
         verify_safe_tree_windows(path.parent)
@@ -213,7 +246,7 @@ def save(token,service_name=None):
                 fh.write(encrypted)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp,path)
+            atomic_replace_with_retry(tmp,path)
             # 保存后立即读回解密核对，防止静默损坏或权限异常
             verify_safe_tree_windows(path)
             if _dpapi_unprotect(path.read_bytes()).decode('utf-8').strip()!=token.strip():

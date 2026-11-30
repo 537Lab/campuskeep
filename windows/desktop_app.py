@@ -127,7 +127,7 @@ def _probe_existing_instance(private: Path):
         if not (1 <= port <= 65535):
             return None
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f'http://127.0.0.1:{port}/api/state', timeout=1.2) as resp:
+        with opener.open(f'http://127.0.0.1:{port}/api/ping', timeout=1.2) as resp:
             if resp.status == 200:
                 return f'http://127.0.0.1:{port}/#due'
     except Exception:
@@ -268,15 +268,18 @@ def main(argv=None):
         configure(wb)
 
         last_activity = [time.monotonic()]
+        ever_connected = [False]
         base_handler = workbench_server.Handler
 
         class ActivityTrackingHandler(base_handler):
             def do_GET(self):
                 last_activity[0] = time.monotonic()
+                ever_connected[0] = True
                 return super().do_GET()
 
             def do_POST(self):
                 last_activity[0] = time.monotonic()
+                ever_connected[0] = True
                 return super().do_POST()
 
             def log_message(self, format, *fmt_args):
@@ -306,24 +309,18 @@ def main(argv=None):
         if args.no_browser:
             thread.join()
         else:
-            launched_at = time.monotonic()
             proc, _ = launch_ui(url, base / 'edge-app-profile')
             if proc is not None:
                 proc.wait()
-                elapsed = time.monotonic() - launched_at
-                # 若 Edge 在 6 秒内极速退出，说明它把窗口转交给了已有 Edge 进程，此时绝不能误杀本地服务！
-                # 转为活动会话宽限监控：持续服务直到页面关闭后超过 5 分钟无任何请求再优雅退出释放锁。
-                if elapsed < 6.0:
-                    while thread.is_alive():
-                        time.sleep(2.0)
-                        if time.monotonic() - last_activity[0] > 300.0:
-                            break
-            else:
-                # 回退默认浏览器时，按活动心跳宽限期管理生命周期，避免关闭网页后后台进程与锁永久滞留
-                while thread.is_alive():
-                    time.sleep(2.0)
-                    if time.monotonic() - last_activity[0] > 300.0:
-                        break
+            # 无论 Edge 进程是秒退移交主进程、冷启动耗时较长后移交，还是回退默认浏览器，
+            # 均统一进入「前端心跳保活」守望：只要任一 CampusKeep 页面仍打开，每 15 秒一次的 /api/ping
+            # 会持续刷新 last_activity，绝不误杀在线服务（杜绝切去 Canvas 复制 Token 回来报 Failed to fetch）。
+            # 仅当全部窗口关闭且彻底静默超过宽限期（已连上 90 秒 / 尚未连上 180 秒）后才优雅退出。
+            while thread.is_alive():
+                time.sleep(2.0)
+                idle_limit = 90.0 if ever_connected[0] else 180.0
+                if time.monotonic() - last_activity[0] > idle_limit:
+                    break
     except KeyboardInterrupt:
         pass
     finally:

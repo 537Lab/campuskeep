@@ -451,6 +451,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer')
                 self.send_header('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
                 self.end_headers();self.wfile.write(payload);return
+            if q.path=='/api/ping':return self.reply(200,{'ok':True})
             if q.path=='/api/identity':return self.reply(200,service_identity(wb.root,self.server.no_background))
             if q.path=='/api/reminders-preview':return self.reply(200,wb.reminders_preview())
             if q.path=='/api/reminders-plan':return self.reply(200,wb.bridge.plan())
@@ -514,6 +515,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(404,{'error':'not_found'})
         except sqlite3.Error:return self.reply(400,{'error':'local_source_unavailable'})
         except (OSError,ValueError,KeyError) as e:return self.reply(400,{'error':str(e) if isinstance(e,ValueError) else type(e).__name__})
+        except Exception as e:
+            print(f'[CampusKeep GET_error] path={q.path} type={type(e).__name__}', file=sys.stderr, flush=True)
+            return self.reply(500,{'error':'internal_service_error'})
     def do_POST(self):
         if OFFLINE_RC and self.path not in ('/api/action','/api/preferences'):
             return self.reply(403,{'error':'rc_offline_operation_disabled'})
@@ -553,6 +557,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(200,self.server.wb.action(body))
         except sqlite3.Error:return self.reply(400,{'error':'local_source_unavailable'})
         except (OSError,ValueError,KeyError) as e:return self.reply(400,{'error':str(e) if isinstance(e,ValueError) else type(e).__name__})
+        except Exception as e:
+            print(f'[CampusKeep POST_error] path={self.path} type={type(e).__name__}', file=sys.stderr, flush=True)
+            return self.reply(500,{'error':'internal_service_error'})
     def stream(self,path,attachment=False,verified=None):
         if verified and not verified.unchanged():raise ValueError('local_file_changed')
         size=os.fstat(verified.stream.fileno()).st_size if verified else path.stat().st_size;start=0;end=size-1;status=200

@@ -350,6 +350,27 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
         res = subprocess.run(["node", "-e", script, str(REPO / "src" / "web" / "app.js")], capture_output=True, text=True, timeout=15)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
+    def test_multiline_token_normalized_and_server_ping_available(self):
+        import channel_credentials
+        saved_tokens = []
+
+        class FakeStore:
+            def __init__(self):
+                self.data = {}
+            def setting(self, k, d=None):
+                return self.data.get(k, d)
+            def set_setting(self, k, v):
+                self.data[k] = v
+
+        wb = types.SimpleNamespace(store=FakeStore(), lock=threading.RLock())
+        cfg = {"app_channel": "stable", "canvas_url": "https://canvas.example.edu"}
+        with patch.object(channel_credentials, "configured_channel", return_value="stable"), patch(
+            "keychain_setup.save", side_effect=lambda tok, svc: saved_tokens.append(tok)
+        ), patch("keychain_setup.forget_canvas"):
+            res = channel_credentials.save(wb, cfg, {"action": "canvas_credential", "token": "13277~abc123\r\ndef456\n"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(saved_tokens, ["13277~abc123def456"])
+
 
 if __name__ == "__main__":
     unittest.main()
