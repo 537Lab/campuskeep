@@ -132,7 +132,8 @@ for _ in range(50):
     time.sleep(0.1)
 assert cs['status'] == 'success', cs
 mirrored = list(drive_target.rglob('Week1_Slides.pdf'))
-assert len(mirrored) == 1 and mirrored[0].read_bytes() == raw, mirrored
+assert len(mirrored) == 2 and all(p.read_bytes() == raw for p in mirrored), mirrored
+assert any('我的课程' in p.parts for p in mirrored), mirrored
 assert len(list(drive_target.rglob('BRIDGE_STATUS.txt'))) == 1
 
 # 6. 云盘同步结束后，沙箱写隔离立即恢复，外部非法写依然被拦住

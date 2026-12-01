@@ -800,7 +800,63 @@ def configure(wb):
             safe_cfg['type'] = 'disabled'
         if 'auto_upload' not in safe_cfg:
             safe_cfg['auto_upload'] = safe_cfg['type'] in ('folder', 'rclone')
-        return dict(cloud_runtime, config=safe_cfg, active_provider=detect_active_cloud_provider(safe_cfg, private_root=wb.root.parent), last_result=last_result, progress=progress, quick_connect=quick_connect.snapshot())
+        active_prov = detect_active_cloud_provider(safe_cfg, private_root=wb.root.parent)
+        ctype = safe_cfg.get('type')
+        remote_folder_name = ''
+        if ctype == 'rclone' and safe_cfg.get('remote'):
+            rem = str(safe_cfg['remote']).strip().rstrip('/')
+            remote_folder_name = rem.split(':', 1)[1].strip('/') if ':' in rem else rem
+        elif ctype == 'folder' and safe_cfg.get('folder'):
+            remote_folder_name = Path(str(safe_cfg['folder'])).name
+        web_urls = {
+            'google_drive': 'https://drive.google.com/drive/my-drive',
+            'onedrive': 'https://onedrive.live.com/',
+            'dropbox': 'https://www.dropbox.com/home',
+            'box': 'https://app.box.com/folder/0',
+        }
+        provider_web_url = web_urls.get(active_prov or '', '')
+        lr_status = str(last_result.get('status') or '')
+        lr_reason = str(last_result.get('reason') or '')
+        health = 'idle'
+        warning_message = ''
+        if cloud_runtime.get('status') == 'running':
+            health = 'running'
+        elif ctype == 'rclone':
+            if cloud_runtime.get('status') == 'failed' or lr_status.endswith('_failed') or 'timeout' in lr_status:
+                health = 'error'
+                if lr_reason == 'google_project_rate_limit':
+                    warning_message = '上次上传触发了 Google 接口短时限流，等 1 分钟后点「立即续传」即可继续（已传文件不会重传）。'
+                elif lr_status == 'unsafe_existing_cloud_mirror':
+                    warning_message = '检测到远端目录存在旧版不兼容索引，已安全停止上传以保护你的文件。'
+                else:
+                    warning_message = '上次云盘上传未完成（请检查网络或代理是否能访问云盘），点击「立即续传」即可增量补齐。'
+            elif lr_status in ('local_folder_exported_remote_unverified', 'uploading'):
+                health = 'warning'
+                warning_message = '上次同步在上传云端前被中断（仅整理到本地，尚未传到云端），点击「立即续传」即可完成上传。'
+            elif lr_status == 'remote_check_passed':
+                health = 'ok'
+            elif not lr_status:
+                health = 'warning'
+                warning_message = '云盘已连接但尚未完成首次上传，点击「立即同步」把整理好的课程课件传到云端。'
+        elif ctype == 'folder':
+            if cloud_runtime.get('status') == 'failed' or lr_status == 'unsafe_existing_cloud_mirror':
+                health = 'error'
+                warning_message = '上次写入本地云盘目录失败，请确认云盘客户端已运行且文件夹可写。'
+            elif lr_status:
+                health = 'ok'
+        return dict(
+            cloud_runtime,
+            config=safe_cfg,
+            active_provider=active_prov,
+            remote_folder_name=remote_folder_name,
+            readable_folder_hint=(f"{remote_folder_name} / 我的课程" if remote_folder_name else '我的课程'),
+            provider_web_url=provider_web_url,
+            health=health,
+            warning_message=warning_message,
+            last_result=last_result,
+            progress=progress,
+            quick_connect=quick_connect.snapshot(),
+        )
 
     def start_cloud_sync(body):
         if body.get('consent') is not True:

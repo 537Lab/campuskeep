@@ -608,6 +608,96 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
         self.assertGreater(pos_host_wait, pos_host_term)
         self.assertGreater(pos_svc_term, pos_host_wait)
 
+    def test_v61023_cloud_readable_courses_proxy_and_beginner_ui(self):
+        """验证云盘人类可读课程目录、大数据集图片剥离、rclone 代理与 NO_PROXY 回环豁免及零基础前端引导。"""
+        import sqlite3
+        import bridge_runtime
+        import sync as sync_mod
+
+        # 1. bridge_runtime._environment 过滤 socks5 并强制回环绕过代理（保护 OAuth 127.0.0.1:53682）
+        with patch.object(bridge_runtime, "safe_http_proxies", return_value={"https": "http://127.0.0.1:7890"}), \
+             patch.dict(os.environ, {"NO_PROXY": "corp.local"}, clear=False):
+            env = bridge_runtime._environment()
+            self.assertEqual(env.get("HTTPS_PROXY"), "http://127.0.0.1:7890")
+            self.assertIn("127.0.0.1", env.get("NO_PROXY", ""))
+            self.assertIn("localhost", env.get("NO_PROXY", ""))
+            self.assertIn("corp.local", env.get("NO_PROXY", ""))
+
+        # 2. _build_readable_courses 按真实课名 + 官方文件夹整理 PDF，且 >30 张数据集图片剥离到说明文件
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            root = base / "data"
+            mirror = base / "mirror"
+            root.mkdir()
+            mirror.mkdir()
+
+            import hashlib
+            import local_files
+
+            def _obj_row(kind, scope, oid, body_dict):
+                raw = json.dumps(body_dict)
+                return (kind, scope, str(oid), hashlib.sha256(raw.encode("utf-8")).hexdigest(), "active", "2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z", raw)
+
+            pdf_body = {"id": 1, "display_name": "Week1_Slides.pdf", "filename": "Week1_Slides.pdf", "folder_id": 501, "updated_at": "2026-12-01T00:00:00Z", "size": 16}
+            rev_pdf = local_files.version(pdf_body)
+            pdf_rel = f"courses/course_101/files/1/{rev_pdf}/Week1_Slides.pdf"
+            pdf_file = root / pdf_rel
+            pdf_file.parent.mkdir(parents=True)
+            pdf_file.write_bytes(b"%PDF-1.7\nlecture1")
+
+            # 创建 35 张合成数据集图片
+            img_rows = []
+            for i in range(35):
+                fid = 100 + i
+                ibody = {"id": fid, "display_name": f"img_{i}.png", "filename": f"img_{i}.png", "folder_id": 501, "updated_at": "2026-12-01T00:00:00Z", "size": 9}
+                irev = local_files.version(ibody)
+                irel = f"courses/course_101/files/{fid}/{irev}/img_{i}.png"
+                ip = root / irel
+                ip.parent.mkdir(parents=True)
+                ip.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes([i]))
+                img_rows.append((fid, ibody, irev, str(ip), sync_mod.file_digest(ip)))
+
+            db = root / "history.sqlite3"
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE objects(kind TEXT, scope TEXT, id TEXT, hash TEXT, state TEXT, first_seen TEXT, last_seen TEXT, body TEXT)")
+            conn.execute("CREATE TABLE downloads(scope TEXT, id TEXT, version TEXT, path TEXT, hash TEXT, size INTEGER, downloaded_at TEXT)")
+            conn.execute(
+                "INSERT INTO objects VALUES (?,?,?,?,?,?,?,?)",
+                _obj_row("known_courses", "account", "101", {"id": 101, "course_code": "202609BECO011", "name": "BECO011 Economics for Business"}),
+            )
+            conn.execute(
+                "INSERT INTO objects VALUES (?,?,?,?,?,?,?,?)",
+                _obj_row("folders", "course_101", "500", {"id": 500, "name": "course files", "parent_folder_id": None, "context_type": "Course", "context_id": 101}),
+            )
+            conn.execute(
+                "INSERT INTO objects VALUES (?,?,?,?,?,?,?,?)",
+                _obj_row("folders", "course_101", "501", {"id": 501, "name": "Lecture Notes", "parent_folder_id": 500, "context_type": "Course", "context_id": 101}),
+            )
+            conn.execute("INSERT INTO objects VALUES (?,?,?,?,?,?,?,?)", _obj_row("files", "course_101", "1", pdf_body))
+            conn.execute("INSERT INTO downloads VALUES ('course_101','1',?,?,?,16,'2026-12-01T00:00:00Z')", (rev_pdf, str(pdf_file), sync_mod.file_digest(pdf_file)))
+            for fid, ibody, irev, ipath, idig in img_rows:
+                conn.execute("INSERT INTO objects VALUES (?,?,?,?,?,?,?,?)", _obj_row("files", "course_101", fid, ibody))
+                conn.execute("INSERT INTO downloads VALUES ('course_101',?,?,?,?,9,'2026-12-01T00:00:00Z')", (str(fid), irev, ipath, idig))
+            conn.commit()
+            conn.close()
+
+            count = sync_mod._build_readable_courses(root, mirror)
+            self.assertEqual(count, 2)  # 1 份 PDF + 1 份图片数据集说明（35 张图不淹没讲义目录）
+            readable_pdf = mirror / "我的课程" / "BECO011 Economics for Business" / "Lecture Notes" / "Week1_Slides.pdf"
+            self.assertTrue(readable_pdf.is_file())
+            self.assertEqual(readable_pdf.read_bytes(), b"%PDF-1.7\nlecture1")
+            note = mirror / "我的课程" / "BECO011 Economics for Business" / "图片与数据集说明.txt"
+            self.assertTrue(note.is_file())
+            self.assertIn("35", note.read_text(encoding="utf-8"))
+            self.assertTrue((mirror / "点我先看-怎么用这些课件.txt").is_file())
+
+        # 3. 验证前端零基础云盘引导、rclone 授权前说明弹窗与学校邮件转发小贴士均已接入
+        js = (REPO / "src" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function openCloudOAuthPrepModal(", js)
+        self.assertIn("data-confirm-quick-oauth", js)
+        self.assertIn("school-email-tip-section", js)
+        self.assertTrue((REPO / "docs" / "school-email-to-ai.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

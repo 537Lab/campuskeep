@@ -3,10 +3,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from urllib.request import getproxies
 
+from platform_compat import atomic_replace_with_retry, safe_chmod, safe_http_proxies
 from power_state import Deferred, ensure_awake
 import settings
 
@@ -34,10 +36,23 @@ def _environment():
     if cloud.get("encrypted_config"):
         helper = Path(__file__).with_name("rclone_password.py")
         env["RCLONE_PASSWORD_COMMAND"] = '/usr/bin/python3 "' + str(helper) + '"'
-    for scheme, url in getproxies().items():
+    proxies = safe_http_proxies("https://www.googleapis.com") or {}
+    if not proxies:
+        for scheme, url in getproxies().items():
+            if scheme in ("http", "https") and url and not str(url).lower().startswith("socks"):
+                proxies[scheme] = url
+    for scheme, url in proxies.items():
         if scheme in ("http", "https") and url:
             env[scheme + "_proxy"] = url
             env[scheme.upper() + "_PROXY"] = url
+    # 确保本机回环 OAuth 回调（127.0.0.1:53682）永远绕过代理
+    existing_no = [x.strip() for x in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if x.strip()]
+    for host in ("127.0.0.1", "localhost", "::1"):
+        if host not in existing_no:
+            existing_no.append(host)
+    merged_no = ",".join(existing_no)
+    env["NO_PROXY"] = merged_no
+    env["no_proxy"] = merged_no
     return env
 
 
@@ -56,8 +71,8 @@ def _progress(stderr, operation):
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".tmp")
         tmp.write_text(json.dumps({"unix_time": time.time(), "operation": operation, "stats": stats}), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, target)
+        safe_chmod(tmp, 0o600)
+        atomic_replace_with_retry(tmp, target)
 
 
 def run(args, timeout=1800, profile=None):
@@ -67,9 +82,12 @@ def run(args, timeout=1800, profile=None):
     watched = args[0] in ("copy", "check")
     command = [_binary(), *args]
     if watched:
-        command += ["--use-json-log", "--stats", "10s", "--stats-log-level", "NOTICE"]
+        command += ["--use-json-log", "--stats", "3s", "--stats-log-level", "NOTICE"]
     deadline = time.monotonic() + timeout
-    with subprocess.Popen(command, env=_environment(), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+    popen_kwargs = {}
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    with subprocess.Popen(command, env=_environment(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kwargs) as proc:
         while True:
             try:
                 ensure_awake()

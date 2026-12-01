@@ -110,12 +110,15 @@
     automatic_consent_required: '开启自动同步需要你的确认',
     demo_external_capability_disabled: '演示模式不连接外部网络',
     cloud_quick_connect_already_running: '正在等待云盘授权，请先在浏览器完成登录或点取消',
+    cloud_engine_network_failed: '下载云盘传输组件超时或受阻，请检查网络连接（大陆网络访问外网建议先开启代理）后重试',
     cloud_engine_checksum_mismatch: '云盘组件下载校验未通过，请重试',
     cloud_engine_extract_failed: '云盘组件解压失败，请重试',
     cloud_engine_unsupported_platform: '当前系统暂不支持一键下载云盘组件，请手动配置',
-    cloud_oauth_timeout: '等待浏览器登录超时，请重试',
-    cloud_oauth_failed: '云盘账号授权未完成，请重试或检查网络代理',
-    cloud_remote_init_failed: '已授权但创建云盘目录失败，请检查网络连接',
+    cloud_oauth_timeout: '等待浏览器登录超时（5 分钟内未完成授权），请重试',
+    cloud_oauth_port_busy: '本机 53682 授权回调端口正被占用，请关闭其他正在登录的云盘/rclone 窗口后重试',
+    cloud_oauth_network_failed: '无法连接云盘授权服务器：如选择 Google Drive 请确认代理可访问 Google，或改选学校自带的 OneDrive',
+    cloud_oauth_failed: '云盘账号授权未完成，请确认已在浏览器点击「允许」并检查网络或代理后重试',
+    cloud_remote_init_failed: '已授权但创建云盘目录失败，请检查网络连接或代理后重试',
     update_consent_required: '更新软件需要你的确认',
     update_not_available: '当前没有可安装的新版本',
     update_checksum_mismatch: '安装包完整性校验未通过，已中止更新以保护现有软件',
@@ -2360,37 +2363,55 @@
       const qc = cs.quick_connect || {};
       const qcBusy = qc.status === 'installing' || qc.status === 'authorizing' || qc.status === 'verifying';
       const cloudEnabled = cCfg.type === 'folder' || cCfg.type === 'rclone';
-      const activeDesc = cCfg.type === 'rclone'
-        ? (cCfg.remote || '远端云盘')
-        : (cCfg.type === 'folder' ? (cCfg.folder || '') : '');
+      const folderHint = cs.readable_folder_hint || (cs.remote_folder_name ? `${cs.remote_folder_name} / 我的课程` : 'CampusKeep / 我的课程');
+      const webUrl = cs.provider_web_url || '';
       const pStats = cs.progress?.stats;
       const cloudProgText = (cs.status === 'running' && pStats && pStats.totalTransfers > 0)
         ? `上传中 ${pStats.transfers || 0}/${pStats.totalTransfers} (${Math.min(99, Math.round((Number(pStats.transfers || 0) / Number(pStats.totalTransfers)) * 100))}%)`
-        : '';
+        : (cs.status === 'running' ? '正在按课名整理课件并增量上传到云盘…' : '');
+      const cloudHealth = cs.health || (cloudEnabled ? 'ok' : 'idle');
+      const isCloudWarn = cloudEnabled && (cloudHealth === 'warning' || cloudHealth === 'error');
+      const statusPillClass = !cloudEnabled ? '' : (isCloudWarn ? 'is-warn' : 'is-good');
+      const statusPillText = !cloudEnabled ? '仅本地' : (cs.status === 'running' ? '同步中' : (isCloudWarn ? '需续传' : '已同步并校验'));
       if (!S?.demo_semester && cloudDetectedFolders === null && !cloudDetectBusy) {
         setTimeout(() => { loadDetectedCloudFolders(false); }, 0);
       }
       const list = Array.isArray(cloudDetectedFolders) ? cloudDetectedFolders : [];
       const curFolder = cCfg.type === 'folder' ? (cCfg.folder || '') : '';
       const cloudCards = [
-        { id: 'google_drive', name: 'Google Drive', tags: 'ChatGPT · Claude · Gemini · NotebookLM · Grok' },
-        { id: 'onedrive', name: 'OneDrive', tags: 'ChatGPT · Claude · Copilot' },
-        { id: 'dropbox', name: 'Dropbox', tags: 'ChatGPT · Perplexity · Notion' },
-        { id: 'box', name: 'Box', tags: 'ChatGPT · Claude · Perplexity' },
+        { id: 'google_drive', name: 'Google Drive', tags: '推荐 · 适配 NotebookLM / Gemini / ChatGPT / Claude（大陆需代理）' },
+        { id: 'onedrive', name: 'OneDrive', tags: '学校 Microsoft 365 邮箱自带 · 内地通常可直连' },
+        { id: 'dropbox', name: 'Dropbox', tags: '适配 ChatGPT · Perplexity · Notion' },
+        { id: 'box', name: 'Box', tags: '适配 ChatGPT · Claude · Perplexity' },
       ];
       paneHtml = `
         <section class="section-card" id="cloud-section">
           <div class="section-head">
-            <h2>云盘同步</h2>
-            <span class="pill ${cloudEnabled ? 'is-good' : ''}">${cloudEnabled ? '已启用' : '仅本地'}</span>
+            <h2>云盘同步（给手机与外部 AI 读课件）</h2>
+            <span class="pill ${statusPillClass}">${statusPillText}</span>
+          </div>
+
+          <div class="cloud-guide-steps">
+            <div class="cloud-step-pill"><strong>1. 一键授权云盘</strong><span>不用装命令行，浏览器点允许即可</span></div>
+            <div class="cloud-step-pill"><strong>2. 自动整理「我的课程」</strong><span>按课程名归类 PDF/PPT，绝不删旧文件</span></div>
+            <div class="cloud-step-pill"><strong>3. 交给 AI 整门课答疑</strong><span>在 NotebookLM / ChatGPT 中选中即可提问</span></div>
           </div>
 
           ${!S?.demo_semester ? `
             ${cloudEnabled ? `
-              <div class="notice-banner is-plan">
-                <span>${E(activeDesc)}${cloudProgText ? ' · ' + E(cloudProgText) : (cs.last_result?.at ? ' · ' + fmtDate(cs.last_result.at) : '')}</span>
+              <div class="notice-banner ${isCloudWarn ? 'is-warn' : 'is-plan'}">
+                <div class="cloud-banner-copy">
+                  ${isCloudWarn ? `
+                    <strong>${E(cs.warning_message || '上次云盘同步尚未完成，点击「立即续传」即可增量补齐。')}</strong>
+                    <span class="meta">云盘目录：<code>${E(folderHint)}</code>${cs.last_result?.at ? ' · 上次记录 ' + fmtDate(cs.last_result.at) : ''}</span>
+                  ` : `
+                    <strong>${cloudProgText ? E(cloudProgText) : `已同步到云盘：${E(folderHint)}`}</strong>
+                    <span class="meta">${cs.status === 'running' ? `目标目录：${E(folderHint)}` : `在云盘里直接打开「${E(folderHint)}」即可按课名找到全部讲义${cs.last_result?.at ? ' · 最近校验 ' + fmtDate(cs.last_result.at) : ''}`}</span>
+                  `}
+                </div>
                 <div class="row-actions">
-                  <button type="button" id="cloud-sync-run-btn" class="btn btn-xs btn-soft" ${cs.status === 'running' ? 'disabled' : ''}>${cs.status === 'running' ? '同步中…' : '立即同步'}</button>
+                  ${webUrl ? `<a class="btn btn-xs btn-soft" href="${E(webUrl)}" target="_blank" rel="noopener noreferrer">打开云盘 ↗</a>` : ''}
+                  <button type="button" id="cloud-sync-run-btn" class="btn btn-xs ${isCloudWarn ? 'btn-primary' : 'btn-soft'}" ${cs.status === 'running' ? 'disabled' : ''}>${cs.status === 'running' ? '同步中…' : (isCloudWarn ? '立即续传' : '立即同步')}</button>
                   <button type="button" class="btn btn-xs btn-soft" id="cloud-disable-btn" ${cloudSaveBusy ? 'disabled' : ''}>关闭</button>
                 </div>
               </div>
@@ -2424,9 +2445,9 @@
 
             ${qcBusy || qc.status === 'failed' || qc.status === 'success' ? `
               <div class="notice-banner${qc.status === 'failed' ? ' is-warn' : ' is-plan'}">
-                <span>${E(qc.message || '')}</span>
+                <span>${E(qc.status === 'failed' ? humanError({ message: qc.message }) : (qc.message || ''))}</span>
                 <div class="row-actions">
-                  ${qc.auth_url ? `<button type="button" class="btn btn-xs btn-soft" data-copy-auth-url="${E(qc.auth_url)}">复制链接</button>` : ''}
+                  ${qc.auth_url ? `<button type="button" class="btn btn-xs btn-soft" data-copy-auth-url="${E(qc.auth_url)}">复制授权链接</button>` : ''}
                   ${qcBusy ? '<button type="button" class="btn btn-xs btn-soft" id="cloud-quick-cancel-btn">取消</button>' : ''}
                 </div>
               </div>
@@ -2435,7 +2456,7 @@
             ${list.length ? `
               <div class="settings-stack">
                 <div class="section-head">
-                  <span class="meta">本机桌面云盘</span>
+                  <span class="meta">或直接同步到本机已安装的云盘桌面客户端</span>
                   <button type="button" class="btn btn-xs btn-ghost" id="cloud-rescan-btn" ${cloudDetectBusy ? 'disabled' : ''}>${cloudDetectBusy ? '扫描中…' : '重新扫描'}</button>
                 </div>
                 <div class="chip-strip">
@@ -2449,7 +2470,7 @@
           ` : ''}
 
           <details class="settings-stack">
-            <summary class="meta">高级云盘配置</summary>
+            <summary class="meta">高级云盘配置（普通用户无需修改）</summary>
             <form id="cloud-settings-form" class="settings-stack">
               <div class="form-grid-2">
                 <div class="field-group">
@@ -2488,21 +2509,61 @@
 
         <section class="section-card" id="ai-connectors-section">
           <div class="section-head">
-            <h2>外部 AI 连接器</h2>
+            <h2>如何让外部 AI 通读整门课讲义（零基础 3 步）</h2>
           </div>
-          <div class="connector-grid">
-            <a class="connector-tile" href="https://chatgpt.com/settings/plugins-settings" target="_blank" rel="noopener noreferrer"><strong>ChatGPT</strong><span>↗</span></a>
-            <a class="connector-tile" href="https://claude.ai/settings/connectors" target="_blank" rel="noopener noreferrer"><strong>Claude</strong><span>↗</span></a>
-            <a class="connector-tile" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer"><strong>Gemini</strong><span>↗</span></a>
-            <a class="connector-tile" href="https://notebooklm.google.com/" target="_blank" rel="noopener noreferrer"><strong>NotebookLM</strong><span>↗</span></a>
-            <a class="connector-tile" href="https://www.perplexity.ai/settings/connectors" target="_blank" rel="noopener noreferrer"><strong>Perplexity</strong><span>↗</span></a>
-            <a class="connector-tile" href="https://grok.com/" target="_blank" rel="noopener noreferrer"><strong>Grok</strong><span>↗</span></a>
-            <a class="connector-tile" href="https://www.notion.so/" target="_blank" rel="noopener noreferrer"><strong>Notion AI</strong><span>↗</span></a>
+          <p class="meta">完成上方云盘同步后，所有 PDF 讲义和 PPT 都已按课名放在 <code>${E(folderHint)}</code>。按下面任选一个 AI 照做即可：</p>
+          <div class="ai-howto-grid">
+            <a class="ai-howto-card" href="https://notebooklm.google.com/" target="_blank" rel="noopener noreferrer">
+              <div class="ai-howto-head"><strong>NotebookLM</strong><span class="pill is-good">新手最推荐 · 免费</span></div>
+              <span>打开网页 → 点「新建笔记本」→ 选「Google 云端硬盘」→ 进入「我的课程」勾选要复习的 PDF，就能自动生成复习提纲与播客。</span>
+            </a>
+            <a class="ai-howto-card" href="https://chatgpt.com/settings/plugins-settings" target="_blank" rel="noopener noreferrer">
+              <div class="ai-howto-head"><strong>ChatGPT</strong><span>↗</span></div>
+              <span>在设置里打开 Google Drive 或 OneDrive 连接 → 回到对话点「+」选中「我的课程」里的课件，再粘贴下方开场提示词。</span>
+            </a>
+            <a class="ai-howto-card" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer">
+              <div class="ai-howto-head"><strong>Gemini</strong><span>↗</span></div>
+              <span>开启 Google Workspace 扩展 → 直接在对话里让它读取你 Google Drive 中「${E(folderHint)}」对应课程的讲义。</span>
+            </a>
+            <a class="ai-howto-card" href="https://claude.ai/settings/connectors" target="_blank" rel="noopener noreferrer">
+              <div class="ai-howto-head"><strong>Claude</strong><span>↗</span></div>
+              <span>在连接器里绑定 Google Drive → 在项目或对话中直接添加「我的课程」文件夹里的 PDF 讲义与作业说明。</span>
+            </a>
           </div>
           <div class="row-actions">
-            <button type="button" class="btn btn-sm btn-soft" id="open-courses-folder-for-ai-btn">本地课程目录</button>
-            <button type="button" class="btn btn-sm btn-soft" id="copy-ai-study-prompt-btn">复制开场提示词</button>
+            <button type="button" class="btn btn-sm btn-primary" id="copy-ai-study-prompt-btn">一键复制「读整门课」提示词</button>
+            <button type="button" class="btn btn-sm btn-soft" id="open-courses-folder-for-ai-btn">打开本地课程目录</button>
+            <a class="btn btn-sm btn-ghost" href="https://www.perplexity.ai/settings/connectors" target="_blank" rel="noopener noreferrer">Perplexity ↗</a>
+            <a class="btn btn-sm btn-ghost" href="https://grok.com/" target="_blank" rel="noopener noreferrer">Grok ↗</a>
+            <a class="btn btn-sm btn-ghost" href="https://www.notion.so/" target="_blank" rel="noopener noreferrer">Notion AI ↗</a>
           </div>
+        </section>
+
+        <section class="section-card" id="school-email-tip-section">
+          <details class="settings-stack">
+            <summary class="section-head" style="cursor:pointer;">
+              <h2>进阶小贴士：想让 AI 同时读教授邮件与教务通知？</h2>
+              <span class="pill">3 步免密码</span>
+            </summary>
+            <p class="meta">不同高校的邮箱安全策略（SSO / 二次验证）各异，为保护你的校园账号安全，CampusKeep 不索取你的学校邮箱密码。只需 3 步把学校邮箱自动转发到个人 Gmail，就能让 AI 同时读取讲义 + 教授邮件：</p>
+            <div class="cloud-guide-steps">
+              <div class="cloud-step-pill">
+                <strong>1. 学校邮箱开启自动转发</strong>
+                <span>打开学校 Outlook 网页版 → 设置 → 邮件 → 转发 → 填入个人 Gmail，并勾选「保留副本」。</span>
+              </div>
+              <div class="cloud-step-pill">
+                <strong>2. 在 Gmail 自动打标签（可选）</strong>
+                <span>建一条按收件人（学校邮箱）的过滤器，自动贴上 <code>学校邮件</code> 标签，避免和私人邮件混在一起。</span>
+              </div>
+              <div class="cloud-step-pill">
+                <strong>3. 在 AI 中开启 Gmail 连接</strong>
+                <span>在 Gemini（Google Workspace）、ChatGPT 或 Claude 连接器里绑定个人 Gmail，即可与「我的课程」讲义一起问答。</span>
+              </div>
+            </div>
+            <div class="row-actions">
+              <a class="btn btn-xs btn-soft" href="https://github.com/537Lab/campuskeep/blob/main/docs/school-email-to-ai.md" target="_blank" rel="noopener noreferrer">查看完整图文小贴士 ↗</a>
+            </div>
+          </details>
         </section>
       `;
     } else if (tab === 'ai') {
@@ -3974,6 +4035,37 @@
     showModalHtml('同步中心', `<div id="sync-modal-body" class="settings-stack">${syncModalBodyHtml()}</div>`);
   }
 
+  function openCloudOAuthPrepModal(provider) {
+    const names = {
+      google_drive: 'Google Drive',
+      onedrive: 'OneDrive',
+      dropbox: 'Dropbox',
+      box: 'Box',
+    };
+    const label = names[provider] || provider;
+    const isGoogle = provider === 'google_drive';
+    showModalHtml(`连接 ${label}（授权前 10 秒说明）`, `
+      <div class="settings-stack">
+        <div class="notice-banner is-plan">
+          <span><strong>看到「rclone」请放心点击允许：</strong>浏览器接下来会打开 ${E(label)} 官方登录页，授权页里显示的应用名是运行在你自己电脑上的开源同步组件 <code>rclone</code>（不经过任何第三方服务器），只用来读写专属 <code>CampusKeep</code> 文件夹，看不到你的其他私人文件。</span>
+        </div>
+        ${isGoogle ? `
+          <div class="notice-banner is-warn">
+            <span><strong>网络小贴士：</strong>如果你当前在大陆校园网或普通 Wi-Fi 下，请先开启可访问 Google 的网络代理再继续；如果你的学校提供 Microsoft 365 邮箱，也可以直接返回改选 <strong>OneDrive</strong>（内地通常可直连）。</span>
+          </div>
+        ` : ''}
+        <div class="storage-path-box">
+          <span class="storage-path-label">授权完成后去哪找课件？</span>
+          <span class="meta">打开你的 ${E(label)} 网页或 App，进入 <code>CampusKeep / 我的课程</code> 文件夹，所有讲义 PDF 和 PPT 都会按课名整齐排好，绝不删除你原有文件。</span>
+        </div>
+        <div class="row-actions">
+          <button type="button" class="btn btn-primary" data-confirm-quick-oauth="${E(provider)}">明白，打开浏览器授权</button>
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+        </div>
+      </div>
+    `);
+  }
+
   function openStorageLocationModal() {
     const st = S?.storage || {};
     const curDir = st.current_dir || '';
@@ -5070,12 +5162,23 @@
 
     const quickOauthBtn = el.closest('[data-quick-oauth]');
     if (quickOauthBtn) {
-      const provider = quickOauthBtn.dataset.quickOauth;
+      openCloudOAuthPrepModal(quickOauthBtn.dataset.quickOauth);
+      return;
+    }
+
+    const confirmOauthBtn = el.closest('[data-confirm-quick-oauth]');
+    if (confirmOauthBtn) {
+      const provider = confirmOauthBtn.dataset.confirmQuickOauth;
+      confirmOauthBtn.disabled = true;
+      confirmOauthBtn.textContent = '正在准备授权…';
       try {
         await api({ action: 'cloud_quick_connect_start', provider, consent: true });
+        closeModal();
         await refresh();
         toast('正在准备浏览器授权登录，请留意弹出的登录页…');
       } catch (err) {
+        confirmOauthBtn.disabled = false;
+        confirmOauthBtn.textContent = '明白，打开浏览器授权';
         toast(humanError(err));
       }
       return;
@@ -5184,14 +5287,12 @@
     }
 
     if (el.closest('#copy-ai-study-prompt-btn')) {
-      const cCfg = S?.cloud_sync?.config || {};
-      const folderHint = cCfg.type === 'rclone' && cCfg.remote
-        ? cCfg.remote.split(':').pop()
-        : 'CampusKeep';
-      const promptText = `请先在我的云盘（或本地目录）中打开 "${folderHint}" 文件夹，先阅读 assistant_shared/GPT_START_HERE.md 与 assistant_shared/FILE_INDEX.md 了解本学期全部课程和文件位置。然后帮我梳理本门课的核心知识脉络、历次作业考点和近期截止任务，回答时请标注对应的原始课件文件名与页码。`;
+      const csNow = S?.cloud_sync || {};
+      const folderHint = csNow.readable_folder_hint || 'CampusKeep / 我的课程';
+      const promptText = `请先在我的云盘（或本地目录）中打开 "${folderHint}" 文件夹（如需查看全学期作业与公告索引，也可参考同级 assistant_shared/GPT_START_HERE.md）。然后帮我梳理本门课的核心知识脉络、历次作业考点和近期截止任务，回答时请标注对应的原始课件文件名与页码。`;
       try {
         await navigator.clipboard.writeText(promptText);
-        toast('已复制「读整门课」提示词，直接粘贴给 ChatGPT / Gemini / WorkBuddy 即可');
+        toast('已复制「读整门课」提示词，直接粘贴给 NotebookLM / ChatGPT / Gemini / Claude 即可');
       } catch {
         toast('复制失败，请手动查看使用教程中的提示词');
       }

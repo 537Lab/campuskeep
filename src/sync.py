@@ -729,6 +729,210 @@ def assert_safe_remote_mirror(run,remote):
         if {'study_index.json','study_index.json.txt'} & shared_names:
             raise Failure('unsafe_existing_cloud_mirror')
 
+READABLE_COURSES_DIR = '我的课程'
+_DATASET_ASSET_EXTS = {'.jpg', '.jpeg', '.png', '.npy'}
+
+
+def _safe_human_segment(text, fallback='未命名', max_len=72):
+    """将课程名/文件夹名清洗为跨平台（Windows/macOS/Google Drive）安全的人类可读路径段。"""
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', ' ', str(text or '')).strip().strip('.')
+    cleaned = re.sub(r'\s+', ' ', cleaned)
+    if not cleaned:
+        cleaned = fallback
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(' .')
+    return cleaned or fallback
+
+
+def _human_course_folder_name(course_id, code, name):
+    """生成类似 'CS5187 Vision and Image' 或 'BECO011 - Economics for Business' 的直观课程文件夹名。"""
+    raw_code = str(code or '').strip()
+    raw_name = str(name or '').strip()
+    # 去掉常见学期前缀（如 '2025/26 Semester A - ' 或 CityU 6 位年月前缀 '202609'）
+    raw_name = re.sub(r'^\s*\d{4}(?:[/-]\d{2,4})?\s*(?:Semester|Term|Sem)\s*[A-Za-z0-9]+\s*[-–—:]\s*', '', raw_name, flags=re.IGNORECASE).strip()
+    clean_code = re.sub(r'^20\d{4}(?=[A-Za-z]{2,})', '', raw_code).strip()
+    if clean_code and raw_name:
+        if raw_name.lower().startswith(clean_code.lower()):
+            label = raw_name
+        else:
+            label = f"{clean_code} - {raw_name}"
+    else:
+        label = raw_name or clean_code or raw_code or f"course_{course_id}"
+    return _safe_human_segment(label, fallback=f"course_{course_id}", max_len=76)
+
+
+def _link_or_copy_file(src, dst):
+    """优先同卷硬链接以节省本地暂存空间，跨盘或文件系统不支持时回退复制。"""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        try:
+            st_s, st_d = src.stat(), dst.stat()
+            if st_s.st_ino == st_d.st_ino and st_s.st_dev == st_d.st_dev:
+                return
+            if st_s.st_size == st_d.st_size and file_digest(src) == file_digest(dst):
+                return
+        except OSError:
+            pass
+    tmp = dst.with_name(dst.name + '.uploading')
+    try:
+        if tmp.exists():
+            tmp.unlink()
+    except OSError:
+        pass
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _build_readable_courses(root, mirror):
+    """在云盘镜像下构建面向普通学生的『我的课程/<课名>/<官方子目录>/<文件名>』直观可读目录。"""
+    readable_root = mirror / READABLE_COURSES_DIR
+    course_labels = {}
+    folder_paths = {}  # (scope, folder_id) -> list[str]
+    planned = []  # list of (scope, rel_parts, src_path)
+
+    hist_db = root / 'history.sqlite3'
+    if hist_db.is_file():
+        try:
+            from local_files import Catalog
+            from urllib.parse import quote as _url_quote
+            import sqlite3 as _sq
+            # 读取每门课完整 code + name
+            with _sq.connect('file:' + _url_quote(str(hist_db)) + '?mode=ro', uri=True) as conn:
+                for raw_id, raw_body in conn.execute("select id, body from objects where kind='known_courses' and scope='account'"):
+                    try:
+                        b = json.loads(raw_body)
+                    except Exception:
+                        continue
+                    cid = str(b.get('id') or raw_id)
+                    course_labels[f'course_{cid}'] = _human_course_folder_name(cid, b.get('course_code'), b.get('name'))
+            cat = Catalog(root, 'https://canvas.example.invalid')
+            folders_by_key = {f['key']: f for f in cat.folders}
+
+            def _resolve_folder_segments(fkey):
+                segs = []
+                seen = set()
+                cur = folders_by_key.get(fkey)
+                while cur and cur.get('key') not in seen:
+                    seen.add(cur['key'])
+                    if cur.get('status') == 'UNKNOWN':
+                        break
+                    nm = str(cur.get('name') or '').strip()
+                    low = nm.lower()
+                    if nm and low not in ('course files', 'unfiled', 'root'):
+                        segs.append(_safe_human_segment(nm, max_len=56))
+                    cur = folders_by_key.get(cur.get('parent_key'))
+                segs.reverse()
+                return segs[:4]
+
+            for entry in cat.entries:
+                if entry.get('status') != 'AVAILABLE':
+                    continue
+                binding = cat.bindings.get(entry['key'])
+                if not binding:
+                    continue
+                rel_local = binding.get('path') or binding.get('local_path')
+                if not rel_local:
+                    continue
+                p_local = Path(rel_local)
+                src_path = p_local if p_local.is_absolute() else (root / p_local)
+                if src_path.is_symlink() or not src_path.is_file():
+                    continue
+                scope = entry.get('scope') or 'other'
+                if not scope.startswith('course_'):
+                    continue
+                course_dir = course_labels.get(scope) or _safe_human_segment(entry.get('course') or scope, max_len=76)
+                sub_segs = _resolve_folder_segments(entry.get('folder_key'))
+                fname = _safe_human_segment(entry.get('name') or entry.get('filename') or src_path.name, fallback=src_path.name, max_len=110)
+                if not Path(fname).suffix and src_path.suffix:
+                    fname += src_path.suffix
+                planned.append((scope, [course_dir, *sub_segs, fname], src_path))
+        except Exception:
+            planned = []
+
+    if not planned:
+        # 兜底：无 history.sqlite3 时直接从 root/courses/ 构建简洁可读视图
+        courses_dir = root / 'courses'
+        if courses_dir.is_dir():
+            for p in sorted(courses_dir.rglob('*')):
+                if p.is_symlink() or not p.is_file() or p.name.endswith('.part'):
+                    continue
+                rel = p.relative_to(root)
+                if forbidden_cloud_path(rel) or len(rel.parts) < 2:
+                    continue
+                scope = rel.parts[1]
+                if not scope.startswith('course_'):
+                    continue
+                course_dir = course_labels.get(scope) or _safe_human_segment(scope, max_len=76)
+                fname = _safe_human_segment(p.name, fallback=p.name, max_len=110)
+                planned.append((scope, [course_dir, fname], p))
+
+    if not planned:
+        return 0
+
+    # 统计每门课的数据集类图片/npy 数量：若单门课超过 30 份，避免把几千张数据集图淹没讲义目录
+    asset_counts = {}
+    for scope, _parts, src_path in planned:
+        if src_path.suffix.lower() in _DATASET_ASSET_EXTS:
+            asset_counts[scope] = asset_counts.get(scope, 0) + 1
+
+    readable_root.mkdir(parents=True, exist_ok=True)
+    written_paths = set()
+    used_lower = set()
+    skipped_dataset_courses = {}
+
+    for scope, parts, src_path in planned:
+        if src_path.suffix.lower() in _DATASET_ASSET_EXTS and asset_counts.get(scope, 0) > 30:
+            skipped_dataset_courses[parts[0]] = asset_counts[scope]
+            continue
+        base_dir = readable_root.joinpath(*parts[:-1])
+        stem = Path(parts[-1]).stem
+        suf = Path(parts[-1]).suffix
+        candidate_name = parts[-1]
+        seq = 2
+        while str((base_dir / candidate_name)).lower() in used_lower:
+            candidate_name = f"{stem} ({seq}){suf}"
+            seq += 1
+        dst = base_dir / candidate_name
+        used_lower.add(str(dst).lower())
+        _link_or_copy_file(src_path, dst)
+        written_paths.add(dst.resolve())
+
+    for course_dir, cnt in skipped_dataset_courses.items():
+        note_path = readable_root / course_dir / '图片与数据集说明.txt'
+        atomic(
+            note_path,
+            f"本课程包含 {cnt} 份图片 / NumPy 数据集文件（.jpg/.png/.npy）。\n"
+            "为了不让大量零碎图片淹没你的 PDF 讲义和 PPT，并加快云盘同步速度，\n"
+            "这些数据集原件已统一保存在云盘根目录的 assets/ 文件夹下。\n"
+        )
+        written_paths.add(note_path.resolve())
+
+    # 清理本地暂存中已不再属于最新版本的旧文件，保持我的课程/干净整洁（远端 rclone copy 绝不删文件）
+    for existing in list(readable_root.rglob('*')):
+        if existing.is_file() and existing.resolve() not in written_paths:
+            try:
+                existing.unlink()
+            except OSError:
+                pass
+
+    atomic(
+        mirror / '点我先看-怎么用这些课件.txt',
+        "欢迎使用 CampusKeep 云盘课件库！\n\n"
+        "1. 找课件请直接打开「我的课程」文件夹：\n"
+        "   所有讲义 PDF、PPT、作业说明都已按课程名和章节目录整理好，且只保留最新版本。\n\n"
+        "2. 怎么让 AI 帮你通读整门课讲义？\n"
+        "   - NotebookLM（免费推荐）：打开 notebooklm.google.com -> 新建笔记本 -> 点「Google 云端硬盘」-> 进入本文件夹下的「我的课程」勾选要复习的 PDF。\n"
+        "   - ChatGPT / Gemini / Claude：在设置里连接 Google Drive 或 OneDrive 后，直接告诉 AI「请读取我云盘里 CampusKeep / 我的课程 中某某课的讲义」。\n\n"
+        "3. 其他文件夹说明（平时不用管）：\n"
+        "   - courses/ 与 assets/：系统用来保留历史版本与大批量数据集原件的备份目录。\n"
+        "   - assistant_shared/：供外部 AI 检索课程公告与作业要求的纯文本索引。\n"
+    )
+    return len(written_paths)
+
+
 class FolderAdapter:
     """Replaceable bridge; local folder publication is never remote-read verification."""
     def __init__(self,cfg): self.cfg=cfg
@@ -788,6 +992,7 @@ class FolderAdapter:
             if q.exists() and file_digest(q)==file_digest(p): continue
             tmp=q.with_name(q.name+'.uploading'); shutil.copyfile(p,tmp); os.replace(tmp,q)
         atomic(mirror/'UNSUPPORTED_FILES.txt','本地保留、未镜像的文件或转换失败：\n'+'\n'.join(omitted))
+        _build_readable_courses(root, mirror)
         if self.cfg.get('flatten_assets'):
             atomic(mirror/'FILE_LAYOUT.txt','Authoritative image and NumPy copies: assets/course_ID/FILEID_VERSIONHASH_ORIGINALNAME.\nAll other course files retain courses/course_ID/files/FILEID/VERSIONHASH/ORIGINALNAME.\nFull IDs and version hashes are preserved. Older nested image/array copies may remain in Drive; use assets for these formats. Local originals and history are permanent.\nRead STATUS and assistant_shared course pages for visibility and latest observation times.\n')
         atomic(mirror/'BRIDGE_STATUS.txt','本地镜像已更新 UTC: '+now()+'\n这仅表示本地导出完成；远端传输验证请查看 CLOUD_RESULT.json。\n')
@@ -823,14 +1028,20 @@ class RcloneAdapter:
         stage=root/'cloud_export_v2'; stage.mkdir(exist_ok=True)
         FolderAdapter({'folder':str(stage),'mirror_all_files':True,'flatten_assets':True}).publish(root)
         source=stage/MIRROR_NAME
-        # 若远端目标子目录（如首次一键连接后的 CampusKeep）尚不存在，先幂等创建，避免 lsf 安全探测误报失败
-        if ':' in remote and remote.split(':', 1)[1].strip('/'):
-            try: run(['mkdir', remote], timeout=60)
-            except (OSError, subprocess.TimeoutExpired): pass
-        try: assert_safe_remote_mirror(run,remote)
+        try:
+            assert_safe_remote_mirror(run, remote)
         except Failure as error:
-            atomic(root/'CLOUD_RESULT.json',packed({'at':now(),'status':str(error)}))
-            raise
+            # 仅当远端目录尚未创建导致探测失败时，尝试幂等 mkdir 后复查一次（不干扰已存在目录的只读探测）
+            if str(error) == 'cloud_remote_safety_check_failed' and ':' in remote and remote.split(':', 1)[1].strip('/'):
+                try:
+                    run(['mkdir', remote], timeout=60)
+                    assert_safe_remote_mirror(run, remote)
+                except Failure as retry_err:
+                    atomic(root/'CLOUD_RESULT.json', packed({'at': now(), 'status': str(retry_err)}))
+                    raise
+            else:
+                atomic(root/'CLOUD_RESULT.json', packed({'at': now(), 'status': str(error)}))
+                raise
         atomic(root/'CLOUD_RESULT.json',packed({'at':now(),'status':'uploading','remote':remote}))
         for operation in ['copy','check']:
             options=['--fast-list','--tpslimit','20','--transfers','16','--checkers','16','--retries','2','--low-level-retries','3','--contimeout','20s','--timeout','90s']

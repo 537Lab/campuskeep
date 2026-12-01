@@ -2401,6 +2401,75 @@ html[data-theme="dark"] .wizard-step-pill.is-active {
   color: var(--ck-muted);
   word-break: break-all;
 }
+.cloud-guide-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.cloud-step-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-subtle-bg);
+}
+.cloud-step-pill strong {
+  font-size: 12.5px;
+  color: var(--ck-ink);
+}
+.cloud-step-pill span {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ck-muted);
+}
+.cloud-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.ai-howto-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.ai-howto-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--ck-line);
+  background: var(--ck-subtle-bg);
+  color: var(--ck-ink);
+  text-decoration: none;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.ai-howto-card:hover {
+  border-color: var(--ck-line-strong);
+  background: var(--ck-subtle-hover);
+}
+.ai-howto-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ai-howto-head strong {
+  font-size: 13.5px;
+}
+.ai-howto-card > span {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ck-muted);
+}
+@media (max-width: 640px) {
+  .cloud-guide-steps { grid-template-columns: 1fr; }
+  .ai-howto-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 640px) {
   .wizard-shell { padding: 18px; }
   .wizard-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }

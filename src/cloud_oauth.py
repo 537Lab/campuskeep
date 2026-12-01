@@ -130,15 +130,18 @@ def ensure_rclone_binary(private_dir, on_progress=None):
     digest = hashlib.sha256()
     try:
         from platform_compat import safe_proxy_handler
-        req = urllib.request.Request(url, headers={"User-Agent": "CampusKeep-CloudSetup/6.6"})
+        req = urllib.request.Request(url, headers={"User-Agent": "CampusKeep-CloudSetup/6.10"})
         opener = urllib.request.build_opener(safe_proxy_handler(url))
-        with opener.open(req, timeout=90) as resp, open(tmp_zip, "wb") as out:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                out.write(chunk)
+        try:
+            with opener.open(req, timeout=90) as resp, open(tmp_zip, "wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    out.write(chunk)
+        except Exception:
+            raise RuntimeError("cloud_engine_network_failed") from None
         actual_sha = digest.hexdigest().lower()
         if actual_sha != expected_sha.lower():
             raise RuntimeError("cloud_engine_checksum_mismatch")
@@ -170,6 +173,7 @@ class CloudQuickConnect:
     """管理面向小白的一键浏览器 OAuth 登录连接 Google Drive / OneDrive 全流程。"""
 
     def __init__(self, wb, allow_network_ctx, allow_binary_setter, on_connected):
+        import atexit
         self.wb = wb
         self.private_dir = Path(wb.root).parent
         self.allow_network_ctx = allow_network_ctx
@@ -185,6 +189,7 @@ class CloudQuickConnect:
             "started_at": None,
             "finished_at": None,
         }
+        atexit.register(self.cancel)
 
     def snapshot(self):
         with self._lock:
@@ -204,9 +209,13 @@ class CloudQuickConnect:
                     auth_url=None,
                     finished_at=int(time.time()),
                 )
-        if proc is not None:
+        if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
             except OSError:
                 pass
         return self.snapshot()
@@ -266,6 +275,9 @@ class CloudQuickConnect:
                 )
 
                 self.allow_binary_setter(str(rclone_bin))
+                popen_kwargs = {}
+                if sys.platform == "win32":
+                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 try:
                     with self.allow_network_ctx():
                         proc = subprocess.Popen(
@@ -274,8 +286,11 @@ class CloudQuickConnect:
                             stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,
                             text=True,
+                            encoding="utf-8",
+                            errors="replace",
                             bufsize=1,
                             env=env,
+                            **popen_kwargs,
                         )
                         if proc.stdin:
                             proc.stdin.close()
@@ -283,27 +298,50 @@ class CloudQuickConnect:
                             self._proc = proc
                         deadline = time.monotonic() + 300
                         captured_lines = []
-                        while True:
-                            line = proc.stdout.readline() if proc.stdout else ""
-                            if line:
-                                captured_lines.append(line.strip())
-                                match = AUTH_URL_RE.search(line)
+
+                        def _drain_stdout():
+                            if not proc.stdout:
+                                return
+                            for raw_line in proc.stdout:
+                                text = raw_line.strip()
+                                if not text:
+                                    continue
+                                captured_lines.append(text)
+                                match = AUTH_URL_RE.search(text)
                                 if match:
                                     self._update(
                                         auth_url=match.group(1),
-                                        message=f"请在弹出的浏览器中登录 {spec['label']} 并点击「允许」（若浏览器未自动弹出，可点下方复制授权链接手动打开）。",
+                                        message=f"请在弹出的浏览器中登录 {spec['label']} 并点击「允许」（授权页显示开源传输组件 rclone，仅访问专属文件夹，若未弹出可点下方复制链接手动打开）。",
                                     )
-                            elif proc.poll() is not None:
+
+                        reader = threading.Thread(target=_drain_stdout, daemon=True)
+                        reader.start()
+                        while proc.poll() is None:
+                            if self.snapshot().get("status") == "cancelled":
+                                try:
+                                    proc.terminate()
+                                except OSError:
+                                    pass
                                 break
                             if time.monotonic() > deadline:
-                                proc.terminate()
+                                try:
+                                    proc.terminate()
+                                except OSError:
+                                    pass
                                 raise RuntimeError("cloud_oauth_timeout")
+                            time.sleep(0.25)
                         rc = proc.wait(timeout=10)
+                        reader.join(timeout=2)
                         with self._lock:
                             self._proc = None
                         if self.snapshot().get("status") == "cancelled":
                             return
                         if rc != 0:
+                            joined = "\n".join(captured_lines).lower()
+                            if "address already in use" in joined or "only one usage of each socket address" in joined:
+                                raise RuntimeError("cloud_oauth_port_busy")
+                            if any(k in joined for k in ("dial tcp", "eof", "timeout", "tls", "connection refused", "no such host")):
+                                raise RuntimeError("cloud_oauth_network_failed")
                             raise RuntimeError("cloud_oauth_failed")
                 finally:
                     with self._lock:
@@ -326,6 +364,7 @@ class CloudQuickConnect:
                         capture_output=True,
                         timeout=60,
                         env=env,
+                        **popen_kwargs,
                     )
                 if mk.returncode != 0:
                     raise RuntimeError("cloud_remote_init_failed")
