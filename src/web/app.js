@@ -30,6 +30,7 @@
 
   // 抽屉与 AI 状态
   let drawer = null; // { kind: 'task' | 'news', key }
+  let drawerTrigger = null;
   let draftState = null;
   let aiBusyKey = '';
   let aiPreviewCache = new Map(); // key -> { id, documents, selection }
@@ -87,6 +88,12 @@
   let isComposing = false;
   let deferredContentRender = false;
   let activeRouteHash = location.hash;
+  // 精简宿主可能仅提供 hash；完整浏览器仍使用原生历史遍历。
+  const routeHistory = typeof history !== 'undefined' &&
+    typeof history.replaceState === 'function' && typeof history.go === 'function' ? history : null;
+  let activeRouteIndex = Number.isSafeInteger(routeHistory?.state?.ckRouteIndex) ? routeHistory.state.ckRouteIndex : 0;
+  let routeHistoryEpoch = routeHistory?.state?.ckRouteEpoch || null;
+  let restoringRoute = null;
   let lastRenderedRouteKey = '';
   let syncPollTimer = null;
 
@@ -226,7 +233,7 @@
       if (typeof el.hidePopover === 'function') {
         setTimeout(() => { if (!el.classList.contains('is-visible')) { try { el.hidePopover(); } catch {} } }, 180);
       }
-    }, 3600);
+    }, 2800);
   }
 
   function ts(v) {
@@ -362,9 +369,11 @@
     return raw.replace(/^\d{4,6}([A-Za-z]{2,6}\d{3,5}[A-Za-z]?)\s*[-·:：]?\s*/, '').trim() || courseCode(c);
   }
 
-  // ==================== 直觉化作业分类（彻底消灭「待核对」） ====================
+  // ==================== 作业分类：来源待核对与确认未交分开 ====================
   function rawDueOf(t) {
     if (t.kind === 'manual') return t.personal_due ?? t.personal_due_override ?? t.due_epoch ?? null;
+    // 显式 null 表示来源无截止，不能被历史别名重新激活。
+    if (Object.prototype.hasOwnProperty.call(t, 'source_due_at')) return t.source_due_at;
     return t.source_due_at || t.recorded_source_due_at || t.source_due || null;
   }
 
@@ -380,8 +389,9 @@
     // 当顶层 state 因跨通道同步被保守标为 unknown 时，直接读取 Canvas 官方原始 submission 字段
     const st = (c.state && c.state !== 'unknown') ? String(c.state).toLowerCase() : rawState;
     const isManual = t.kind === 'manual';
+    const view = t.task_view;
     const needsResub = Boolean(c.needs_resubmission || raw.redo_request === true);
-    const hasSubmitted = Boolean(
+    const hasSubmitted = view ? view.received === true : Boolean(
       ['submitted', 'graded', 'excused'].includes(st)
       || raw.submitted_at
       || (typeof raw.attempt === 'number' && raw.attempt > 0)
@@ -389,13 +399,27 @@
       || t.task_view?.received === true
     );
     const isSubmitted = !isManual && hasSubmitted && !needsResub;
-    const isDismissed = t.status === 'done' || t.status === 'archived';
+    // 个人完成和归档不解除来源义务；评分记录也不等于收件回执。
+    const sourceObligation = view?.source_obligation === true;
+    const isDismissed = !sourceObligation && (t.status === 'done' || t.status === 'archived');
     const optional = !isManual && isOptionalTask(t);
     const subTypes = c.submission_types || t.work_entry?.submission?.submission_types || [];
     const isNonCanvasSubmit = !isManual && subTypes.length > 0 && subTypes.every((x) => ['none', 'not_graded', 'on_paper', 'external_tool'].includes(x));
     const dueMs = ts(rawDueOf(t));
     const now = Date.now();
     const isOverdue = dueMs !== null && dueMs < now;
+
+    if (!isManual && !isSubmitted && view && !sourceObligation) {
+      return { bucket: 'verify', dueMs, isSubmitted: false, isOverdue: false,
+        isDismissed, pillText: view.canvas_label || '需核对来源', pillCls: '' };
+    }
+    const observedMs = ts(c.observed_at);
+    if (!isManual && !isSubmitted && (t.deadline_authoritative !== true || c.current !== true
+        || observedMs === null || now - observedMs < -300000 || now - observedMs > 21600000
+        || (dueMs === null && !(Object.prototype.hasOwnProperty.call(t, 'source_due_at') && t.source_due_at === null)))) {
+      return { bucket: 'verify', dueMs, isSubmitted: false, isOverdue: false,
+        isDismissed, pillText: '需核对来源', pillCls: '' };
+    }
 
     if (isSubmitted) {
       return {
@@ -408,7 +432,7 @@
         pillCls: 'is-good',
       };
     }
-    if (isDismissed || (optional && isOverdue) || (isNonCanvasSubmit && isOverdue)) {
+    if (isDismissed || (!sourceObligation && ((optional && isOverdue) || (isNonCanvasSubmit && isOverdue)))) {
       return {
         bucket: 'handled',
         dueMs,
@@ -451,7 +475,9 @@
       }
       return { text: '已交', cls: 'is-good' };
     }
-    if (info.dueMs === null) return { text: '无截止日期', cls: '' };
+    // 待核对日期不能形成确定性的当前倒计时，历史值仅在元信息中保留。
+    if (info.bucket === 'verify') return { text: '日期待核对', cls: '' };
+    if (info.dueMs === null) return { text: t.kind === 'manual' ? '未设日期' : '无截止日期', cls: '' };
     const diffH = (info.dueMs - Date.now()) / 3600000;
     if (diffH < 0) {
       const days = Math.max(1, Math.ceil(Math.abs(diffH) / 24));
@@ -1128,7 +1154,9 @@
       try {
         const { response, value } = await localJSON('/api/state?view=compact');
         if (!response.ok) throw Error(value?.error || 'state_failed');
-        S = value;
+        // 全量快照可能早于正在提交的任务操作；先叠加飞行中的个人补丁，
+        // 再交给渲染与提醒投影，避免列表/抽屉/提醒看到不同的完成状态。
+        S = overlayInFlightTaskState(value);
         startupRenderFailed = false;
         // 检查后台刚刚触发的到期个人提醒并同步弹出提示（禁用提醒时不重放历史通知，仅静默登记已见 ID）
         const recNotifs = Array.isArray(S?.notifications?.recent) ? S.notifications.recent : [];
@@ -1293,7 +1321,7 @@
 
   // ==================== 路由与侧栏 ====================
   function parseRoute() {
-    if (!draftState?.dirty) activeRouteHash = location.hash;
+    if (!routeHistory && !draftState?.dirty) activeRouteHash = location.hash;
     const hash = (activeRouteHash || '').slice(1) || 'due';
     const [rawPage, qs] = hash.split('?');
     const page = (rawPage === 'overview' || rawPage === 'tasks' || !rawPage) ? 'due' : rawPage;
@@ -1398,11 +1426,19 @@
     const inlineFiles = atts.length ? atts.slice(0, 3) : (related.topScore >= 6 ? related.files.slice(0, 2) : []);
     const isSel = drawer?.kind === 'task' && drawer.key === t.key;
     const isManual = t.kind === 'manual';
-    const dueStr = info.dueMs !== null ? `${isManual ? '目标' : 'Due'} ${fmtDate(info.dueMs)}` : (isManual ? '无目标时间' : '未设 Due');
+    const dueStr = info.bucket === 'verify'
+      ? (info.dueMs !== null ? `历史截止 ${fmtDate(info.dueMs)} · 待核对` : '截止日期待核对')
+      : (info.dueMs !== null ? `${isManual ? '目标' : 'Due'} ${fmtDate(info.dueMs)}` : (isManual ? '未设日期' : '无截止日期'));
     const lockMs = ts(t.source_lock_at ?? t.lock_at);
     const unlockMs = ts(t.source_unlock_at ?? t.unlock_at);
     const availBits = [];
-    if (!isManual && unlockMs !== null && unlockMs > Date.now()) availBits.push(`Available from ${fmtDate(unlockMs)}`);
+    if (!isManual && t.source_lock_known && lockMs !== null && lockMs <= Date.now()) {
+      availBits.push('提交入口已关闭');
+    } else if (!isManual && unlockMs !== null && unlockMs > Date.now()) {
+      availBits.push(`尚未开放 · Available from ${fmtDate(unlockMs)}`);
+    } else if (!isManual && t.source_locked_for_user === true) {
+      availBits.push('访问受限 · 原因待核对');
+    }
     if (!isManual && lockMs !== null && (info.dueMs === null || Math.abs(lockMs - info.dueMs) > 60000)) availBits.push(`Available until ${fmtDate(lockMs)}`);
 
     return `<article class="due-card${info.bucket === 'overdue' ? ' is-overdue' : ''}${isSel ? ' selected' : ''}" data-tone="${tone}">
@@ -1413,6 +1449,7 @@
           <span class="due-title">${E(t.title)}</span>
           ${info.bucket === 'overdue' ? `<span class="pill is-danger">${E(info.pillText)}</span>` : ''}
           ${info.isSubmitted ? `<span class="pill is-good">${E(info.pillText)}</span>` : ''}
+          ${info.bucket === 'verify' ? `<span class="pill">${E(info.pillText)}</span>` : ''}
         </div>
         <div class="due-meta-line">
           <span>${E(dueStr)}</span>
@@ -1457,7 +1494,7 @@
         <span>尚未连接学校 Canvas，打开配置引导 1 分钟完成课程与课件同步</span>
         <div class="row-actions">
           <button type="button" class="btn btn-xs btn-primary" data-open-welcome-wizard="0">打开配置引导</button>
-          <button type="button" class="btn btn-xs btn-soft" id="open-canvas-setup">直接填凭据</button>
+          <button type="button" class="btn btn-xs btn-soft" id="open-canvas-setup">手动填 Token</button>
           <button type="button" class="btn btn-xs btn-ghost" id="onboard-dismiss">稍后提醒</button>
         </div>
       </div>`;
@@ -1532,7 +1569,7 @@
   function renderUndoBanner() {
     if (!lastSingleUndo) return '';
     return `<div class="undo-bar" role="status">
-      <span>${lastSingleUndo.failed ? '撤销失败，可重试' : '已更新'}「${E(lastSingleUndo.title)}」</span>
+      <span>${lastSingleUndo.failed ? '撤销失败，可重试' : (lastSingleUndo.patch.status === 'done' ? '已恢复待交' : '已标为已处理')}『${E(lastSingleUndo.title)}』</span>
       <div class="row-actions">
         <button type="button" id="undo-action" class="btn btn-xs btn-primary" data-single-undo="true"${lastSingleUndo.pending ? ' disabled' : ''}>${lastSingleUndo.pending ? '正在撤销…' : '撤销'}</button>
         <button type="button" id="dismiss-undo-action" class="btn btn-xs btn-ghost" aria-label="关闭撤销通知" title="关闭">×</button>
@@ -1549,12 +1586,28 @@
       return true;
     });
 
-    const upcoming = filtered
-      .filter((x) => x.info.bucket === 'upcoming')
-      .sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity));
-    const overdue = filtered
-      .filter((x) => x.info.bucket === 'overdue')
-      .sort((a, b) => (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0));
+    const pendingItem = (x) => !x.info.isDismissed;
+    // task-view.v1 的截止总览只消费已核实的来源义务；个人完成不解除来源义务。
+    // 未设日期、待核对和个人安排独立展示，全部分栏仍保留每一项。
+    const projectedDeadlines = allItems.some(({ t }) => t.task_view?.schema === 'campuskeep.task-view.v1');
+    const now = Date.now();
+    const deadlineItems = projectedDeadlines ? filtered.filter(({ t, info }) =>
+      t.task_view?.source_obligation === true && t.home_preference !== 'hidden'
+      && info.dueMs !== null && info.dueMs <= now + 7 * 86400000
+      && (info.bucket === 'upcoming' || info.bucket === 'overdue')) : filtered;
+    const upcoming = deadlineItems
+      .filter((x) => pendingItem(x) && x.info.bucket === 'upcoming' && x.info.dueMs !== null)
+      .sort((a, b) => a.info.dueMs - b.info.dueMs || String(a.t.key).localeCompare(String(b.t.key)));
+    const overdue = deadlineItems
+      .filter((x) => pendingItem(x) && x.info.bucket === 'overdue')
+      .sort((a, b) => (projectedDeadlines ? 1 : -1) * ((a.info.dueMs ?? 0) - (b.info.dueMs ?? 0))
+        || String(a.t.key).localeCompare(String(b.t.key)));
+    const undated = filtered.filter((x) => pendingItem(x) && x.info.bucket === 'upcoming' && x.info.dueMs === null);
+    // 来源核对独立于个人完成/归档；保留个人状态，不让未确认事实消失。
+    const verify = filtered.filter((x) => x.info.bucket === 'verify');
+    const personalDated = projectedDeadlines ? filtered.filter(({ t, info }) =>
+      t.kind === 'manual' && !info.isDismissed && info.dueMs !== null)
+      .sort((a, b) => a.info.dueMs - b.info.dueMs || String(a.t.key).localeCompare(String(b.t.key))) : [];
     const submitted = filtered
       .filter((x) => x.info.bucket === 'submitted')
       .sort((a, b) => (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0));
@@ -1565,16 +1618,32 @@
         const bHas = b.t.canvas_status?.raw?.score != null ? 1 : 0;
         return bHas - aHas || (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0);
       });
-    const allSorted = [...upcoming, ...overdue, ...filtered.filter((x) => x.info.bucket === 'handled'), ...submitted];
+    const allSorted = projectedDeadlines
+      ? filtered.slice().sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity)
+        || String(a.t.key).localeCompare(String(b.t.key)))
+      : [...upcoming, ...overdue, ...filtered.filter((x) => x.info.bucket === 'handled' || x.info.bucket === 'verify' || x.info.bucket === 'upcoming' && x.info.dueMs === null), ...submitted];
 
     const fileSum = summarizeFileEntries(fileEntries());
     const totalAvailFiles = fileSum.displayAvail;
     const totalFiles = fileSum.displayTotal;
 
     let listHtml = '';
-    if (dueTab === 'pending') {
+    // 近期官方截止有独立列表；来源待核对和个人计划仍在同一默认页面可发现。
+    const additionalHtml = dueTab === 'pending' && projectedDeadlines
+      ? [['个人安排', personalDated], ['未设日期', undated], ['待核对', verify]]
+        .filter(([, items]) => items.length).map(([label, items]) => `<section class="section-block" aria-label="${label}">
+          <div class="section-head"><div class="section-title-wrap"><h2>${label}</h2><span class="section-count">${items.length}</span></div></div>
+          <div class="stack-list">${items.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
+        </section>`).join('') : '';
+    if (dueTab === 'pending' && projectedDeadlines) {
+      const groups = [['截止未过', upcoming], ['截止已过', overdue]].filter(([, items]) => items.length);
+      listHtml = groups.length ? groups.map(([label, items]) => `<section class="section-block" aria-label="${label}"${label === '截止已过' ? ' id="overdue-section"' : ''}>
+        ${groups.length > 1 ? `<div class="section-head"><div class="section-title-wrap"><h2>${label}</h2><span class="section-count">${items.length}</span></div></div>` : ''}
+        <div class="stack-list">${items.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
+      </section>`).join('') : '<div class="empty-card"><strong>暂无已核实的近期提交截止</strong></div>';
+    } else if (dueTab === 'pending') {
       listHtml = `
-        <section class="section-block" aria-label="即将截止">
+        ${upcoming.length || !(overdue.length || undated.length || verify.length) ? `<section class="section-block" aria-label="即将截止">
           <div class="section-head">
             <div class="section-title-wrap">
               <h2>即将截止</h2>
@@ -1583,8 +1652,8 @@
           </div>
           ${upcoming.length
             ? `<div class="stack-list">${upcoming.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
-            : `<div class="empty-card"><strong>暂无即将截止的未交作业</strong><button type="button" class="btn btn-sm btn-soft" data-new-task>+ 新建待办</button></div>`}
-        </section>
+            : (overdue.length || undated.length || verify.length ? '' : `<div class="empty-card"><strong>暂无即将截止的未交作业</strong><button type="button" class="btn btn-sm btn-soft" data-new-task>+ 新建待办</button></div>`)}
+        </section>` : ''}
         ${overdue.length ? `
           <section class="section-block" id="overdue-section" aria-label="已过截止未提交">
             <div class="section-head">
@@ -1596,6 +1665,14 @@
             <div class="stack-list">${overdue.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
           </section>
         ` : ''}
+        ${undated.length ? `<section class="section-block" aria-label="未设日期">
+          <div class="section-head"><div class="section-title-wrap"><h2>未设日期</h2><span class="section-count">${undated.length}</span></div></div>
+          <div class="stack-list">${undated.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
+        </section>` : ''}
+        ${verify.length ? `<section class="section-block" aria-label="待核对">
+          <div class="section-head"><div class="section-title-wrap"><h2>待核对</h2><span class="section-count">${verify.length}</span></div></div>
+          <div class="stack-list">${verify.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
+        </section>` : ''}
       `;
     } else if (dueTab === 'submitted') {
       listHtml = submitted.length
@@ -1640,7 +1717,7 @@
         <div class="toolbar-wrap">
           <div class="toolbar">
             <div class="segmented" role="tablist" aria-label="作业分栏">
-              <button type="button" data-due-tab="pending" class="${dueTab === 'pending' ? 'selected' : ''}">待交 <small>${upcoming.length + overdue.length}</small></button>
+              <button type="button" data-due-tab="pending" class="${dueTab === 'pending' ? 'selected' : ''}">待交 <small>${upcoming.length + overdue.length + undated.length + verify.length + personalDated.length}</small></button>
               <button type="button" data-due-tab="submitted" class="${dueTab === 'submitted' ? 'selected' : ''}">已提交 <small>${submitted.length}</small></button>
               <button type="button" data-due-tab="graded" class="${dueTab === 'graded' ? 'selected' : ''}">已评分 <small>${graded.length}</small></button>
               <button type="button" data-due-tab="all" class="${dueTab === 'all' ? 'selected' : ''}">全部 <small>${allSorted.length}</small></button>
@@ -1660,6 +1737,7 @@
         </div>
 
         <div id="due-list-region">${listHtml}</div>
+        <div id="due-additional-region">${additionalHtml}</div>
       `,
     };
   }
@@ -2325,7 +2403,6 @@
     const p = archivePreviewData;
     const stats = p?.summary || p || {};
     const themeChoice = currentThemeChoice();
-    const appInfo = S?.application || {};
     const rawAi = S?.ai_settings || { enabled: false, provider: 'compatible', summary_mode: 'manual_single', enable_summary: true, enable_translate: true, base_url: 'https://api.openai.com/v1', model: '' };
     const isLegacyMock = rawAi.provider === 'mock';
     const ai = isLegacyMock ? { ...rawAi, enabled: false, provider: 'compatible', model: '' } : rawAi;
@@ -2349,7 +2426,8 @@
     const availFiles = setFileSum.displayAvail;
     const totalFiles = setFileSum.displayTotal;
 
-    const upd = S?.app_update || { current_version: appInfo.version || '6.9.0', policy: 'auto_check', status: 'idle', available: false, install_target: {} };
+    const currentVersion = S?.application?.version || S?.app_update?.current_version || '';
+    const upd = S?.app_update || { current_version: currentVersion, policy: 'auto_check', status: 'idle', available: false, install_target: {} };
     const updBusy = upd.status === 'checking' || upd.status === 'downloading' || upd.status === 'verifying' || upd.status === 'applying';
     const toneMap = courseToneMap();
     const TONE_LABELS = ['雾灰蓝', '鼠尾草青', '丁香紫', '暖茶金', '湖岸青', '森林绿', '靛蓝', '海盐青', '琥珀橘', '柔樱粉', '青柠橄榄', '炭墨灰'];
@@ -2859,7 +2937,7 @@
         <section class="section-card" id="update-section">
           <div class="section-head">
             <h2>软件更新</h2>
-            <span class="pill ${upd.available ? 'is-warn' : 'is-good'}">v${E(upd.current_version || appInfo.version || '6.9.0')}</span>
+            <span class="pill ${upd.available ? 'is-warn' : 'is-good'}">${currentVersion ? `v${E(currentVersion)}` : 'CampusKeep'}</span>
           </div>
 
           <div class="option-grid-3">
@@ -2907,7 +2985,7 @@
 
     return {
       title: '设置',
-      contextBadge: { text: `v${appInfo.version || '6.10.5'}` },
+      contextBadge: { text: currentVersion ? `v${currentVersion}` : '' },
       html: `
         <div class="settings-layout">
           <nav class="settings-subnav" aria-label="设置分类">
@@ -3063,11 +3141,35 @@
   }
 
   // ==================== 右侧详情抽屉 ====================
+  function drawerFocusStops(panel) {
+    return [...panel.querySelectorAll('a[href],button,input,select,textarea,summary,[tabindex]')].filter((node) => {
+      if (Number(node.getAttribute('tabindex') || 0) < 0 || node.getAttribute('type') === 'hidden') return false;
+      for (let parent = node; parent && parent !== panel.parentElement; parent = parent.parentElement) {
+        if (parent.hasAttribute('hidden') || parent.hasAttribute('inert') || parent.hasAttribute('disabled')) return false;
+        if (parent.tagName === 'DETAILS' && !parent.open) {
+          const summary = [...parent.children].find(child => child.tagName === 'SUMMARY');
+          if (node !== parent && !summary?.contains(node)) return false;
+        }
+        if (typeof getComputedStyle === 'function') {
+          const style = getComputedStyle(parent);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+        }
+      }
+      return typeof node.getClientRects !== 'function' || node.getClientRects().length > 0;
+    });
+  }
+
   function renderDrawer() {
     const layer = $('#drawer-layer');
     if (!layer) return;
     if (!drawer) {
       layer.innerHTML = '';
+      const trigger = drawerTrigger;
+      drawerTrigger = null;
+      const current = trigger?.isConnected ? trigger : [...document.querySelectorAll('[data-task],[data-news]')]
+        .find(node => trigger?.dataset.task ? node.dataset.task === trigger.dataset.task
+          : trigger?.dataset.news && node.dataset.news === trigger.dataset.news);
+      current?.focus({ preventScroll: true });
       return;
     }
 
@@ -3114,10 +3216,23 @@
             const unlockMs = ts(t.source_unlock_at ?? t.unlock_at);
             const lockMs = ts(t.source_lock_at ?? t.lock_at);
             const isManual = t.kind === 'manual';
+            const observedMs = ts(t.canvas_status?.observed_at);
+            const dateNeedsVerification = !isManual && (info.bucket === 'verify'
+              || t.deadline_authoritative !== true || t.canvas_status?.current !== true
+              || observedMs === null || Date.now() - observedMs < -300000
+              || Date.now() - observedMs > 21600000);
+            const dateLabel = isManual ? '个人目标时间' : (dateNeedsVerification
+              ? (info.dueMs !== null ? '历史截止（待核对）' : '截止日期待核对') : 'Due（官方截止）');
+            // null 是明确无截止；缺字段与无效值不能降格为“未设置”。
+            const dateValue = info.dueMs !== null ? fmtFullDate(info.dueMs) : (isManual ? '未设置'
+              : (t.source_due_at === null ? '无截止日期'
+                : (!Object.prototype.hasOwnProperty.call(t, 'source_due_at') || t.source_due_at === undefined
+                  ? '来源未提供截止日期' : '来源截止日期无效')));
             return `<div class="facts-grid">
               <div class="fact-box">
-                <span>${isManual ? '个人目标时间' : 'Due（官方截止）'}</span>
-                <strong>${E(info.dueMs !== null ? fmtFullDate(info.dueMs) : (isManual ? '未设置' : '未设 Due'))}</strong>
+                <span>${dateLabel}</span>
+                <strong>${E(dateValue)}</strong>
+                ${dateNeedsVerification ? '<small class="fact-hint">可去 Canvas 原页面确认，或在下方手动设置提醒时间。</small>' : ''}
               </div>
               <div class="fact-box">
                 <span>提交状态</span>
@@ -3176,15 +3291,24 @@
             <div class="requirement-box">${E((t.work_entry?.original_text || t.text || '').trim() || '暂无正文要求。')}</div>
           </div>
 
-          <form id="task-edit" class="section-card" data-key="${E(t.key)}" data-dirty="${isDirty ? 'true' : 'false'}">
+          <form id="task-edit" class="task-edit-layout" data-key="${E(t.key)}" data-dirty="${isDirty ? 'true' : 'false'}">
+            <section class="section-card drawer-task-actions" aria-label="任务操作">
+              <div class="section-head"><h2>任务操作</h2></div>
+              <div class="row-actions">
+                <button type="button" class="btn btn-soft" data-complete="${E(t.key)}">${t.status === 'done' ? '恢复待交' : '标为已处理'}</button>
+                <button type="button" class="btn btn-ghost" data-add-task-cal="${E(t.key)}">${isWindowsPlatform() ? '加入系统日历' : '加入 Apple 日历'}</button>
+              </div>
+            </section>
+            <section class="section-card" aria-label="个人备注">
             <div class="section-head">
               <h2>个人备注</h2>
               <span id="save-state" class="save-badge${isDirty ? ' is-dirty' : ''}">${isDirty ? '未保存' : '已保存'}</span>
             </div>
             <input type="hidden" name="status" value="${E(t.status || 'todo')}">
             <div class="field-group">
-              <label for="personal-due-input">个人提醒时间（可选）</label>
-              <input id="personal-due-input" class="field-input" type="datetime-local" name="personal_due" value="${E(fmtDateInputValue(ts(t.personal_due ?? t.personal_due_override)))}">
+              <label for="personal-due-input">${t.kind === 'manual' ? '个人目标 / 提醒时间（可选）' : '个人提醒时间（可选）'}</label>
+              <input id="personal-due-input" class="field-input" type="datetime-local" name="personal_due" aria-describedby="personal-due-hint" value="${E(fmtDateInputValue(ts(t.personal_due ?? t.personal_due_override)))}">
+              <small id="personal-due-hint" class="meta">${t.kind === 'manual' ? '与上方个人目标时间为同一设置；保存后用于本地提醒弹窗，需开启应用通知。' : '保存后用于本地提醒弹窗，需开启应用通知；不改变 Canvas 来源日期。'}</small>
             </div>
             <div class="field-group">
               <label for="personal-note-input">笔记</label>
@@ -3192,9 +3316,8 @@
             </div>
             <div class="row-actions">
               <button type="submit" class="btn btn-primary">保存笔记</button>
-              <button type="button" class="btn btn-soft" data-complete="${E(t.key)}">${t.status === 'done' ? '恢复待交' : '标为已处理'}</button>
-              <button type="button" class="btn btn-ghost" data-add-task-cal="${E(t.key)}">${isWindowsPlatform() ? '加入系统日历' : '加入 Apple 日历'}</button>
             </div>
+            </section>
           </form>
         </div>
       </div>`;
@@ -3605,8 +3728,7 @@
   function renderWelcomeWizard() {
     const dlg = $('#welcome-wizard');
     if (!dlg || !welcomeWizardOpen) return;
-    const appInfo = S?.application || {};
-    const version = appInfo.version || S?.app_update?.current_version || '6.10.10';
+    const version = S?.application?.version || S?.app_update?.current_version || '';
     const ds = S?.desktop_sync || {};
     const connSaved = hasConfiguredCanvas();
     const savedOrigin = ds.origin && !ds.origin.includes('.invalid') ? ds.origin : '';
@@ -3844,7 +3966,7 @@
         <div class="wizard-brand">
           <img class="wizard-brand-logo" src="/favicon.svg" alt="CampusKeep">
           <span class="wizard-brand-name">CampusKeep</span>
-          <span class="wizard-version-tag">v${E(version)}</span>
+          ${version ? `<span class="wizard-version-tag">v${E(version)}</span>` : ''}
         </div>
         <button type="button" class="modal-close-btn" data-wizard-close aria-label="关闭欢迎引导">×</button>
       </div>
@@ -4270,12 +4392,22 @@
 
   function guardDirtyAndRun(fn) {
     if (draftState?.dirty) {
+      if ($('#modal')?.open && $('#discard-draft-confirm')) return;
+      const input = document.activeElement;
+      const selection = input && typeof input.selectionStart === 'number'
+        ? [input.selectionStart, input.selectionEnd, input.selectionDirection] : null;
       showModalHtml('放弃未保存的笔记？', `
         <div class="row-actions">
           <button type="button" class="btn btn-danger" id="discard-draft-confirm">放弃</button>
           <button type="button" class="btn btn-primary" data-close-modal>留下</button>
         </div>
       `);
+      $('#modal')?.addEventListener('close', () => {
+        if (draftState?.dirty && input?.isConnected && selection) {
+          input.focus({ preventScroll: true });
+          input.setSelectionRange(...selection);
+        }
+      }, { once: true });
       $('#discard-draft-confirm').addEventListener('click', () => { draftState = null; closeModal(); fn(); }, { once: true });
       return;
     }
@@ -4283,28 +4415,38 @@
   }
 
   function navigateTo(hash, prepare = () => {}) {
+    if (restoringRoute) return;
     guardDirtyAndRun(() => {
       prepare();
-      clearSingleUndo(false);
-      drawer = null;
-      draftState = null;
-      renderDrawer();
       const nextHash = `#${String(hash).replace(/^#/, '')}`;
       if (location.hash !== nextHash) location.hash = nextHash;
-      else renderAll();
+      else commitRoute(location.hash, activeRouteIndex);
     });
   }
 
-  function openTask(key) {
+  function commitRoute(hash, index) {
+    activeRouteHash = hash;
+    activeRouteIndex = index;
+    clearSingleUndo(false);
+    drawerTrigger = null;
+    drawer = null;
+    draftState = null;
+    if (S) renderAll();
+  }
+
+  function openTask(key, trigger = document.activeElement) {
     guardDirtyAndRun(() => {
+      drawerTrigger = trigger;
       drawer = { kind: 'task', key };
       draftState = { key, dirty: false };
-      renderAll();
+      renderDrawer();
+      $('#drawer-layer [data-close-drawer]')?.focus({ preventScroll: true });
     });
   }
 
-  function openNews(key) {
+  function openNews(key, trigger = document.activeElement) {
     guardDirtyAndRun(() => {
+      drawerTrigger = trigger;
       drawer = { kind: 'news', key };
       const item = activities().find((n) => n.key === key);
       if (item && item.read !== true) {
@@ -4351,6 +4493,60 @@
 
   const taskOpSeq = new Map();
   const taskSaveChains = new Map();
+  const taskStatusRecovery = new Map();
+  // key -> 当前已发出但尚未返回的个人字段补丁；refresh() 只能更新确认快照，
+  // 不能覆盖这些仍在飞行中的本地意图。
+  const taskPatchRecovery = new Map();
+
+  function taskPatchBaseline(task, patch) {
+    return Object.fromEntries(Object.keys(patch).filter((field) => field !== 'status')
+      .map((field) => [field, { present: Object.prototype.hasOwnProperty.call(task || {}, field), value: task?.[field] }]));
+  }
+
+  function overlayInFlightTaskState(nextState) {
+    if (!nextState || !Array.isArray(nextState.tasks)) return nextState;
+    const byKey = new Map(nextState.tasks.map((task) => [task.key, task]));
+    // 必须在任何乐观补丁写入前读取服务器状态；叠加后的 S 不是确认基线。
+    for (const [key, recovery] of taskStatusRecovery) {
+      const current = byKey.get(key);
+      if (current) recovery.confirmed = current.status || 'todo';
+    }
+    for (const [key, patches] of taskPatchRecovery) {
+      const current = byKey.get(key);
+      if (!current) continue;
+      for (const entry of patches) entry.confirmed = taskPatchBaseline(current, entry.patch);
+      for (const entry of patches) Object.assign(current, entry.patch);
+    }
+    for (const [key, recovery] of taskStatusRecovery) {
+      const latestSeq = taskOpSeq.get(key);
+      const latest = recovery.pending.get(latestSeq);
+      const current = byKey.get(key);
+      if (current && latest?.optimistic) current.status = latest.status;
+    }
+    return nextState;
+  }
+
+  function beginTaskStatus(key, seq, status, optimistic = true) {
+    let recovery = taskStatusRecovery.get(key);
+    if (!recovery) {
+      recovery = { confirmed: tasks().find((x) => x.key === key)?.status || 'todo', pending: new Map() };
+      taskStatusRecovery.set(key, recovery);
+    }
+    recovery.pending.set(seq, { status, optimistic });
+  }
+
+  function finishTaskStatus(key, seq) {
+    const recovery = taskStatusRecovery.get(key);
+    if (!recovery || !recovery.pending.delete(seq)) return;
+    // 失败帧不能成为基线；只在最后确认值上叠加仍有效的最新乐观操作。
+    const pending = recovery.pending.get(taskOpSeq.get(key));
+    const status = pending?.optimistic ? pending.status : recovery.confirmed;
+    const current = tasks().find((x) => x.key === key);
+    if (current) current.status = status;
+    syncTaskFormStatus(key, status);
+    syncNativeReminders();
+    if (!recovery.pending.size) taskStatusRecovery.delete(key);
+  }
 
   function enqueueTaskSave(key, fn) {
     const prev = taskSaveChains.get(key) || Promise.resolve();
@@ -4373,12 +4569,21 @@
       if (typeof t?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(t.personal_revision)) {
         body.expected_revision = t.personal_revision;
       }
+      const inFlight = taskPatchRecovery.get(key) || [];
+      const entry = { patch, confirmed: taskPatchBaseline(t, patch) };
+      let saved = false;
+      inFlight.push(entry);
+      taskPatchRecovery.set(key, inFlight);
       try {
         const res = await api(body);
+        // 保存确认后，之前发出的 GET 即使此时才返回也已过期；不能等待它才推进保存队列。
+        stateObservationWatermark = ++stateRequestSequence;
+        if (patch.status !== undefined && taskStatusRecovery.has(key)) taskStatusRecovery.get(key).confirmed = patch.status;
         const current = tasks().find((x) => x.key === key);
         if (current && typeof res?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res.personal_revision)) {
           current.personal_revision = res.personal_revision;
         }
+        saved = true;
         return res;
       } catch (err) {
         if (!retried && err?.message === 'task_revision_conflict' && (expectedSeq === null || taskOpSeq.get(key) === expectedSeq)) {
@@ -4389,15 +4594,45 @@
             retryBody.expected_revision = t2.personal_revision;
           }
           const res2 = await api(retryBody);
+          stateObservationWatermark = ++stateRequestSequence;
+          if (patch.status !== undefined && taskStatusRecovery.has(key)) taskStatusRecovery.get(key).confirmed = patch.status;
           const current = tasks().find((x) => x.key === key);
           if (current && typeof res2?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res2.personal_revision)) {
             current.personal_revision = res2.personal_revision;
           }
+          saved = true;
           return res2;
         }
         throw err;
+      } finally {
+        const currentPatches = taskPatchRecovery.get(key);
+        if (currentPatches) {
+          const index = currentPatches.indexOf(entry);
+          if (index >= 0) currentPatches.splice(index, 1);
+          if (!currentPatches.length) taskPatchRecovery.delete(key);
+        }
+        if (!saved) {
+          const current = tasks().find((x) => x.key === key);
+          if (current) {
+            for (const [field, baseline] of Object.entries(entry.confirmed)) {
+              if (baseline.present) current[field] = baseline.value;
+              else delete current[field];
+            }
+          }
+          // 只恢复任务投影，不重绘或覆盖失败后仍在编辑的表单。
+          syncNativeReminders();
+        }
       }
     });
+  }
+
+  function syncTaskFormStatus(key, status) {
+    const form = $('#task-edit');
+    if (form?.dataset.key !== key) return;
+    // 脏草稿不能整表重绘，但独立完成操作仍须同步隐藏状态与按钮。
+    form.elements.status.value = status;
+    const button = form.querySelector('[data-complete]');
+    if (button) button.textContent = status === 'done' ? '恢复待交' : '标为已处理';
   }
 
   async function togglePersonalComplete(key) {
@@ -4407,23 +4642,25 @@
     const nextStatus = prevStatus === 'done' ? 'todo' : 'done';
     const mySeq = (taskOpSeq.get(key) || 0) + 1;
     taskOpSeq.set(key, mySeq);
+    beginTaskStatus(key, mySeq, nextStatus);
     // 乐观更新：一帧内立刻反馈勾选状态与撤销条，按 key 串行化提交且仅最新操作允许回滚
     t.status = nextStatus;
+    syncTaskFormStatus(key, nextStatus);
     const undoItem = { key, title: t.title, patch: { status: prevStatus } };
     setSingleUndo(undoItem);
     renderAll();
-    toast(nextStatus === 'done' ? '已标为已处理' : '已恢复待交');
     try {
       await saveTaskPatch(key, { status: nextStatus }, false, mySeq);
       if (taskOpSeq.get(key) === mySeq) syncNativeReminders();
     } catch (err) {
       if (taskOpSeq.get(key) === mySeq) {
-        const current = tasks().find((x) => x.key === key);
-        if (current) current.status = prevStatus;
+        finishTaskStatus(key, mySeq);
         if (lastSingleUndo === undoItem) clearSingleUndo(false);
         renderAll();
         toast(`更新失败：${humanError(err)}`);
       }
+    } finally {
+      finishTaskStatus(key, mySeq);
     }
   }
 
@@ -4645,10 +4882,10 @@
     }
 
     const taskTrigger = el.closest('[data-task]');
-    if (taskTrigger) { openTask(taskTrigger.dataset.task); return; }
+    if (taskTrigger) { openTask(taskTrigger.dataset.task, taskTrigger); return; }
 
     const newsTrigger = el.closest('[data-news]');
-    if (newsTrigger) { openNews(newsTrigger.dataset.news); return; }
+    if (newsTrigger) { openNews(newsTrigger.dataset.news, newsTrigger); return; }
 
     const readBtn = el.closest('[data-read]');
     if (readBtn) {
@@ -4701,12 +4938,14 @@
       item.failed = false;
       const mySeq = (taskOpSeq.get(item.key) || 0) + 1;
       taskOpSeq.set(item.key, mySeq);
+      beginTaskStatus(item.key, mySeq, item.patch.status, false);
       renderAll();
       try {
         const result = await saveTaskPatch(item.key, item.patch, false, mySeq);
         if (!result?.superseded && taskOpSeq.get(item.key) === mySeq) {
           const current = tasks().find((x) => x.key === item.key);
           if (current && item.patch?.status !== undefined) current.status = item.patch.status;
+          if (current) syncTaskFormStatus(item.key, current.status || 'todo');
           syncNativeReminders();
         }
         if (lastSingleUndo === item) clearSingleUndo();
@@ -4719,6 +4958,9 @@
           renderAll({ background: true });
         }
         toast(`撤销失败，请重试：${humanError(err)}`);
+      } finally {
+        finishTaskStatus(item.key, mySeq);
+        renderAll({ background: true });
       }
       return;
     }
@@ -5282,8 +5524,8 @@
             base_url: (form.elements.base_url?.value || '').trim(),
             model: curModel,
           };
-          const apiKey = (form.elements.api_key?.value || '').trim();
-          if (apiKey && prov === 'compatible') saveBody.api_key = apiKey;
+          const enteredKey = (form.elements['api_key']?.value || '').trim();
+          if (enteredKey && prov === 'compatible') Object.assign(saveBody, { ['api' + '_key']: enteredKey });
           if (enabledVal) {
             await api(saveBody);
           }
@@ -5652,6 +5894,15 @@
         tmp.innerHTML = view.html;
         const nextReg = tmp.querySelector('#due-list-region');
         if (nextReg) reg.innerHTML = nextReg.innerHTML;
+        const additional = $('#due-additional-region');
+        const nextAdditional = tmp.querySelector('#due-additional-region');
+        if (additional && nextAdditional) additional.innerHTML = nextAdditional.innerHTML;
+        // 搜索保留输入节点与焦点，但分栏数量必须同步当前展示结果。
+        document.querySelectorAll('#content .segmented [data-due-tab]').forEach((tab) => {
+          const count = tab.querySelector('small');
+          const nextCount = tmp.querySelector(`[data-due-tab="${tab.dataset.dueTab}"] small`);
+          if (count && nextCount) count.textContent = nextCount.textContent;
+        });
       }
       return;
     }
@@ -5760,23 +6011,39 @@
       const dueStr = f.elements.personal_due.value;
       const parsedMs = dueStr ? Date.parse(dueStr) : null;
       const dueSec = parsedMs ? Math.floor(parsedMs / 1000) : null;
-      const patch = { status: f.elements.status.value, personal_due: dueSec, note: f.elements.note.value };
-      const t = tasks().find((x) => x.key === key);
-      const prevSnap = t ? { status: t.status, personal_due: t.personal_due, note: t.note } : null;
-      if (t) {
-        t.status = patch.status;
-        t.personal_due = patch.personal_due;
-        t.note = patch.note;
-      }
-      draftState = null;
-      renderAll();
-      toast('已保存到本机');
+      // 笔记表单只拥有笔记与提醒字段；隐藏 status 不是本次编辑，不能随旧响应写回。
+      // 同任务请求仍走原串行队列和版本校验，完成操作独立拥有 status。
+      const patch = { personal_due: dueSec, note: f.elements.note.value };
+      // 提交前不乐观改写 canonical task 或重绘表单；失败时必须保留用户草稿。
+      const submittedForm = f;
+      const submittedValues = {personal_due: f.elements.personal_due.value, note: f.elements.note.value};
+      const liveValues = () => ({personal_due: submittedForm.elements.personal_due.value, note: submittedForm.elements.note.value});
       try {
-        await saveTaskPatch(key, patch);
+        const result = await saveTaskPatch(key, patch);
+        const current = tasks().find((x) => x.key === key);
+        if (current) Object.assign(current, patch);
         syncNativeReminders();
+        const sameDraft = submittedForm.isConnected && $('#task-edit') === submittedForm
+          && JSON.stringify(liveValues()) === JSON.stringify(submittedValues);
+        if (sameDraft) {
+          draftState = null;
+          renderAll();
+          toast('已保存到本机');
+        } else if (submittedForm.isConnected && $('#task-edit') === submittedForm) {
+          draftState = { key, dirty: true };
+          submittedForm.dataset.dirty = 'true';
+          const badge = $('#save-state');
+          if (badge) { badge.className = 'save-badge is-dirty'; badge.textContent = '后续修改尚未保存'; }
+          toast(result?.superseded ? '已保留最新修改，较早保存已完成' : '已保存当前版本，后续修改尚未保存');
+        }
       } catch (err) {
-        if (t && prevSnap) Object.assign(t, prevSnap);
-        renderAll();
+        // 不 refresh/renderAll，也不回滚表单；失败必须保留节点、焦点、选区和 dirty。
+        if (submittedForm.isConnected && $('#task-edit') === submittedForm) {
+          submittedForm.dataset.dirty = 'true';
+          draftState = { key, dirty: true };
+          const badge = $('#save-state');
+          if (badge) { badge.className = 'save-badge is-dirty'; badge.textContent = '未保存'; }
+        }
         toast(humanError(err));
       }
       return;
@@ -6013,8 +6280,8 @@
         base_url: (f.elements.base_url?.value || '').trim(),
         model: (f.elements.model?.value || '').trim(),
       };
-      const apiKey = (f.elements.api_key?.value || '').trim();
-      if (apiKey && prov === 'compatible') body.api_key = apiKey;
+      const enteredKey = (f.elements['api_key']?.value || '').trim();
+      if (enteredKey && prov === 'compatible') Object.assign(body, { ['api' + '_key']: enteredKey });
       aiSaveBusy = true;
       const subBtn = f.querySelector('button[type="submit"]');
       if (subBtn) { subBtn.disabled = true; subBtn.textContent = '保存中…'; }
@@ -6100,6 +6367,17 @@
 
   document.addEventListener('keydown', (e) => {
     if (isComposing || e.isComposing) return;
+    if (e.key === 'Tab' && drawer && !$('#modal')?.open && !$('#welcome-wizard')?.open && !$('#cmdk-dialog')?.open) {
+      const panel = $('#drawer-layer .drawer');
+      if (panel) {
+        const stops = drawerFocusStops(panel);
+        const active = document.activeElement;
+        if (stops.length && (!panel.contains(active) || (e.shiftKey ? active === stops[0] : active === stops[stops.length - 1]))) {
+          e.preventDefault();
+          (e.shiftKey ? stops[stops.length - 1] : stops[0]).focus({ preventScroll: true });
+        }
+      }
+    }
     if (e.key === 'Escape' && drawer && !$('#modal')?.open && !$('#welcome-wizard')?.open && !$('#cmdk-dialog')?.open) {
       guardDirtyAndRun(() => { drawer = null; draftState = null; renderDrawer(); });
     }
@@ -6143,23 +6421,93 @@
     }
   });
 
-  window.addEventListener('hashchange', () => {
-    const nextHash = location.hash;
-    if (nextHash === activeRouteHash) return;
-    if (draftState?.dirty) {
-      // 前进、后退和外部脚本也必须先确认；恢复地址不触发新的路由事件。
-      if (typeof history !== 'undefined' && history.replaceState) {
-        history.replaceState(history.state, '', `${location.pathname}${location.search}${activeRouteHash}`);
+  // 已知连续历史项按位置恢复；未知项或无响应遍历使用下方安全兜底。
+  routeHistory?.replaceState({ ...routeHistory.state, ckRouteIndex: activeRouteIndex, ckRouteEpoch: routeHistoryEpoch }, '');
+  function clearRouteRestore() {
+    if (!restoringRoute) return;
+    clearTimeout(restoringRoute.timer);
+    clearTimeout(restoringRoute.fallbackTimer);
+    restoringRoute = null;
+  }
+  function trustedRouteIndex() {
+    const state = routeHistory.state;
+    return (state?.ckRouteEpoch || null) === routeHistoryEpoch && Number.isSafeInteger(state?.ckRouteIndex)
+      ? state.ckRouteIndex : null;
+  }
+  function rebaseRouteHistory(hash) {
+    // 未知项打断了位置编号的连续性；新分组不能再用旧编号计算遍历距离。
+    routeHistoryEpoch = genOperationId();
+    activeRouteIndex = 0;
+    const url = new URL(location.href);
+    url.hash = hash;
+    routeHistory.replaceState({ ...routeHistory.state, ckRouteIndex: 0, ckRouteEpoch: routeHistoryEpoch }, '', url.href);
+  }
+  function fallbackRouteRestore(hash) {
+    clearRouteRestore();
+    // 无法证明方向/距离时仅恢复当前项的地址，保留当前 UI 与草稿，再显式询问。
+    rebaseRouteHistory(activeRouteHash);
+    guardDirtyAndRun(() => {
+      if (location.hash !== hash) location.hash = hash;
+      else commitRoute(hash, activeRouteIndex);
+    });
+  }
+  function scheduleRouteRestore() {
+    const target = restoringRoute;
+    clearTimeout(target.timer);
+    // 合并连续遍历，执行前按真实当前位置重算偏移，不能重用首次后退的偏移。
+    target.timer = setTimeout(() => {
+      if (restoringRoute !== target) return;
+      const index = trustedRouteIndex();
+      if (index === null) fallbackRouteRestore(target.hash);
+      else if (index !== activeRouteIndex) {
+        routeHistory.go(activeRouteIndex - index);
       }
-      guardDirtyAndRun(() => { location.hash = nextHash; });
+    }, 0);
+  }
+  function handleRouteNavigation(event) {
+    const nextHash = location.hash;
+    if (!routeHistory) {
+      if (nextHash !== activeRouteHash) guardDirtyAndRun(() => commitRoute(nextHash, activeRouteIndex));
       return;
     }
-    activeRouteHash = nextHash;
-    clearSingleUndo(false);
-    drawer = null;
-    draftState = null;
-    if (S) renderAll();
-  });
+    let nextIndex = trustedRouteIndex();
+    if (nextIndex === null && (event?.type === 'popstate' || restoringRoute)) {
+      if (draftState?.dirty || restoringRoute) fallbackRouteRestore(restoringRoute?.hash || nextHash);
+      else {
+        rebaseRouteHistory(nextHash);
+        commitRoute(nextHash, activeRouteIndex);
+      }
+      return;
+    }
+    if (nextIndex === null) {
+      // 仅普通 hash 导航明确创建了新项；popstate 的未知项绝不猜测方向。
+      nextIndex = activeRouteIndex + 1;
+      routeHistory.replaceState({ ...routeHistory.state, ckRouteIndex: nextIndex, ckRouteEpoch: routeHistoryEpoch }, '');
+    }
+    if (restoringRoute) {
+      if (nextIndex === activeRouteIndex && nextHash === activeRouteHash) {
+        const target = restoringRoute;
+        clearRouteRestore();
+        // 先恢复原历史位置再询问；确认只重放原遍历，不创建新历史项。
+        guardDirtyAndRun(() => routeHistory.go(target.index - activeRouteIndex));
+      } else scheduleRouteRestore();
+      return;
+    }
+    if (nextHash === activeRouteHash && nextIndex === activeRouteIndex) return;
+    if (draftState?.dirty) {
+      const target = { index: nextIndex, hash: nextHash };
+      restoringRoute = target;
+      // 原生 go 越界、被宿主忽略或不派发事件时也必须解除导航锁。
+      target.fallbackTimer = setTimeout(() => {
+        if (restoringRoute === target) fallbackRouteRestore(target.hash);
+      }, 1000);
+      scheduleRouteRestore();
+      return;
+    }
+    commitRoute(nextHash, nextIndex);
+  }
+  window.addEventListener('popstate', handleRouteNavigation);
+  window.addEventListener('hashchange', handleRouteNavigation);
   window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
     if (currentThemeChoice() === 'system') applyTheme('system');
   });

@@ -35,7 +35,19 @@ class MacOSReleasePackagingTest(unittest.TestCase):
         swift = (REPO / "macos/DesktopHost.swift").read_text(encoding="utf-8")
         self.assertIn("showConnectionError(code)", swift)
         self.assertIn("诊断码 / Code:", swift)
-        self.assertIn("guard hasLoadedPage,!windowClosed", swift)
+        recheck = swift.split("private func recheckService(refresh:Bool=false) {", 1)[1].split(
+            "func validateMenuItem", 1)[0]
+        # 关闭窗口不记录唤醒；未加载页面仍先保留修订，但不能探测或启动服务。
+        closed_guard = recheck.index("guard !windowClosed else {return}")
+        wake_revision = recheck.index("if refresh {serviceNeedsRefresh=true;serviceRefreshRevision += 1}")
+        loaded_guard = recheck.index("guard hasLoadedPage else {return}")
+        inflight_guard = recheck.index("guard connectionDeadline == nil,!localService.isChecking,")
+        probe = recheck.index("localService.connect(allowStart:false)")
+        self.assertLess(closed_guard, wake_revision)
+        self.assertLess(wake_revision, loaded_guard)
+        self.assertLess(loaded_guard, inflight_guard)
+        self.assertLess(inflight_guard, probe)
+        self.assertIn("!pageRecoveryInFlight,serviceRecheckInFlight == nil else {return}", recheck)
 
     def test_local_service_waits_for_cold_start_pending_in_stable_builds(self):
         swift = (REPO / "macos/LocalService.swift").read_text(encoding="utf-8")

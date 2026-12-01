@@ -11,9 +11,48 @@ jobs:
         python-version: ['3.11', '3.12']
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Starfleet R1 frontend gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r1_frontend.py"
+        env:
+          PYTHONPATH: src:tests
+      - name: Starfleet R3 draft VM gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r3_draft_vm.py"
+        env:
+          PYTHONPATH: src:tests
+      - name: Starfleet R4 pending gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r4_pending.py"
+        env:
+          PYTHONPATH: src:tests
+      - name: Starfleet R4 theme VM gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r4_theme_vm.py"
+        env:
+          PYTHONPATH: src:tests
+      - name: Starfleet R5 save VM gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r5_save_vm.py"
+        env:
+          PYTHONPATH: src:tests
+      - name: Starfleet R5 CI contract gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r5_ci_contract.py"
+        env:
+          PYTHONPATH: src:tests
+      - name: Starfleet R6 save order gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r6_save_order.py"
+        env:
+          PYTHONPATH: src:tests
+      - name: Starfleet R6 recovery gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r6_recovery.py"
+        env:
+          PYTHONPATH: src:tests
+      - name: Starfleet R8 startup VM gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r8_startup_vm.py"
+        env:
+          PYTHONPATH: src:tests
       - name: Run unit tests (macOS)
         run: python -m unittest test_windows_compat test_calendar_export test_semester_archive test_demo_semester test_astra_state test_astra_store test_astra_requirements test_backup test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow test_app_updater test_v68_upgrades
         env:
@@ -29,9 +68,48 @@ jobs:
         python-version: ['3.11', '3.12']
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Starfleet R1 frontend gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r1_frontend.py"
+        env:
+          PYTHONPATH: src;tests
+      - name: Starfleet R3 draft VM gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r3_draft_vm.py"
+        env:
+          PYTHONPATH: src;tests
+      - name: Starfleet R4 pending gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r4_pending.py"
+        env:
+          PYTHONPATH: src;tests
+      - name: Starfleet R4 theme VM gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r4_theme_vm.py"
+        env:
+          PYTHONPATH: src;tests
+      - name: Starfleet R5 save VM gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r5_save_vm.py"
+        env:
+          PYTHONPATH: src;tests
+      - name: Starfleet R5 CI contract gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r5_ci_contract.py"
+        env:
+          PYTHONPATH: src;tests
+      - name: Starfleet R6 save order gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r6_save_order.py"
+        env:
+          PYTHONPATH: src;tests
+      - name: Starfleet R6 recovery gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r6_recovery.py"
+        env:
+          PYTHONPATH: src;tests
+      - name: Starfleet R8 startup VM gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r8_startup_vm.py"
+        env:
+          PYTHONPATH: src;tests
       - name: Run cross-platform unit tests (Windows)
         run: python -m unittest test_windows_compat test_calendar_export test_semester_archive test_demo_semester test_astra_state test_astra_store test_astra_requirements test_backup test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow test_app_updater test_v68_upgrades
         env:

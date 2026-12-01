@@ -4,6 +4,9 @@ from datetime import datetime, timedelta, timezone
 import sys
 import astra_fixture as fixture
 
+# 产品投影和前端均可能读取这些来源日期别名，不能继承模板回退值。
+DEADLINE_ALIASES = ('source_due_at', 'recorded_source_due_at', 'source_due', 'due_at', 'due_epoch')
+
 
 def iso(when):
     return datetime.fromtimestamp(when, timezone.utc).isoformat()
@@ -32,6 +35,9 @@ class DeadlineGroupFixture(fixture.AstraFixture):
                         source='https://canvas.invalid/courses/4/assignments/group-' + name,
                         local_files={'entries': []}, work_entry={'original_text': '【合成】按来源要求提交 PDF。'})
             task['canvas_status']['observed_at'] = iso(now - 1200)
+            if 'source_due_at' in changes or 'source_due' in changes:
+                for alias in DEADLINE_ALIASES:
+                    task[alias] = None
             task.update(changes)
             self.base['tasks'].append(task)
             return task

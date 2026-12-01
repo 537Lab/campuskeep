@@ -21,7 +21,16 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private var activeNavigation: WKNavigation?
     private var pendingDestination: String?
     private var navigationFinished = false
+    private var pagePresented = false
     private var serviceNeedsRefresh = false
+    private var serviceRefreshRevision = 0
+    private var pageRecoveryInFlight = false
+    private var serviceRecheckInFlight: Int?
+    private var pageRecoveryToken: UUID?
+    // 只读测试观测；恢复仍由真实生命周期入口驱动。
+    var recoveryStatus: (covered: Bool, needsRefresh: Bool, recovering: Bool) {
+        (statusCover?.isHidden != true, serviceNeedsRefresh, pageRecoveryInFlight)
+    }
     private let launchedAt = ProcessInfo.processInfo.systemUptime
     private var windowClosed = false
     private let injectedNotificationCenter:NotificationCenterAdapter?
@@ -42,13 +51,17 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         statusLabel.stringValue = message
         retryButton.isHidden = !canRetry
         // 发生可重试连接错误时必须显式展示原生错误层，防止已加载页面脚本/DOM 故障时用户看不到重试入口
-        statusCover.isHidden = canRetry ? false : hasLoadedPage
+        // 页面和服务是两个独立状态；任何未验证的过渡状态都必须留在遮罩下。
+        statusCover.isHidden = false
         if hasLoadedPage && canRetry {
             web.evaluateJavaScript("if(typeof serviceRecovery==='function' && document.getElementById('banner')) document.getElementById('banner').innerHTML=serviceRecovery(true)")
         }
     }
     private func finishConnection() {
         connectionDeadline?.cancel(); connectionDeadline = nil
+        pageRecoveryInFlight = false
+        pageRecoveryToken = nil
+        serviceRecheckInFlight = nil
     }
     private func rememberCurrentRoute() {
         // 显式跳转优先；换端口前仍读取旧页面，避免丢失日常导航位置。
@@ -76,7 +89,9 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             guard good else {self.showConnectionError(code);return}
             self.recordPresentation("service_verified")
             if self.hasLoadedPage && self.loadedPort == DesktopProfile.port && self.web.url?.port == DesktopProfile.port {
-                self.finishConnection();self.statusCover.isHidden = true;self.web.evaluateJavaScript("if(typeof refresh==='function')refresh()");return
+                self.rememberCurrentRoute()
+                self.recoverLoadedPage(generation)
+                return
             }
             self.rememberCurrentRoute()
             var comps = URLComponents()
@@ -85,13 +100,87 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             comps.port = DesktopProfile.port
             comps.path = "/"
             comps.fragment = self.route
+            // 换端口保留原始片段编码，避免 %2F 等标识被再次编码或解码。
+            if self.hasLoadedPage, self.pendingDestination == nil, let current=self.web.url,
+               current.scheme == "http",current.host == "127.0.0.1",current.port == self.loadedPort {
+                comps.percentEncodedFragment = URLComponents(url:current,resolvingAgainstBaseURL:false)?.percentEncodedFragment
+            }
             guard let url = comps.url else { self.showConnectionError("invalid_local_url"); return }
-            self.navigationFinished = false; self.hasLoadedPage = false; self.loadedPort = DesktopProfile.port
+            self.navigationFinished = false; self.hasLoadedPage = false; self.pagePresented = false; self.loadedPort = DesktopProfile.port
             self.showStatus("正在打开已保存的课程… / Opening saved courses…", canRetry:false)
             self.activeNavigation = self.web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:10))
         }
     }
+    private func isTrustedPage() -> Bool {
+        guard let url = web?.url else { return false }
+        return url.scheme == "http" && url.host == "127.0.0.1" && url.port == DesktopProfile.port
+    }
+    private func recoverLoadedPage(_ generation: Int) {
+        guard !windowClosed, connectionGeneration == generation, hasLoadedPage, !pageRecoveryInFlight else { return }
+        guard isTrustedPage() else { showConnectionError("page_origin_changed"); return }
+        serviceNeedsRefresh = true
+        let refreshRevision = serviceRefreshRevision
+        pageRecoveryInFlight = true
+        let token = UUID(); pageRecoveryToken = token
+        if connectionDeadline == nil {
+            let deadline = DispatchWorkItem { [weak self] in
+                guard let self=self,self.connectionGeneration == generation,!self.windowClosed,
+                      self.pageRecoveryToken == token else { return }
+                self.showConnectionError("connection_timeout")
+            }
+            connectionDeadline = deadline
+            DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 65 : 45), execute: deadline)
+        }
+        showStatus("正在验证本地页面恢复… / Verifying page recovery…", canRetry:false)
+        // 不重载当前文档，保留 hash、表单节点、未保存输入和输入法状态。
+        // callAsyncJavaScript 会等待 async refresh 的 Promise；脚本无异常不等于页面已就绪。
+        let script = """
+        const fn = typeof window.refresh === 'function' ? window.refresh :
+            (window.CK && typeof window.CK.refresh === 'function' ? window.CK.refresh : null);
+        if (!fn) return 'page_refresh_missing';
+        window.campuskeepPageReady = false;
+        try { await fn(); } catch (error) { return 'page_refresh_failed'; }
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        if (window.campuskeepPageReady !== true || document.readyState !== 'complete') return 'page_not_ready';
+        if(typeof advanceReminderClock==='function')advanceReminderClock();
+        notificationStatusRequested=false;
+        if(typeof requestNotificationStatus==='function')requestNotificationStatus();
+        return 'ready';
+        """
+        web.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
+            guard let self=self,self.connectionGeneration==generation,!self.windowClosed,
+                  self.pageRecoveryToken == token else {return}
+            self.pageRecoveryToken=nil
+            self.pageRecoveryInFlight=false
+            guard self.isTrustedPage() else {self.showConnectionError("page_origin_changed");return}
+            switch result {
+            case .success(let value):
+                guard value as? String == "ready" else {
+                    self.showConnectionError(value as? String ?? "page_not_ready");return
+                }
+                self.finishConnection()
+                // 本次回执只能消费启动恢复时已有的意图；期间的新唤醒合并为下一次复核。
+                if self.serviceRefreshRevision != refreshRevision {
+                    self.recheckService();return
+                }
+                self.serviceNeedsRefresh=false
+                self.statusCover.isHidden=true
+                self.window.contentView?.layoutSubtreeIfNeeded()
+                self.web.needsDisplay=true
+                self.recordPresentation("page_recovered")
+                // 换端口或首次就绪后的补恢复可能是新文档第一次真正展示。
+                if !self.pagePresented {
+                    self.pagePresented=true
+                    self.recordPresentation("page_presented")
+                }
+            case .failure:
+                self.showConnectionError("page_refresh_failed")
+            }
+        }
+    }
     private func showConnectionError(_ code: String = "") {
+        // 新错误使在途回调失效，旧成功不能清除新错误。
+        connectionGeneration += 1
         serviceNeedsRefresh = true
         finishConnection()
         let effectiveCode = code.isEmpty ? localService.diagnostic : code
@@ -218,18 +307,26 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         alert.runModal()
     }
     private func recheckService(refresh:Bool=false) {
+        guard !windowClosed else {return}
+        // 唤醒可能发生在首个页面就绪回执之前；先记下意图，不能让加载门禁吞掉它。
+        if refresh {serviceNeedsRefresh=true;serviceRefreshRevision += 1}
         // 尚未成功打开页面前，绝不用 allowStart:false 覆盖首次启动状态或抹掉诊断码。
-        guard hasLoadedPage,!windowClosed,connectionDeadline == nil,!localService.isChecking else {return}
+        guard hasLoadedPage else {return}
+        guard connectionDeadline == nil,!localService.isChecking,
+              !pageRecoveryInFlight,serviceRecheckInFlight == nil else {return}
+        connectionGeneration += 1; let generation = connectionGeneration
+        serviceRecheckInFlight = generation
         localService.connect(allowStart:false) { [weak self] good,code in
-            guard let self=self,!self.windowClosed else {return}
+            guard let self=self,!self.windowClosed,self.connectionGeneration == generation,
+                  self.serviceRecheckInFlight == generation else {return}
+            self.serviceRecheckInFlight = nil
             if !good {self.showConnectionError(code)}
             else if self.loadedPort != DesktopProfile.port || self.web.url?.port != DesktopProfile.port {
                 self.reconnect()
             }
-            else if self.hasLoadedPage && (refresh || self.serviceNeedsRefresh) {
-                self.serviceNeedsRefresh=false
-                self.statusCover.isHidden = true
-                self.web.evaluateJavaScript("if(typeof refresh==='function')refresh();if(typeof advanceReminderClock==='function')advanceReminderClock();notificationStatusRequested=false;if(typeof requestNotificationStatus==='function')requestNotificationStatus()")
+            else if self.hasLoadedPage && self.serviceNeedsRefresh {
+                self.rememberCurrentRoute()
+                self.recoverLoadedPage(generation)
             }
         }
     }
@@ -288,6 +385,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         windowClosed = true; connectionGeneration += 1; finishConnection(); web.stopLoading()
     }
     func applicationWillTerminate(_ notification: Notification) {
+        windowClosed = true
         connectionGeneration += 1; finishConnection()
         serviceTimer?.invalidate()
         if let observer=wakeObserver {NSWorkspace.shared.notificationCenter.removeObserver(observer)}
@@ -440,9 +538,12 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private func presentPageIfReady() {
         guard navigationFinished,!windowClosed,!hasLoadedPage else {return}
         let generation=connectionGeneration
+        let refreshRevision=serviceRefreshRevision
         web.evaluateJavaScript("window.campuskeepPageReady === true") { [weak self] value,_ in
-            guard let self=self,self.connectionGeneration==generation,!self.windowClosed,!self.hasLoadedPage,value as? Bool == true else {return}
-            self.hasLoadedPage=true;self.finishConnection()
+            guard let self=self,self.connectionGeneration==generation,!self.windowClosed,!self.hasLoadedPage,
+                  self.isTrustedPage(),value as? Bool == true else {return}
+            self.hasLoadedPage=true
+            self.finishConnection()
             if let destination=self.pendingDestination {
                 self.pendingDestination=nil
                 if self.web.url?.fragment != destination,
@@ -452,9 +553,17 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     self.web.evaluateJavaScript("location.hash=" + json + "[0]")
                 }
             }
+            // 首次就绪只证明当前文档可用，不能消费等待期间新增或此前尚未完成的唤醒。
+            // 路由先照常交付；保持遮罩，待补恢复自己的页面回执成功后再清除意图。
+            if self.serviceNeedsRefresh || self.serviceRefreshRevision != refreshRevision {
+                self.serviceNeedsRefresh=true
+                self.recheckService()
+                return
+            }
             self.statusCover.isHidden=true
             self.window.contentView?.layoutSubtreeIfNeeded()
             self.web.needsDisplay=true
+            self.pagePresented=true
             self.recordPresentation("page_presented")
         }
     }

@@ -299,7 +299,11 @@ def _ps_single_quote(text):
 
 
 def build_windows_apply_script(target_dir, staged_dir, exe_name, current_pid, cleanup_dir):
-    """生成仅替换受管单元（exe 与 _internal）、保留 campuskeep-base-dir.txt 与用户数据、支持原子回滚的 Windows PowerShell 更新脚本。"""
+    """生成仅替换受管单元、保留用户数据的 Windows 更新事务脚本。
+
+    失败时只恢复本次成功备份的单元，并保留备份、暂存与日志供人工恢复。
+    启动验收仅观察进程未立即退出，不证明应用、服务或界面已完全就绪。
+    """
     t = _ps_single_quote(str(target_dir))
     s = _ps_single_quote(str(staged_dir))
     c = _ps_single_quote(str(cleanup_dir))
@@ -316,6 +320,7 @@ $exeName = {e}
 $logPath = {log_path}
 $targetPid = {int(current_pid)}
 $movedUnits = @()
+$backupCreated = $false
 
 function Write-Log($msg) {{
   try {{ Add-Content -LiteralPath $logPath -Value ("[" + (Get-Date -Format 's') + "] " + $msg) -Encoding UTF8 }} catch {{}}
@@ -349,40 +354,171 @@ $stagedInternal = Join-Path $staged '_internal'
 $backupExe = Join-Path $backup $exeName
 $backupInternal = Join-Path $backup '_internal'
 
+function Assert-RestoreCopy($source, $destination) {{
+  $original = Get-Item -LiteralPath $source -Force -ErrorAction Stop
+  $copied = Get-Item -LiteralPath $destination -Force -ErrorAction Stop
+  if ($original.PSIsContainer -ne $copied.PSIsContainer) {{ throw "rollback copy type mismatch: $source" }}
+  if (-not $original.PSIsContainer) {{
+    if ($original.Length -ne $copied.Length -or
+        (Get-FileHash -LiteralPath $source -Algorithm SHA256 -ErrorAction Stop).Hash -ne
+        (Get-FileHash -LiteralPath $destination -Algorithm SHA256 -ErrorAction Stop).Hash) {{
+      throw "rollback copy content mismatch: $source"
+    }}
+    return
+  }}
+  $entries = @(Get-ChildItem -LiteralPath $source -Force -ErrorAction Stop)
+  $copies = @(Get-ChildItem -LiteralPath $destination -Force -ErrorAction Stop)
+  if ($entries.Count -ne $copies.Count) {{ throw "rollback copy entry mismatch: $source" }}
+  foreach ($entry in $entries) {{
+    Assert-RestoreCopy $entry.FullName (Join-Path $destination $entry.Name)
+  }}
+}}
+
 function Invoke-Rollback($reason) {{
+  function Write-RollbackIncomplete($detail) {{
+    Write-Log "rollback_incomplete: $detail; backup=$backup; recovery materials retained; launch suppressed"
+    try {{
+      $diagnostic = @(
+        'rollback_incomplete: Do not launch CampusKeep. / 回滚未完成，请勿启动 CampusKeep。',
+        "Backup path / 完整备份路径（如有）: $backup",
+        'Keep the backup and restore/failed stages for manual or next recovery. / 请保留备份及恢复暂存区，供人工或下次恢复。',
+        "Reason / 原因: $reason; $detail"
+      ) -join [Environment]::NewLine
+      $candidate = Join-Path $target 'rollback-recovery-needed.txt'
+      while ($true) {{
+        try {{
+          $stream = [System.IO.File]::Open($candidate, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+          break
+        }} catch [System.IO.IOException] {{
+          if (-not (Test-Path -LiteralPath $candidate)) {{ throw }}
+          $candidate = Join-Path $target ("rollback-recovery-needed.$PID." + [Guid]::NewGuid().ToString('N') + '.txt')
+        }}
+      }}
+      try {{
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($diagnostic + [Environment]::NewLine)
+        $stream.Write($bytes, 0, $bytes.Length)
+      }} finally {{
+        $stream.Dispose()
+      }}
+    }} catch {{
+      Write-Log ("rollback_incomplete: recovery marker write failed; backup=" + $backup + "; " + $_.Exception.Message)
+    }}
+  }}
   Write-Log ("$reason; rolling back from $backup")
-  if (-not (Test-Path -LiteralPath $backup)) {{
-    Write-Log "backup missing at $backup"
+  if (-not $backupCreated -or -not (Test-Path -LiteralPath $backup)) {{
+    Write-Log "transaction backup unavailable at $backup; preserving recovery materials"
+    Write-RollbackIncomplete 'transaction backup unavailable or not owned'
+    return $false
+  }}
+  if ($movedUnits.Count -eq 0) {{
+    Write-Log "no completed unit backup; preserving possible partial move for manual recovery"
+    Write-RollbackIncomplete 'no completed unit backup'
     return $false
   }}
   try {{
+    # 先检查全部已接管单元，避免发现后续备份丢失前就破坏当前目标。
     foreach ($unit in $movedUnits) {{
-      $savedUnit = Join-Path $backup $unit
-      $targetUnit = Join-Path $target $unit
-      # 只有本次已成功备份且备份仍存在的单元才允许删除目标并恢复。
-      if (Test-Path -LiteralPath $savedUnit) {{
-        if (Test-Path -LiteralPath $targetUnit) {{ Remove-Item -LiteralPath $targetUnit -Recurse -Force -ErrorAction Stop }}
-        Move-Item -LiteralPath $savedUnit -Destination $targetUnit -Force
-      }} else {{
+      if (-not (Test-Path -LiteralPath (Join-Path $backup $unit))) {{
         throw "rollback backup missing for $unit"
       }}
     }}
-    Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+    # 1. 与目标、备份同卷的独立暂存区；复制和逐字节校验全部完成前不动目标。
+    $stageId = [Guid]::NewGuid().ToString('N')
+    $restoreStage = "$backup.restore.$stageId"
+    $failedStage = "$backup.failed.$stageId"
+    New-Item -ItemType Directory -Path $restoreStage -ErrorAction Stop | Out-Null
+    New-Item -ItemType Directory -Path $failedStage -ErrorAction Stop | Out-Null
+    Write-Log "rollback staging at $restoreStage; displaced targets at $failedStage"
+    $stageReady = $true
+    foreach ($unit in $movedUnits) {{
+      $savedUnit = Join-Path $backup $unit
+      $restoreUnit = Join-Path $restoreStage $unit
+      try {{
+        Copy-Item -LiteralPath $savedUnit -Destination $restoreUnit -Recurse -Force -ErrorAction Stop
+        Assert-RestoreCopy $savedUnit $restoreUnit
+      }} catch {{
+        $stageReady = $false
+        Write-Log ("rollback error staging unit " + $unit + ": " + $_.Exception.Message)
+      }}
+    }}
+    if (-not $stageReady) {{
+      Write-Log "rollback staging failed; targets untouched; backup and stages retained"
+      Write-RollbackIncomplete 'rollback staging failed; targets untouched'
+      return $false
+    }}
+
+    # 2. 已存在的文件用内核单步替换；目录用同卷重命名，失败仍继续其余单元。
+    $restored = $true
+    foreach ($unit in $movedUnits) {{
+      $targetUnit = Join-Path $target $unit
+      $stagedUnit = Join-Path $restoreStage $unit
+      $failedUnit = Join-Path $failedStage $unit
+      try {{
+        if (Test-Path -LiteralPath $targetUnit) {{
+          if (-not (Get-Item -LiteralPath $stagedUnit -Force -ErrorAction Stop).PSIsContainer) {{
+            [System.IO.File]::Replace($stagedUnit, $targetUnit, $failedUnit, $true)
+          }} else {{
+            Move-Item -LiteralPath $targetUnit -Destination $failedUnit -ErrorAction Stop
+            Move-Item -LiteralPath $stagedUnit -Destination $targetUnit -ErrorAction Stop
+          }}
+        }} else {{
+          Move-Item -LiteralPath $stagedUnit -Destination $targetUnit -ErrorAction Stop
+        }}
+        Assert-RestoreCopy (Join-Path $backup $unit) $targetUnit
+        Write-Log "rollback restored unit $unit"
+      }} catch {{
+        Write-Log ("rollback error replacing unit " + $unit + ": " + $_.Exception.Message)
+        # 只允许以已校验旧版补偿空位，绝不把已知损坏的新版残骸放回当成恢复成功。
+        $compensated = $false
+        try {{
+          if (-not (Test-Path -LiteralPath $targetUnit) -and (Test-Path -LiteralPath $stagedUnit)) {{
+            Assert-RestoreCopy (Join-Path $backup $unit) $stagedUnit
+            Move-Item -LiteralPath $stagedUnit -Destination $targetUnit -ErrorAction Stop
+            Assert-RestoreCopy (Join-Path $backup $unit) $targetUnit
+            $compensated = $true
+            Write-Log "rollback restored unit $unit by verified-stage compensation"
+          }}
+        }} catch {{
+          Write-Log ("rollback error compensating unit " + $unit + ": " + $_.Exception.Message)
+        }}
+        if (-not $compensated) {{ $restored = $false }}
+      }}
+    }}
+    if (-not $restored) {{
+      Write-Log "rollback incomplete; backup and stages retained; launch suppressed"
+      Write-RollbackIncomplete 'managed unit replacement or compensation failed'
+      return $false
+    }}
+
+    # 3. 所有单元换入成功后才清理临时区；回滚绝不删除或消耗 backup。
+    foreach ($stage in @($failedStage, $restoreStage)) {{
+      try {{ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop }} catch {{
+        $restored = $false
+        Write-Log ("rollback error cleaning stage " + $stage + ": " + $_.Exception.Message)
+      }}
+    }}
+    if (-not $restored) {{
+      Write-RollbackIncomplete 'stage cleanup failed'
+      return $false
+    }}
+    Write-Log "rollback restored managed units; backup retained"
     if (Test-Path -LiteralPath $targetExe) {{
       Start-Process -FilePath $targetExe -WorkingDirectory $target
     }}
     return $true
   }} catch {{
     Write-Log ("rollback error: " + $_.Exception.Message)
+    Write-RollbackIncomplete $_.Exception.Message
     return $false
   }}
 }}
 
 try {{
   if (Test-Path -LiteralPath $backup) {{
-    Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+    throw "previous backup exists at $backup; manual recovery required"
   }}
-  New-Item -ItemType Directory -Force -Path $backup | Out-Null
+  New-Item -ItemType Directory -Path $backup | Out-Null
+  $backupCreated = $true
 
   # 1. 仅原子移走受管单元（CampusKeep.exe 与 _internal），保留同级 campuskeep-base-dir.txt 及用户数据，彻底消除新旧 DLL 混版
   if (Test-Path -LiteralPath $targetInternal) {{
@@ -408,7 +544,7 @@ try {{
     exit 1
   }}
 
-  # 3. 启动新版并确认未立即闪退，再清理备份与暂存目录
+  # 3. 仅确认新版进程在观察期内未退出；这不等于应用、服务或界面完全就绪。
   Write-Log "launching updated exe: $targetExe"
   $started = Start-Process -FilePath $targetExe -WorkingDirectory $target -PassThru
   Start-Sleep -Milliseconds 1500
@@ -418,7 +554,7 @@ try {{
     if (-not $ok) {{ exit 2 }}
     exit 1
   }}
-  Write-Log "update succeeded new_pid=$($started.Id)"
+  Write-Log "update succeeded new_pid=$($started.Id); process survival only, application readiness not verified"
   Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $cleanup -Recurse -Force -ErrorAction SilentlyContinue
   try {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}
