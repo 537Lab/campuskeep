@@ -29,7 +29,10 @@ def _binary():
 
 def _environment():
     env = os.environ.copy()
-    cloud = settings.load_config().get("cloud_adapter", {})
+    try:
+        cloud = settings.load_config().get("cloud_adapter", {})
+    except Exception:
+        cloud = {}
     config_file = cloud.get("rclone_config")
     if config_file:
         env["RCLONE_CONFIG"] = str(settings.expand_user_path(config_file))

@@ -799,8 +799,9 @@ def _build_readable_courses(root, mirror):
             from local_files import Catalog
             from urllib.parse import quote as _url_quote
             import sqlite3 as _sq
-            # 读取每门课完整 code + name
-            with _sq.connect('file:' + _url_quote(str(hist_db)) + '?mode=ro', uri=True) as conn:
+            # 读取每门课完整 code + name（Windows 下显式 close 连接避免锁住 history.sqlite3）
+            conn = _sq.connect('file:' + _url_quote(str(hist_db)) + '?mode=ro', uri=True)
+            try:
                 for raw_id, raw_body in conn.execute("select id, body from objects where kind='known_courses' and scope='account'"):
                     try:
                         b = json.loads(raw_body)
@@ -808,6 +809,8 @@ def _build_readable_courses(root, mirror):
                         continue
                     cid = str(b.get('id') or raw_id)
                     course_labels[f'course_{cid}'] = _human_course_folder_name(cid, b.get('course_code'), b.get('name'))
+            finally:
+                conn.close()
             cat = Catalog(root, 'https://canvas.example.invalid')
             folders_by_key = {f['key']: f for f in cat.folders}
 
