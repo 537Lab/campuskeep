@@ -784,6 +784,43 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
             self.assertEqual(info["sha256"], sha_hex)
             self.assertIn("/releases/download/v6.10.99/", info["download_url"])
 
+    def test_v61025_xingchi_review_p1_fixes(self):
+        """回归验证星驰 4 路异构审查抓出的 P1/P2 修复：符号链接嵌套拦截、非空目标库防覆盖、Windows 重启清环境变量、按 key 串行乐观更新。"""
+        import storage_location
+        import app_updater
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cur = root / "Current"
+            (cur / "data").mkdir(parents=True)
+
+            # 1. 符号链接指向当前目录内部时必须被 realpath 嵌套拦截
+            if sys.platform != "win32":
+                alias = root / "AliasToCur"
+                alias.symlink_to(cur)
+                with self.assertRaises(ValueError) as ctx:
+                    storage_location.validate_and_normalize_target(str(alias / "sub"), cur)
+                self.assertEqual(str(ctx.exception), "storage_path_nested")
+
+            # 2. 迁移模式下目标已含 workbench.sqlite3 时必须拒绝覆盖
+            occupied = root / "OtherCK"
+            (occupied / "data").mkdir(parents=True)
+            (occupied / "data" / "workbench.sqlite3").write_bytes(b"SQLite format 3\x00")
+            wb = types.SimpleNamespace(root=cur / "data", lock=threading.RLock())
+            with self.assertRaises(ValueError) as ctx2:
+                storage_location.relocate_storage(wb, str(occupied), migrate_existing=True)
+            self.assertEqual(str(ctx2.exception), "storage_target_has_existing_data")
+
+        # 3. 验证 Windows 重启脚本清理继承环境变量
+        sl_src = (REPO / "src" / "storage_location.py").read_text(encoding="utf-8")
+        self.assertIn("Remove-Item Env:CAMPUSKEEP_BASE_DIR", sl_src)
+
+        # 4. 验证前端按 key 串行队列与最新序号回滚保护
+        js = (REPO / "src" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("enqueueTaskSave(", js)
+        self.assertIn("taskOpSeq.get(key) === mySeq", js)
+        self.assertIn("S.desktop_sync.finished_at !== prevDsAt", js)
+
 
 if __name__ == "__main__":
     unittest.main()

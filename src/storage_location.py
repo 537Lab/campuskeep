@@ -193,7 +193,11 @@ def validate_and_normalize_target(raw_path, current_base: Path):
     if is_drive_root or is_vol_root:
         target = target / "CampusKeep"
     elif target.exists() and target.is_dir():
-        has_ck_marker = (target / "config.json").is_file() or (target / "channel.json").is_file()
+        has_ck_marker = (
+            (target / "config.json").is_file()
+            or (target / "channel.json").is_file()
+            or (target / "data" / "workbench.sqlite3").is_file()
+        )
         if not has_ck_marker and "campuskeep" not in target.name.lower():
             try:
                 non_empty = any(target.iterdir())
@@ -208,18 +212,24 @@ def validate_and_normalize_target(raw_path, current_base: Path):
     if norm_t == os.path.normcase(str(Path.home().resolve())):
         raise ValueError("storage_path_forbidden")
 
-    cur_abs = Path(os.path.abspath(str(current_base)))
-    norm_cur = os.path.normcase(str(cur_abs))
-    if norm_t == norm_cur:
+    # 双方均解析真实路径（穿透符号链接/目录联接）后再检查相同与嵌套，防止别名递归复制污染原目录
+    cur_real = Path(current_base).resolve()
+    try:
+        tgt_real = target.resolve()
+    except OSError:
+        tgt_real = Path(os.path.abspath(str(target)))
+    norm_t_real = os.path.normcase(str(tgt_real))
+    norm_cur_real = os.path.normcase(str(cur_real))
+    if norm_t_real == norm_cur_real:
         raise ValueError("storage_path_unchanged")
-    if norm_t.startswith(norm_cur + os.sep) or norm_cur.startswith(norm_t + os.sep):
+    if norm_t_real.startswith(norm_cur_real + os.sep) or norm_cur_real.startswith(norm_t_real + os.sep):
         raise ValueError("storage_path_nested")
 
     # 拒绝放在当前运行中的应用程序安装目录内部（防止一键更新或升级冲突）
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         norm_exe = os.path.normcase(str(exe_dir))
-        if norm_t == norm_exe or norm_t.startswith(norm_exe + os.sep):
+        if norm_t_real == norm_exe or norm_t_real.startswith(norm_exe + os.sep):
             raise ValueError("storage_path_inside_app")
 
     return target
@@ -277,18 +287,26 @@ def _write_json_safe(path: Path, payload: dict):
 
 
 def _copy_sqlite_consistent(src: Path, dst: Path):
-    """使用 SQLite 在线备份 API 复制数据库，确保 WAL 模式下的挂起事务完整一致落盘。"""
+    """使用 SQLite 在线备份 API 先写入临时文件再原子替换，避免中途失败损坏已有数据库。"""
     import sqlite3
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        dst.unlink()
+    tmp_dst = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     src_conn = sqlite3.connect(str(src))
-    dst_conn = sqlite3.connect(str(dst))
+    dst_conn = sqlite3.connect(str(tmp_dst))
     try:
         src_conn.backup(dst_conn)
-    finally:
+    except Exception:
         dst_conn.close()
         src_conn.close()
+        try:
+            tmp_dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    else:
+        dst_conn.close()
+        src_conn.close()
+        atomic_replace_with_retry(tmp_dst, dst)
 
 
 def _copy_tree_safe(src: Path, dst: Path):
@@ -314,6 +332,10 @@ def relocate_storage(wb, raw_target, migrate_existing=True, write_scope_ctx=None
     """校验新路径、按需安全迁移已有数据与课件（保留旧目录作备份），并持久化存储位置指针。"""
     current_base = Path(wb.root).parent
     target = validate_and_normalize_target(raw_target, current_base)
+    # 迁移模式下拒绝覆盖已包含另一套数据库的非空目标目录（防止误毁已有数据）
+    if migrate_existing and (target / "data" / "workbench.sqlite3").is_file():
+        raise ValueError("storage_target_has_existing_data")
+
     used_bytes = _dir_size_bounded(Path(wb.root), use_cache=False) if migrate_existing else 0
     free_bytes, _ = _disk_usage_safe(target)
     if free_bytes and free_bytes < used_bytes + 200 * 1024 * 1024:
@@ -419,12 +441,15 @@ def schedule_restart_for_storage(wb, launch_guard_setter=None):
         if ps_exe:
             exe_q = exe.replace("'", "''")
             cwd_q = str(Path(exe).parent).replace("'", "''")
-            ps_code = f"Start-Sleep -Milliseconds 1600; Start-Process -FilePath '{exe_q}' -WorkingDirectory '{cwd_q}'"
+            ps_code = f"Remove-Item Env:CAMPUSKEEP_BASE_DIR -ErrorAction SilentlyContinue; Remove-Item Env:CAMPUSKEEP_CONFIG -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 1600; Start-Process -FilePath '{exe_q}' -WorkingDirectory '{cwd_q}'"
             argv = [ps_exe, "-NonInteractive", "-InputFormat", "None", "-NoProfile", "-Command", ps_code]
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            clean_env = os.environ.copy()
+            clean_env.pop("CAMPUSKEEP_BASE_DIR", None)
+            clean_env.pop("CAMPUSKEEP_CONFIG", None)
             setter("storage_restart_argv", argv)
             try:
-                subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+                subprocess.Popen(argv, env=clean_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
             finally:
                 setter("storage_restart_argv", None)
             def _exit_win():

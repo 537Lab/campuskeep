@@ -407,7 +407,7 @@ def check_launch(executable, argv):
                     and len(expected_restart) == 7
                     and str(expected_restart[0]).lower() == ps_exe.lower()
                     and expected_restart[1:6] == ("-NonInteractive", "-InputFormat", "None", "-NoProfile", "-Command")
-                    and str(expected_restart[6]).startswith("Start-Sleep -Milliseconds 1600; Start-Process -FilePath ")):
+                    and "Start-Sleep -Milliseconds 1600; Start-Process -FilePath " in str(expected_restart[6])):
                 return
     if sys.platform == "win32" and getattr(_launch, "win_native_argv", None):
         from platform_compat import windows_system_exe

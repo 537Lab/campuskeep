@@ -326,6 +326,11 @@ class CloudQuickConnect:
                             if time.monotonic() > deadline:
                                 try:
                                     proc.terminate()
+                                    try:
+                                        proc.wait(timeout=2)
+                                    except subprocess.TimeoutExpired:
+                                        proc.kill()
+                                        proc.wait(timeout=2)
                                 except OSError:
                                     pass
                                 raise RuntimeError("cloud_oauth_timeout")

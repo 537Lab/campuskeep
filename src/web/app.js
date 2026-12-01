@@ -137,6 +137,7 @@
     storage_path_inside_app: '不能将课件存放在程序安装目录内部，请选择独立文件夹（如 D:\\CampusKeep）',
     storage_insufficient_disk_space: '目标磁盘可用空间不足（需容纳现有数据并预留至少 200 MB）',
     storage_target_not_writable: '无法写入目标文件夹，请检查磁盘权限或更换其他位置',
+    storage_target_has_existing_data: '目标文件夹中已存在另一套 CampusKeep 数据，为防止覆盖请选空文件夹，或取消勾选「同时迁移」直接切换过去',
     storage_busy_sync_running: '当前正在同步或下载课件，请等待完成后再更改存放位置',
     storage_picker_unsupported: '当前环境不支持系统文件夹选择器，请直接输入完整路径',
     missing_workbench_token: '本机服务尚未就绪，请重连后再试',
@@ -1178,10 +1179,14 @@
     livePollBusy = true;
     try {
       const prevDs = S.desktop_sync?.status;
+      const prevDsAt = S.desktop_sync?.finished_at;
       const prevFs = S.file_sync?.status;
+      const prevFsAt = S.file_sync?.finished_at;
       const prevFd = S.file_download?.status;
+      const prevFdAt = S.file_download?.finished_at;
       const prevFdDone = Number(S.file_download?.batch?.done || 0);
       const prevAiBatch = S.ai_settings?.batch?.status;
+      const prevAiAt = S.ai_settings?.batch?.finished_at;
       const { response, value } = await localJSON('/api/live-status', { timeoutMs: 8000 });
       if (!response.ok || !value || !S) return;
       for (const k of ['desktop_sync', 'file_sync', 'file_download', 'cloud_sync', 'app_update', 'auto_sync', 'notifications', 'ai_settings', 'storage']) {
@@ -1191,10 +1196,14 @@
       if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
       const needFullRefresh = (
         (prevDs === 'running' && S.desktop_sync?.status !== 'running')
+        || (S.desktop_sync?.finished_at && S.desktop_sync.finished_at !== prevDsAt)
         || (prevFs === 'running' && S.file_sync?.status !== 'running')
+        || (S.file_sync?.finished_at && S.file_sync.finished_at !== prevFsAt)
         || (prevFd === 'running' && S.file_download?.status !== 'running')
+        || (S.file_download?.finished_at && S.file_download.finished_at !== prevFdAt)
         || (Number(S.file_download?.batch?.done || 0) > prevFdDone)
         || (prevAiBatch === 'running' && S.ai_settings?.batch?.status !== 'running')
+        || (S.ai_settings?.batch?.finished_at && S.ai_settings.batch.finished_at !== prevAiAt)
       );
       if (needFullRefresh) {
         await refresh();
@@ -2402,7 +2411,7 @@
       const cloudProgText = (cs.status === 'running' && pStats && pStats.totalTransfers > 0)
         ? `上传中 ${pStats.transfers || 0}/${pStats.totalTransfers} (${Math.min(99, Math.round((Number(pStats.transfers || 0) / Number(pStats.totalTransfers)) * 100))}%)`
         : (cs.status === 'running' ? '正在按课名整理课件并增量上传到云盘…' : '');
-      const cloudHealth = cs.health || (cloudEnabled ? 'ok' : 'idle');
+      const cloudHealth = cs.health || (cloudEnabled ? (cs.last_result?.status === 'remote_check_passed' || cCfg.type === 'folder' ? 'ok' : 'warning') : 'idle');
       const isCloudWarn = cloudEnabled && (cloudHealth === 'warning' || cloudHealth === 'error');
       const statusPillClass = !cloudEnabled ? '' : (isCloudWarn ? 'is-warn' : 'is-good');
       const statusPillText = !cloudEnabled ? '仅本地' : (cs.status === 'running' ? '同步中' : (isCloudWarn ? '需续传' : '已同步并校验'));
@@ -4244,25 +4253,52 @@
     return out.slice(0, 32);
   }
 
-  async function saveTaskPatch(key, patch, retried = false) {
-    const t = tasks().find((x) => x.key === key);
-    const body = { action: 'task', key, operation_id: genOperationId(), patch };
-    if (typeof t?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(t.personal_revision)) {
-      body.expected_revision = t.personal_revision;
-    }
-    try {
-      const res = await api(body);
-      if (t && typeof res?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res.personal_revision)) {
-        t.personal_revision = res.personal_revision;
+  const taskOpSeq = new Map();
+  const taskSaveChains = new Map();
+
+  function enqueueTaskSave(key, fn) {
+    const prev = taskSaveChains.get(key) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    taskSaveChains.set(key, next);
+    next.finally(() => {
+      if (taskSaveChains.get(key) === next) taskSaveChains.delete(key);
+    });
+    return next;
+  }
+
+  async function saveTaskPatch(key, patch, retried = false, expectedSeq = null) {
+    return enqueueTaskSave(key, async () => {
+      if (expectedSeq !== null && taskOpSeq.get(key) !== expectedSeq) {
+        return { ok: true, superseded: true };
       }
-      return res;
-    } catch (err) {
-      if (!retried && err?.message === 'task_revision_conflict') {
-        await refresh();
-        return saveTaskPatch(key, patch, true);
+      const t = tasks().find((x) => x.key === key);
+      const body = { action: 'task', key, operation_id: genOperationId(), patch };
+      if (typeof t?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(t.personal_revision)) {
+        body.expected_revision = t.personal_revision;
       }
-      throw err;
-    }
+      try {
+        const res = await api(body);
+        if (t && typeof res?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res.personal_revision)) {
+          t.personal_revision = res.personal_revision;
+        }
+        return res;
+      } catch (err) {
+        if (!retried && err?.message === 'task_revision_conflict' && (expectedSeq === null || taskOpSeq.get(key) === expectedSeq)) {
+          await refresh();
+          const t2 = tasks().find((x) => x.key === key);
+          const retryBody = { action: 'task', key, operation_id: genOperationId(), patch };
+          if (typeof t2?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(t2.personal_revision)) {
+            retryBody.expected_revision = t2.personal_revision;
+          }
+          const res2 = await api(retryBody);
+          if (t2 && typeof res2?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res2.personal_revision)) {
+            t2.personal_revision = res2.personal_revision;
+          }
+          return res2;
+        }
+        throw err;
+      }
+    });
   }
 
   async function togglePersonalComplete(key) {
@@ -4270,19 +4306,23 @@
     if (!t) return;
     const prevStatus = t.status || 'todo';
     const nextStatus = prevStatus === 'done' ? 'todo' : 'done';
-    // 乐观更新：一帧内立刻反馈勾选状态与撤销条，无需苦等后端全量重算
+    const mySeq = (taskOpSeq.get(key) || 0) + 1;
+    taskOpSeq.set(key, mySeq);
+    // 乐观更新：一帧内立刻反馈勾选状态与撤销条，按 key 串行化提交且仅最新操作允许回滚
     t.status = nextStatus;
     lastSingleUndo = { key, title: t.title, patch: { status: prevStatus } };
     renderAll();
     toast(nextStatus === 'done' ? '已标为已处理' : '已恢复待交');
     try {
-      await saveTaskPatch(key, { status: nextStatus });
-      syncNativeReminders();
+      await saveTaskPatch(key, { status: nextStatus }, false, mySeq);
+      if (taskOpSeq.get(key) === mySeq) syncNativeReminders();
     } catch (err) {
-      t.status = prevStatus;
-      if (lastSingleUndo?.key === key) lastSingleUndo = null;
-      renderAll();
-      toast(`更新失败：${humanError(err)}`);
+      if (taskOpSeq.get(key) === mySeq) {
+        t.status = prevStatus;
+        if (lastSingleUndo?.key === key) lastSingleUndo = null;
+        renderAll();
+        toast(`更新失败：${humanError(err)}`);
+      }
     }
   }
 
@@ -4542,17 +4582,21 @@
       lastSingleUndo = null;
       const t = tasks().find((x) => x.key === item.key);
       const prevStatus = t ? t.status : null;
+      const mySeq = (taskOpSeq.get(item.key) || 0) + 1;
+      taskOpSeq.set(item.key, mySeq);
       if (t && item.patch?.status !== undefined) t.status = item.patch.status;
       renderAll();
       toast('已撤销');
       try {
-        await saveTaskPatch(item.key, item.patch);
-        syncNativeReminders();
+        await saveTaskPatch(item.key, item.patch, false, mySeq);
+        if (taskOpSeq.get(item.key) === mySeq) syncNativeReminders();
       } catch (err) {
-        if (t && prevStatus !== null) t.status = prevStatus;
-        lastSingleUndo = item;
-        renderAll();
-        toast(humanError(err));
+        if (taskOpSeq.get(item.key) === mySeq) {
+          if (t && prevStatus !== null) t.status = prevStatus;
+          lastSingleUndo = item;
+          renderAll();
+          toast(humanError(err));
+        }
       }
       return;
     }
