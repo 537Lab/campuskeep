@@ -45,8 +45,9 @@ def canvas_access_status(service_name):
     return _CANVAS_STATUS.get(service_name, 'not_checked')
 
 def forget_canvas(service_name):
-    _CANVAS_SESSION.pop(service_name, None)
-    _CANVAS_STATUS.pop(service_name, None)
+    with _CANVAS_LOCK:
+        _CANVAS_SESSION.pop(service_name, None)
+        _CANVAS_STATUS.pop(service_name, None)
 
 def _canvas_read(service_name, interactive):
     if not _CANVAS_LOCK.acquire(blocking=False):
@@ -202,7 +203,7 @@ def _dpapi_unprotect(cipher_bytes):
     in_blob = DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
     out_blob = DATA_BLOB()
     if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)):
-        raise KeychainAccessError(-25293)
+        raise KeychainAccessError('dpapi_decrypt_failed')
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:

@@ -99,7 +99,7 @@ def export_ics_bytes(overview_payload, mode='both'):
                 cs = (task.get('task_view') or {}).get('canvas_label') or '请核对 Canvas'
                 desc = f'{course} · {verified_note} ({cs})'
                 lines.extend(_build_event(
-                    uid_seed=f'official:{key}:{int(official_ts)}',
+                    uid_seed=f'official:{key}',
                     summary=f'[Canvas DDL] {course} · {title}',
                     due_epoch=official_ts,
                     description=desc,
@@ -117,7 +117,7 @@ def export_ics_bytes(overview_payload, mode='both'):
                 note = str(task.get('note') or '').strip()
                 desc = f'{course} · 我的学习计划目标' + (f'\n备注: {note}' if note else '')
                 lines.extend(_build_event(
-                    uid_seed=f'personal:{key}:{int(personal_ts)}',
+                    uid_seed=f'personal:{key}',
                     summary=f'[个人计划] {course} · {title}',
                     due_epoch=personal_ts,
                     description=desc,

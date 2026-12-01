@@ -59,6 +59,7 @@
   let welcomeWizardError = '';
   let welcomeWizardOriginDraft = '';
   let welcomeWizardSchoolQuery = '';
+  let welcomeWizardCourseDraft = null; // null 表示尚未初始化，Set 表示用户已手动调整过的勾选草稿
   let welcomeWizardAutoSync = true;
   let welcomeWizardAutoDl = true;
 
@@ -1181,10 +1182,13 @@
         await refresh();
         if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
       }, 1500);
-    } else if (!busy && syncPollTimer) {
-      clearInterval(syncPollTimer);
-      syncPollTimer = null;
-      if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
+    } else if (!busy) {
+      if (syncPollTimer) {
+        clearInterval(syncPollTimer);
+        syncPollTimer = null;
+        if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
+      }
+      if (!syncChainNext) return;
       // 串联全量同步：作业同步完自动更新官方目录 -> 自动下载新增缺失课件 -> 若启用云盘自动上传则同步到云盘
       const autoDlOn = S?.workspace_preferences?.auto_download_files !== false;
       const cloudCfg = S?.cloud_sync?.config || { type: 'disabled' };
@@ -3338,6 +3342,7 @@
     welcomeWizardStep = Math.max(0, Math.min(3, Number(step) || 0));
     welcomeWizardOpen = true;
     welcomeWizardError = '';
+    welcomeWizardCourseDraft = null;
     const ds = S?.desktop_sync || {};
     const currentOrigin = ds.origin && !ds.origin.includes('.invalid') ? ds.origin : '';
     if (!welcomeWizardOriginDraft && currentOrigin) welcomeWizardOriginDraft = currentOrigin;
@@ -3505,8 +3510,10 @@
             </div>
             <div class="wizard-course-list">
               ${listCourses.map((c) => {
-                const id = c.id || c.course_id;
-                const checked = selectedIds.size ? selectedIds.has(Number(id)) : true;
+                const id = Number(c.id || c.course_id);
+                const checked = welcomeWizardCourseDraft !== null
+                  ? welcomeWizardCourseDraft.has(id)
+                  : (selectedIds.size ? selectedIds.has(id) : true);
                 const code = cleanCourseCode(c.code || c.course_code || '');
                 const name = c.name || c.course_name || code;
                 return `<label class="wizard-course-item">
@@ -4164,11 +4171,14 @@
       return;
     }
     if (el.closest('#wizard-courses-select-all')) {
-      document.querySelectorAll('#wizard-courses-form input[name="wizard_course"]').forEach((c) => { c.checked = true; });
+      const next = new Set();
+      document.querySelectorAll('#wizard-courses-form input[name="wizard_course"]').forEach((c) => { c.checked = true; next.add(Number(c.value)); });
+      welcomeWizardCourseDraft = next;
       return;
     }
     if (el.closest('#wizard-courses-clear-all')) {
       document.querySelectorAll('#wizard-courses-form input[name="wizard_course"]').forEach((c) => { c.checked = false; });
+      welcomeWizardCourseDraft = new Set();
       return;
     }
     if (el.closest('#wizard-refresh-courses-btn')) {
@@ -5166,6 +5176,12 @@
     if (t.id === 'archive-opt-files') { archiveIncludeFiles = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-notes') { archiveIncludeNotes = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-zip') { archiveCreateZip = t.checked; renderAll(); return; }
+    if (t.name === 'wizard_course') {
+      const next = new Set();
+      document.querySelectorAll('#wizard-courses-form input[name="wizard_course"]:checked').forEach((c) => next.add(Number(c.value)));
+      welcomeWizardCourseDraft = next;
+      return;
+    }
     if (t.id === 'wizard-opt-auto-sync') { welcomeWizardAutoSync = t.checked; renderWelcomeWizard(); return; }
     if (t.id === 'wizard-opt-auto-dl') { welcomeWizardAutoDl = t.checked; renderWelcomeWizard(); return; }
     if (t.id === 'pref-auto-dl') {

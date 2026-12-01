@@ -57,8 +57,9 @@ class DesktopReadClient:
         self.receipts = []
         self.api = None
         # 允许常规系统 HTTP/HTTPS 代理（安全过滤不兼容的 SOCKS5 代理，防止 unknown url type 崩溃），
-        # 同时保持无自动重定向与严格 TLS 证书校验
-        from platform_compat import safe_proxy_handler
+        # 同时保持无自动重定向与严格 TLS 证书校验，并支持网络/代理热切换自动刷新
+        from platform_compat import safe_http_proxies, safe_proxy_handler
+        self._proxy_snapshot = safe_http_proxies(self.origin)
         self.opener = build_opener(safe_proxy_handler(self.origin), HTTPSHandler(context=ssl.create_default_context()), NoRedirect())
         self.terminal = False
         self.last_http_status = 0
@@ -81,6 +82,15 @@ class DesktopReadClient:
             def dispatch(request):
                 if request.get_method() != 'GET' or request.data is not None or request.full_url != url:
                     raise ValueError('get_required')
+                # 运行期间若用户开启/关闭/切换 VPN 或 Clash 代理，自动热刷新 opener，无需重启应用
+                try:
+                    from platform_compat import safe_http_proxies, safe_proxy_handler
+                    cur_proxies = safe_http_proxies(self.origin)
+                    if cur_proxies != getattr(self, '_proxy_snapshot', None):
+                        self._proxy_snapshot = cur_proxies
+                        self.opener = build_opener(safe_proxy_handler(self.origin), HTTPSHandler(context=ssl.create_default_context()), NoRedirect())
+                except Exception:
+                    pass
                 with manual_network():
                     return self.opener.open(request, timeout=20)
             with canvas.API.request(self.api, url, boundary=dispatch) as response:

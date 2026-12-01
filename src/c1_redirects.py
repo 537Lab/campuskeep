@@ -14,8 +14,9 @@ from urllib.parse import urlsplit, urljoin
 import c1_preflight as g
 
 _LOADED_CODE=sys._getframe().f_code
-# Clash / Mihomo / Surge / Shadowrocket 等 TUN 模式使用的 RFC 2544 Fake-IP 虚拟段
+# Clash / Mihomo / Surge / Sing-box 等 TUN 模式使用的 Fake-IP 虚拟段（IPv4 RFC 2544 + IPv6 fc00::/18）
 _FAKE_IP_NET=ipaddress.ip_network('198.18.0.0/15')
+_FAKE_IP_V6_NET=ipaddress.ip_network('fc00::/18')
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -43,12 +44,14 @@ def checked_url(value, base=None):
 
 
 def _is_allowed_remote_ip(ip):
-    """放行公网 IP 与本地代理 TUN Fake-IP（198.18.0.0/15），严格拦截一切内网/回环/元数据地址。"""
+    """放行公网 IP 与本地代理 TUN Fake-IP（198.18.0.0/15、fc00::/18），严格拦截一切内网/回环/元数据地址。"""
     if ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
         return False
     if getattr(ip,'ipv4_mapped',None) or getattr(ip,'sixtofour',None) or getattr(ip,'teredo',None):
         return False
     if isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _FAKE_IP_V6_NET:
         return True
     return bool(ip.is_global and not ip.is_reserved)
 
@@ -58,15 +61,26 @@ def public_addresses(host):
     g.require(bool(rows),'dns_empty')
     v4=[]; v6=[]
     for family,kind,proto,canon,address in rows:
-        ip=ipaddress.ip_address(address[0])
-        g.require(_is_allowed_remote_ip(ip),'dns_non_public')
-        g.require(family in (socket.AF_INET,socket.AF_INET6),'dns_family_rejected')
+        if family not in (socket.AF_INET,socket.AF_INET6):
+            continue
+        try:
+            ip=ipaddress.ip_address(address[0])
+        except ValueError:
+            continue
+        if not _is_allowed_remote_ip(ip):
+            continue
         item=(family,str(ip))
         if family==socket.AF_INET:
             if item not in v4:v4.append(item)
         else:
             if item not in v6:v6.append(item)
-    return tuple(v4+v6)
+    g.require(bool(v4 or v6),'dns_non_public')
+    # Happy Eyeballs 风格按地址族交错排列，防止双栈校园网 IPv4 占满前 3 条时完全截断可用 IPv6
+    interleaved=[]
+    for i in range(max(len(v4),len(v6))):
+        if i<len(v4):interleaved.append(v4[i])
+        if i<len(v6):interleaved.append(v6[i])
+    return tuple(interleaved)
 
 
 class PinnedHTTPS(http.client.HTTPSConnection):
@@ -134,7 +148,7 @@ class PinnedTransport:
         u=urlsplit(url)
         target_path=(u.path or '/')+(('?' + u.query) if u.query else '')
         last_err=None
-        for pin in pins[:3]:
+        for pin in pins[:4]:
             c=PinnedHTTPS(host,pin,timeout)
             try:
                 c.request('GET',target_path,headers=headers)

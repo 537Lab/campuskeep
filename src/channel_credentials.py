@@ -27,19 +27,36 @@ def setup(wb, desktop, body):
         if (url.scheme != 'https' or not url.hostname or url.username or url.password
                 or url.path not in ('','/') or url.query or url.fragment or url.port not in (None,443)):
             raise ValueError('canvas_origin_invalid')
+        norm_host = url.hostname.lower().rstrip('.')
+        origin = f'https://{norm_host}'
     except ValueError:
         raise ValueError('canvas_origin_invalid') from None
-    origin = origin.rstrip('/')
     with desktop.guard, wb.lock:
         if desktop.state().get('status') == 'running': raise ValueError('sync_already_running')
         path = wb.root.parent / 'config.json'
         current = json.loads(path.read_text(encoding="utf-8"))
-        cur_url = (current.get('canvas_url') or '').strip()
+        cur_url = (current.get('canvas_url') or '').strip().rstrip('/')
+        cur_norm = ''
+        if cur_url:
+            try:
+                cu = urlsplit(cur_url)
+                if cu.scheme == 'https' and cu.hostname:
+                    cur_norm = f'https://{cu.hostname.lower().rstrip(".")}'
+            except ValueError:
+                cur_norm = cur_url
         has_principal = bool(wb.store.setting('desktop_principal'))
-        if cur_url not in ('', 'https://canvas.example.invalid', origin):
+        if cur_norm not in ('', 'https://canvas.example.invalid', origin):
             if has_principal or (current.get('rc2_desktop') is True and not allow_edit):
                 raise ValueError('canvas_existing_workspace_origin_locked')
             wb.store.set_setting('desktop_discovery', {})
+            # 跨源改校时清除旧连接记录与内存授权缓存，防止误把 A 校 Token 发给 B 校
+            wb.store.set_setting(SETTING, {})
+            try:
+                from keychain_setup import forget_canvas
+                forget_canvas(canvas_token_service())
+                forget_canvas(TOKEN_SERVICE)
+            except Exception:
+                pass
         updated = dict(current, canvas_url=origin, rc2_desktop=True)
         atomic(path, packed(updated))
         from platform_compat import safe_chmod
@@ -129,9 +146,10 @@ def save(wb, config, body):
     raw_token = body.get('token')
     if not isinstance(raw_token, str):
         raise ValueError('canvas_credential_invalid')
-    # 兼容 Canvas 网页超长 Token 折行复制时带入的换行符（仍拒绝混入普通空格的误粘贴文本）
+    # 兼容 Canvas 网页超长 Token 折行复制时带入的换行符，并拒绝零宽字符、全角字符、控制符或内部空白
     token = raw_token.replace('\r', '').replace('\n', '').strip()
-    if not token or len(token) > 8192 or any(c.isspace() for c in token):
+    if (not token or len(token) > 8192
+            or any(c.isspace() or ord(c) < 0x21 or ord(c) > 0x7E for c in token)):
         raise ValueError('canvas_credential_invalid')
     from keychain_setup import save as keychain_save
     service = canvas_token_service()

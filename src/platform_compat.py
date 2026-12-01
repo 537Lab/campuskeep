@@ -320,6 +320,33 @@ def _normalize_http_proxy(value):
     return text
 
 
+def _raw_system_and_env_proxies():
+    """读取系统与环境代理；当仅设置了 NO_PROXY 导致 urllib.getproxies() 短路跳过系统代理时，自动补回系统代理。"""
+    merged = {}
+    try:
+        primary = urllib.request.getproxies() or {}
+        for k, v in primary.items():
+            if v:
+                merged[str(k).lower()] = v
+    except Exception:
+        pass
+    # Python 的 urllib.getproxies() 在环境变量仅含 NO_PROXY 时会返回 {'no': '...'} 而跳过系统代理，此时补回系统原生代理
+    has_proto = any(k != 'no' and merged.get(k) for k in merged)
+    if not has_proto and 'no' in merged:
+        for fn_name in ('getproxies_registry', 'getproxies_macosx_sysconf'):
+            fn = getattr(urllib.request, fn_name, None)
+            if callable(fn):
+                try:
+                    sys_p = fn() or {}
+                    for k, v in sys_p.items():
+                        kl = str(k).lower()
+                        if kl != 'no' and v and kl not in merged:
+                            merged[kl] = v
+                except Exception:
+                    pass
+    return merged
+
+
 def safe_http_proxies(url=None):
     """返回仅包含合法 http/https 代理的字典；回环地址或命中 bypass 返回空字典直连。"""
     if url and is_loopback_url(url):
@@ -336,10 +363,7 @@ def safe_http_proxies(url=None):
                 return {}
         except Exception:
             pass
-    try:
-        raw = urllib.request.getproxies() or {}
-    except Exception:
-        return {}
+    raw = _raw_system_and_env_proxies()
     cleaned = {}
     fallback_all = _normalize_http_proxy(raw.get('all'))
     for scheme in ('http', 'https'):

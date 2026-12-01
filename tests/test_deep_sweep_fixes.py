@@ -454,6 +454,70 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
             self.assertGreaterEqual(len(created_clients), 3)
             self.assertTrue(all(c.closed for c in created_clients))
 
+    def test_v61021_network_matrix_ipv6_fakeip_dualstack_and_noproxy(self):
+        """验证 TUN IPv6 Fake-IP (fc00::/18)、混合污染 DNS 过滤、双栈交错、NO_PROXY 不遮蔽系统代理与 WebView2 剔除 <-loopback>。"""
+        import c1_redirects, socket as _sock
+        fake_rows = [
+            (_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+            (_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("198.18.0.12", 443)),
+            (_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (_sock.AF_INET6, _sock.SOCK_STREAM, 6, "", ("fc00::1234", 443)),
+            (_sock.AF_INET6, _sock.SOCK_STREAM, 6, "", ("2606:2800:220:1::1", 443)),
+        ]
+        with patch.object(c1_redirects.socket, "getaddrinfo", return_value=fake_rows):
+            pins = c1_redirects.public_addresses("canvas.example.edu")
+        ips = [ip for _, ip in pins]
+        self.assertNotIn("127.0.0.1", ips)
+        self.assertIn("198.18.0.12", ips)
+        self.assertIn("fc00::1234", ips)
+        self.assertEqual(pins[0][0], _sock.AF_INET)
+        self.assertEqual(pins[1][0], _sock.AF_INET6)
+
+        with patch.object(platform_compat.urllib.request, "getproxies", return_value={"no": "localhost,127.0.0.1"}), \
+             patch.object(platform_compat.urllib.request, "proxy_bypass", return_value=False), \
+             patch.object(platform_compat.urllib.request, "getproxies_registry", return_value={"https": "http://127.0.0.1:7890"}, create=True), \
+             patch.object(platform_compat.urllib.request, "getproxies_macosx_sysconf", return_value={"https": "http://127.0.0.1:7890"}, create=True):
+            proxies = platform_compat.safe_http_proxies("https://canvas.example.edu")
+            self.assertEqual(proxies.get("https"), "http://127.0.0.1:7890")
+
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("win_desktop_app_bypass", str(REPO / "windows" / "desktop_app.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with patch.dict(os.environ, {"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": "--proxy-bypass-list=<-loopback>;*.corp.local --lang=zh-CN"}, clear=False):
+            mod._ensure_webview2_loopback_bypass()
+            merged = os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]
+            self.assertNotIn("<-loopback>", merged)
+            self.assertIn("127.0.0.1", merged)
+            self.assertIn("localhost", merged)
+            self.assertIn("*.corp.local", merged)
+
+    def test_v61021_pdf_bom_recovered_ext_backup_hash_uri_and_stable_ics_uid(self):
+        """验证 PDF BOM 魔数兼容、recovered 保留扩展名、含 # 目录备份只读 URI 及日历稳定 UID。"""
+        import desktop_files, backup, calendar_export
+        self.assertTrue(desktop_files.DesktopDownload._is_valid_pdf_prefix(b"\xef\xbb\xbf\r\n%PDF-1.7"))
+        self.assertFalse(desktop_files.DesktopDownload._is_valid_pdf_prefix(b"<html>login</html>"))
+        rec = desktop_files.DesktopDownload._recovered_target(Path("/tmp/slides.pdf"), lambda p, n, **_: p / n, 12345)
+        self.assertTrue(rec.name.endswith(".pdf"))
+        self.assertIn(".recovered-12345.pdf", rec.name)
+
+        with tempfile.TemporaryDirectory() as td:
+            tricky = Path(td) / "folder#1" / "db.sqlite3"
+            tricky.parent.mkdir(parents=True)
+            import sqlite3
+            c = sqlite3.connect(str(tricky))
+            c.execute("CREATE TABLE t(x INT)")
+            c.commit(); c.close()
+            self.assertEqual(backup.database_check(tricky), "ok")
+
+        t1 = [{"key": "a1", "title": "HW1", "course": "CS101", "kind": "assignment", "source_due_at": "2026-12-10T10:00:00Z"}]
+        t2 = [{"key": "a1", "title": "HW1", "course": "CS101", "kind": "assignment", "source_due_at": "2026-12-12T10:00:00Z"}]
+        ics1 = calendar_export.export_ics_bytes({"tasks": t1}, mode="official").decode("utf-8")
+        ics2 = calendar_export.export_ics_bytes({"tasks": t2}, mode="official").decode("utf-8")
+        uid1 = next(ln for ln in ics1.splitlines() if ln.startswith("UID:"))
+        uid2 = next(ln for ln in ics2.splitlines() if ln.startswith("UID:"))
+        self.assertEqual(uid1, uid2)
+
 
 if __name__ == "__main__":
     unittest.main()

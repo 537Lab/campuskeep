@@ -114,44 +114,58 @@ def _validate_download_url(url):
 
 
 def _safe_extract_zip(zip_path, dest_dir):
-    """安全解压 ZIP：严格防御 Zip Slip 与符号链接逃逸，并完整还原 macOS/POSIX 符号链接与可执行权限位。"""
+    """安全解压 ZIP：先解压普通目录与文件，最后创建并二次校验符号链接，严格防御 Zip Slip 与前向符号链接逃逸。"""
     import stat as _stat
     dest = Path(dest_dir).resolve()
     dest.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
-        entries = zf.infolist()
+        entries = [i for i in zf.infolist() if i.filename and not i.filename.startswith("__MACOSX/")]
         for info in entries:
             member_path = (dest / info.filename).resolve()
             if not member_path.is_relative_to(dest):
                 raise ValueError("update_unsafe_archive_path")
+        symlinks = []
+        # 阶段 1：先创建所有普通目录与普通文件（确保解压阶段绝不穿越任何刚创建的符号链接）
         for info in entries:
-            if not info.filename or info.filename.startswith("__MACOSX/"):
-                continue
-            target = dest / info.filename
             unix_mode = (info.external_attr >> 16) & 0o177777
             if _stat.S_ISLNK(unix_mode):
-                link_target = zf.read(info).decode("utf-8")
-                if os.path.isabs(link_target):
-                    raise ValueError("update_unsafe_symlink_target")
-                resolved_link = (target.parent / link_target).resolve()
-                if not resolved_link.is_relative_to(dest):
-                    raise ValueError("update_unsafe_symlink_target")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists() or target.is_symlink():
-                    target.unlink()
-                os.symlink(link_target, target)
-            elif info.is_dir() or _stat.S_ISDIR(unix_mode):
+                symlinks.append(info)
+                continue
+            target = dest / info.filename
+            if info.is_dir() or _stat.S_ISDIR(unix_mode):
                 target.mkdir(parents=True, exist_ok=True)
                 if sys.platform != "win32":
                     os.chmod(target, 0o755)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
+                if not target.parent.resolve().is_relative_to(dest):
+                    raise ValueError("update_unsafe_archive_path")
                 with zf.open(info, "r") as src_fh, open(target, "wb") as dst_fh:
                     shutil.copyfileobj(src_fh, dst_fh)
                 if sys.platform != "win32":
                     perm = unix_mode & 0o777
                     if perm:
                         os.chmod(target, 0o755 if (perm & 0o111) else 0o644)
+        # 阶段 2：统一创建符号链接，并在全部创建完毕后二次解析全图防止链式逃逸
+        created_links = []
+        for info in symlinks:
+            target = dest / info.filename
+            link_target = zf.read(info).decode("utf-8")
+            if os.path.isabs(link_target):
+                raise ValueError("update_unsafe_symlink_target")
+            if not target.parent.resolve().is_relative_to(dest):
+                raise ValueError("update_unsafe_symlink_target")
+            resolved_link = (target.parent / link_target).resolve()
+            if not resolved_link.is_relative_to(dest):
+                raise ValueError("update_unsafe_symlink_target")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            os.symlink(link_target, target)
+            created_links.append(target)
+        for link_path in created_links:
+            if not link_path.resolve().is_relative_to(dest):
+                raise ValueError("update_unsafe_symlink_target")
     return dest
 
 
@@ -205,23 +219,28 @@ def validate_staged_windows_dir(stage_dir):
 
 
 def build_macos_apply_script(target_app, staged_app, host_pid, service_pid, cleanup_dir):
-    """生成带原子备份、自动回滚与清理 quarantine 的独立 macOS 替换重启脚本。"""
+    """生成带同卷预备、原子 rename 切换、全进程退出确认与自动回滚的独立 macOS 更新脚本。"""
     t = shlex.quote(str(target_app))
     s = shlex.quote(str(staged_app))
     c = shlex.quote(str(cleanup_dir))
     backup = shlex.quote(f"{target_app}.backup.{os.getpid()}")
+    new_stage = shlex.quote(f"{target_app}.new.{os.getpid()}")
     return f"""#!/bin/sh
 set -u
 TARGET={t}
 STAGED={s}
 BACKUP={backup}
+NEW_STAGE={new_stage}
 CLEANUP={c}
 HOST_PID={int(host_pid)}
 SVC_PID={int(service_pid)}
 
-# 1. 请求当前宿主 App 优雅退出并等待进程与写锁完全释放
+# 1. 请求当前宿主与后端服务退出并等待进程与写锁完全释放
 if [ "$HOST_PID" -gt 1 ]; then
   kill -TERM "$HOST_PID" 2>/dev/null || true
+fi
+if [ "$SVC_PID" -gt 1 ]; then
+  kill -TERM "$SVC_PID" 2>/dev/null || true
 fi
 i=0
 while [ $i -lt 40 ]; do
@@ -234,24 +253,37 @@ while [ $i -lt 40 ]; do
 done
 if [ "$HOST_PID" -gt 1 ] && kill -0 "$HOST_PID" 2>/dev/null; then
   kill -KILL "$HOST_PID" 2>/dev/null || true
-  sleep 0.5
 fi
+if [ "$SVC_PID" -gt 1 ] && kill -0 "$SVC_PID" 2>/dev/null; then
+  kill -KILL "$SVC_PID" 2>/dev/null || true
+fi
+sleep 0.5
 
-# 2. 原子备份旧版并写入已校验的新版，任何一步失败自动无损回滚
-rm -rf "$BACKUP"
-if ! mv "$TARGET" "$BACKUP"; then
+# 2. 先复制到同卷临时 .app.new，再用极短原子 mv 切换，断电也不会留下残缺 .app
+rm -rf "$NEW_STAGE" "$BACKUP"
+if ! /usr/bin/ditto "$STAGED" "$NEW_STAGE"; then
+  rm -rf "$NEW_STAGE"
   exit 1
 fi
+/usr/bin/xattr -dr com.apple.quarantine "$NEW_STAGE" 2>/dev/null || true
 
-if /usr/bin/ditto "$STAGED" "$TARGET"; then
-  /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
-  rm -rf "$BACKUP" "$CLEANUP"
-  /usr/bin/open -n "$TARGET"
-  exit 0
+if ! mv "$TARGET" "$BACKUP"; then
+  rm -rf "$NEW_STAGE"
+  exit 1
+fi
+if mv "$NEW_STAGE" "$TARGET"; then
+  if /usr/bin/open -n "$TARGET"; then
+    rm -rf "$BACKUP" "$CLEANUP"
+    exit 0
+  else
+    rm -rf "$TARGET"
+    mv "$BACKUP" "$TARGET"
+    /usr/bin/open -n "$TARGET" 2>/dev/null || true
+    exit 1
+  fi
 else
-  rm -rf "$TARGET"
   mv "$BACKUP" "$TARGET"
-  /usr/bin/open -n "$TARGET"
+  /usr/bin/open -n "$TARGET" 2>/dev/null || true
   exit 1
 fi
 """
@@ -263,7 +295,7 @@ def _ps_single_quote(text):
 
 
 def build_windows_apply_script(target_dir, staged_dir, exe_name, current_pid, cleanup_dir):
-    """生成支持中文路径、原子备份回滚与返回码校验的 Windows PowerShell 更新脚本。"""
+    """生成仅替换受管单元（exe 与 _internal）、保留 campuskeep-base-dir.txt 与用户数据、支持原子回滚的 Windows PowerShell 更新脚本。"""
     t = _ps_single_quote(str(target_dir))
     s = _ps_single_quote(str(staged_dir))
     c = _ps_single_quote(str(cleanup_dir))
@@ -271,6 +303,7 @@ def build_windows_apply_script(target_dir, staged_dir, exe_name, current_pid, cl
     backup = _ps_single_quote(f"{target_dir}.backup.{os.getpid()}")
     log_path = _ps_single_quote(str(Path(cleanup_dir).parent / f"apply_update_{os.getpid()}.log"))
     return f"""$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $target = {t}
 $staged = {s}
 $cleanup = {c}
@@ -283,19 +316,33 @@ function Write-Log($msg) {{
   try {{ Add-Content -LiteralPath $logPath -Value ("[" + (Get-Date -Format 's') + "] " + $msg) -Encoding UTF8 }} catch {{}}
 }}
 
+Write-Log "updater started for pid=$targetPid target=$target"
+
 for ($i = 0; $i -lt 40; $i++) {{
   if ($targetPid -le 1) {{ break }}
   $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
   if (-not $proc) {{ break }}
-  Start-Sleep -Milliseconds 500
+  Start-Sleep -Milliseconds 300
 }}
 if ($targetPid -gt 1) {{
   $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
   if ($proc) {{
+    Write-Log "forcing exit of pid=$targetPid"
     try {{ Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }} catch {{}}
-    Start-Sleep -Seconds 1
+    for ($j = 0; $j -lt 15; $j++) {{
+      if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
+      Start-Sleep -Milliseconds 300
+    }}
   }}
 }}
+Start-Sleep -Milliseconds 500
+
+$targetExe = Join-Path $target $exeName
+$targetInternal = Join-Path $target '_internal'
+$stagedExe = Join-Path $staged $exeName
+$stagedInternal = Join-Path $staged '_internal'
+$backupExe = Join-Path $backup $exeName
+$backupInternal = Join-Path $backup '_internal'
 
 function Invoke-Rollback($reason) {{
   Write-Log ("$reason; rolling back from $backup")
@@ -303,51 +350,61 @@ function Invoke-Rollback($reason) {{
     Write-Log "backup missing at $backup"
     return $false
   }}
-  & robocopy $backup $target /E /IS /IT /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-  $rbCode = $LASTEXITCODE
-  if ($rbCode -ge 8) {{
-    Write-Log "rollback failed with exit code $rbCode; backup kept at $backup"
+  try {{
+    if (Test-Path -LiteralPath $targetInternal) {{ Remove-Item -LiteralPath $targetInternal -Recurse -Force -ErrorAction SilentlyContinue }}
+    if (Test-Path -LiteralPath $targetExe) {{ Remove-Item -LiteralPath $targetExe -Force -ErrorAction SilentlyContinue }}
+    if (Test-Path -LiteralPath $backupInternal) {{ Move-Item -LiteralPath $backupInternal -Destination $targetInternal -Force }}
+    if (Test-Path -LiteralPath $backupExe) {{ Move-Item -LiteralPath $backupExe -Destination $targetExe -Force }}
+    Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $targetExe) {{
+      Start-Process -FilePath $targetExe -WorkingDirectory $target
+    }}
+    return $true
+  }} catch {{
+    Write-Log ("rollback error: " + $_.Exception.Message)
     return $false
   }}
-  $exeFallback = Join-Path $target $exeName
-  if (Test-Path -LiteralPath $exeFallback) {{
-    try {{ Start-Process -FilePath $exeFallback }} catch {{}}
-  }}
-  return $true
 }}
 
 try {{
   if (Test-Path -LiteralPath $backup) {{
     Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
   }}
-  # 1. 同卷备份当前受管旧版（保留原样直至新版成功启动，绝不误删安装目录中无关文件）
-  & robocopy $target $backup /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-  if ($LASTEXITCODE -ge 8) {{
-    Write-Log "backup failed with exit code $LASTEXITCODE"
-    exit 1
+  New-Item -ItemType Directory -Force -Path $backup | Out-Null
+
+  # 1. 仅原子移走受管单元（CampusKeep.exe 与 _internal），保留同级 campuskeep-base-dir.txt 及用户数据，彻底消除新旧 DLL 混版
+  if (Test-Path -LiteralPath $targetInternal) {{
+    Move-Item -LiteralPath $targetInternal -Destination $backupInternal -Force
   }}
-  # 2. 覆盖写入已校验新版（不使用 /MIR，避免误删同目录无关文件；返回码 >= 8 判定失败并回滚）
-  & robocopy $staged $target /E /IS /IT /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+  if (Test-Path -LiteralPath $targetExe) {{
+    Move-Item -LiteralPath $targetExe -Destination $backupExe -Force
+  }}
+
+  # 2. 复制已校验的新版受管单元到位
+  & robocopy $stagedInternal $targetInternal /E /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
   if ($LASTEXITCODE -ge 8) {{
-    $ok = Invoke-Rollback "apply failed with exit code $LASTEXITCODE"
+    $ok = Invoke-Rollback "apply _internal failed with exit code $LASTEXITCODE"
     if (-not $ok) {{ exit 2 }}
     exit 1
   }}
-  # 3. 先启动新版进程并验证未立即闪退，再清理备份与 stage；缺失或闪退则回滚旧版
-  $exePath = Join-Path $target $exeName
-  if (-not (Test-Path -LiteralPath $exePath)) {{
-    $ok = Invoke-Rollback "new exe missing at $exePath"
+  Copy-Item -LiteralPath $stagedExe -Destination $targetExe -Force
+  if (-not (Test-Path -LiteralPath $targetExe)) {{
+    $ok = Invoke-Rollback "new exe missing at $targetExe"
     if (-not $ok) {{ exit 2 }}
     exit 1
   }}
-  $started = Start-Process -FilePath $exePath -PassThru
-  Start-Sleep -Milliseconds 1200
+
+  # 3. 启动新版并确认未立即闪退，再清理备份与暂存目录
+  Write-Log "launching updated exe: $targetExe"
+  $started = Start-Process -FilePath $targetExe -WorkingDirectory $target -PassThru
+  Start-Sleep -Milliseconds 1500
   if (-not $started -or $started.HasExited) {{
     $code = if ($started) {{ $started.ExitCode }} else {{ 'null' }}
     $ok = Invoke-Rollback "new exe exited prematurely (code=$code)"
     if (-not $ok) {{ exit 2 }}
     exit 1
   }}
+  Write-Log "update succeeded new_pid=$($started.Id)"
   Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $cleanup -Recurse -Force -ErrorAction SilentlyContinue
   try {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}
@@ -638,57 +695,85 @@ class AppUpdater:
 
     def apply_staged(self):
         with self._lock:
+            if self._state.get("status") == "applying":
+                return dict(self._state)
             staged = dict(self._staged) if self._staged else None
-        if not staged:
-            raise ValueError("update_not_staged")
-        target = staged["target"]
-        if not target.get("supported"):
-            raise ValueError(target.get("reason") or "update_inplace_unsupported")
+            if not staged:
+                raise ValueError("update_not_staged")
+            target = staged["target"]
+            if not target.get("supported"):
+                raise ValueError(target.get("reason") or "update_inplace_unsupported")
+            self._state.update(
+                status="applying",
+                message=f"正在应用 v{staged['version']} 并重启 CampusKeep…",
+            )
+            snap = dict(self._state)
 
-        self._update(status="applying", message=f"正在应用 v{staged['version']} 并重启 CampusKeep…")
-        if sys.platform == "darwin":
-            script_path = self.private_dir / "tmp" / f"apply_update_{os.getpid()}.sh"
-            script_text = build_macos_apply_script(
-                target_app=target["path"],
-                staged_app=staged["staged_path"],
-                host_pid=os.getppid(),
-                service_pid=os.getpid(),
-                cleanup_dir=staged["cleanup_dir"],
-            )
-            script_path.write_text(script_text, encoding="utf-8")
-            os.chmod(script_path, 0o700)
-            self.launch_guard_setter("updater_helper_script", str(script_path))
-            try:
-                subprocess.Popen(
-                    ["/bin/sh", str(script_path)],
-                    start_new_session=True,
-                    close_fds=True,
+        try:
+            if sys.platform == "darwin":
+                script_path = self.private_dir / "tmp" / f"apply_update_{os.getpid()}.sh"
+                script_path.parent.mkdir(parents=True, exist_ok=True)
+                script_text = build_macos_apply_script(
+                    target_app=target["path"],
+                    staged_app=staged["staged_path"],
+                    host_pid=os.getppid(),
+                    service_pid=os.getpid(),
+                    cleanup_dir=staged["cleanup_dir"],
                 )
-            finally:
-                self.launch_guard_setter("updater_helper_script", None)
-        elif sys.platform == "win32":
-            script_path = self.private_dir / "tmp" / f"apply_update_{os.getpid()}.ps1"
-            script_path.parent.mkdir(parents=True, exist_ok=True)
-            exe_name = Path(target.get("exe_path") or "CampusKeep.exe").name
-            script_text = build_windows_apply_script(
-                target_dir=target["path"],
-                staged_dir=staged["staged_path"],
-                exe_name=exe_name,
-                current_pid=os.getpid(),
-                cleanup_dir=staged["cleanup_dir"],
-            )
-            # UTF-8 with BOM 确保 Windows PowerShell 5.1 准确按 UTF-8 解析中文路径
-            script_path.write_text(script_text, encoding="utf-8-sig")
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-            from platform_compat import windows_system_exe
-            ps_exe = windows_system_exe("powershell.exe")
-            self.launch_guard_setter("updater_helper_script", str(script_path))
-            try:
-                subprocess.Popen(
-                    [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
-                    creationflags=flags,
-                    close_fds=True,
+                script_path.write_text(script_text, encoding="utf-8")
+                os.chmod(script_path, 0o700)
+                self.launch_guard_setter("updater_helper_script", str(script_path))
+                try:
+                    subprocess.Popen(
+                        ["/bin/sh", str(script_path)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+                finally:
+                    self.launch_guard_setter("updater_helper_script", None)
+            elif sys.platform == "win32":
+                script_path = self.private_dir / "tmp" / f"apply_update_{os.getpid()}.ps1"
+                script_path.parent.mkdir(parents=True, exist_ok=True)
+                exe_name = Path(target.get("exe_path") or "CampusKeep.exe").name
+                script_text = build_windows_apply_script(
+                    target_dir=target["path"],
+                    staged_dir=staged["staged_path"],
+                    exe_name=exe_name,
+                    current_pid=os.getpid(),
+                    cleanup_dir=staged["cleanup_dir"],
                 )
-            finally:
-                self.launch_guard_setter("updater_helper_script", None)
-        return self.snapshot()
+                # UTF-8 with BOM 确保 Windows PowerShell 5.1 准确按 UTF-8 解析中文路径
+                script_path.write_text(script_text, encoding="utf-8-sig")
+                # 严禁混用互斥的 CREATE_NO_WINDOW | DETACHED_PROCESS，必须显式接管 stdio 并传 -NonInteractive -InputFormat None
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                from platform_compat import windows_system_exe
+                ps_exe = windows_system_exe("powershell.exe")
+                self.launch_guard_setter("updater_helper_script", str(script_path))
+                try:
+                    subprocess.Popen(
+                        [ps_exe, "-NonInteractive", "-InputFormat", "None", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=flags,
+                        close_fds=True,
+                    )
+                finally:
+                    self.launch_guard_setter("updater_helper_script", None)
+                # 仅在真实冻结应用运行时触发 1.2 秒后主动退出释放 exe/_internal 文件句柄（单测下绝不终止测试进程）
+                if getattr(sys, "frozen", False):
+                    def _graceful_exit():
+                        time.sleep(1.2)
+                        try:
+                            self.wb.closed = True
+                        except Exception:
+                            pass
+                        os._exit(0)
+                    threading.Thread(target=_graceful_exit, daemon=True, name="campuskeep-updater-exit").start()
+        except Exception as exc:
+            self._update(status="failed", message=f"启动更新助手失败：{exc}")
+            raise
+        return snap

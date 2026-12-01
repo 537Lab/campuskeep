@@ -169,8 +169,13 @@ final class NativeNotificationCoordinator {
             guard self.defaults.bool(forKey:self.enabledKey) else {self.state("disabled");return}
             self.state("enabled")
             let now=self.clock()
-            let valid=plans.filter{$0.id.hasPrefix("rc5_") && $0.at.isFinite && $0.at>now-366*86400 && $0.at<now+366*86400}.prefix(60)
-            let wanted=Dictionary(valid.map{($0.id,$0)},uniquingKeysWith:{first,_ in first})
+            let futureOnly=plans.filter{$0.id.hasPrefix("rc5_") && $0.at.isFinite && $0.at>now && $0.at<now+366*86400}
+            var deduped:[String:NativeNotificationPlan]=[:]
+            for item in futureOnly {
+                if deduped[item.id]==nil { deduped[item.id]=item }
+            }
+            let valid=deduped.values.sorted{$0.at < $1.at}.prefix(60)
+            let wanted=Dictionary(uniqueKeysWithValues: valid.map{($0.id,$0)})
             self.desired=Set(wanted.keys)
             self.center.snapshot {pending,delivered in
                 guard revision==self.generation,self.defaults.bool(forKey:self.enabledKey) else {return}

@@ -12,8 +12,13 @@ from settings import config_path, data_root, load_config
 from platform_compat import safe_chmod
 
 
+def _sqlite_ro_uri(path):
+    """使用标准 URI 百分号编码构造 SQLite 只读 URI，兼容含 # 或 ? 的目录名。"""
+    return Path(path).resolve().as_uri() + "?mode=ro"
+
+
 def database_check(path):
-    connection = sqlite3.connect("file:" + str(path) + "?mode=ro", uri=True)
+    connection = sqlite3.connect(_sqlite_ro_uri(path), uri=True)
     try:
         return connection.execute("PRAGMA integrity_check").fetchone()[0]
     finally:
@@ -21,7 +26,7 @@ def database_check(path):
 
 
 def snapshot_database(source, target):
-    read = sqlite3.connect("file:" + str(source) + "?mode=ro", uri=True)
+    read = sqlite3.connect(_sqlite_ro_uri(source), uri=True)
     write = sqlite3.connect(str(target))
     try:
         read.backup(write)

@@ -280,6 +280,7 @@ class DesktopSync:
             'credential_unavailable': 'Canvas 连接暂不可读取，请在连接设置中允许访问；缓存仍可使用。',
             'credential_authorization_required': '请在连接设置中允许访问 Canvas 连接，再继续同步或获取文件。',
             'credential_access_denied': '钥匙串访问未获允许；可在连接设置中重新授权，缓存仍可使用。',
+            'dpapi_decrypt_failed': 'Windows 本机凭据无法解密（可能更换了系统用户或凭据文件损坏），请在连接设置中重新粘贴并保存 Canvas Access Token。',
             'credential_access_cancelled': '已取消钥匙串授权，本次未连接；缓存仍可使用。',
             'credential_missing': '未找到已保存的 Canvas 连接，请在连接设置中选择已有连接或保存新凭据。',
             'credential_authorization_pending': '请先完成当前 macOS 钥匙串授权；不会重复弹窗。',

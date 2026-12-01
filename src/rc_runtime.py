@@ -305,16 +305,23 @@ def check_launch(executable, argv):
     if getattr(_launch, "updater_helper_script", None):
         expected_script = Path(_launch.updater_helper_script).resolve()
         import settings
-        tmp_root = (Path(settings.base_dir()) / "tmp").resolve()
-        if expected_script.is_relative_to(tmp_root) and expected_script.is_file():
+        tmp_roots = [(Path(settings.base_dir()) / "tmp").resolve()]
+        cfg_env = (os.environ.get("CAMPUSKEEP_CONFIG") or "").strip()
+        if cfg_env:
+            tmp_roots.append((Path(cfg_env).resolve().parent / "tmp").resolve())
+        if any(expected_script.is_relative_to(r) for r in tmp_roots) and expected_script.is_file():
             if executable == "/bin/sh" and tuple(argv) == ("/bin/sh", str(_launch.updater_helper_script)):
                 return
             if sys.platform == "win32":
                 from platform_compat import windows_system_exe
                 ps_exe = windows_system_exe("powershell.exe")
+                allowed_ps_argvs = {
+                    (ps_exe, "-NonInteractive", "-InputFormat", "None", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(_launch.updater_helper_script)),
+                    (ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(_launch.updater_helper_script)),
+                }
                 if (str(executable or "").lower() == ps_exe.lower()
                         and expected_script.suffix.lower() == ".ps1"
-                        and tuple(argv) == (ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(_launch.updater_helper_script))):
+                        and tuple(argv) in allowed_ps_argvs):
                     return
     if getattr(_launch, "osascript_notify_argv", None):
         expected_argv = tuple(_launch.osascript_notify_argv)
@@ -802,7 +809,6 @@ def configure(wb):
                 return
             ds_done = ds.get('finished_at') if ds.get('status') in _PIPELINE_DONE_STATES else None
             if ds_done and ds_done != pipeline_seen['desktop']:
-                pipeline_seen['desktop'] = ds_done
                 # 若用户开启了「同步后自动总结新公告/全部」，后台按有界策略触发批量总结
                 try:
                     ai_cfg = wb.ai_organizer.snapshot()
@@ -815,20 +821,23 @@ def configure(wb):
                 if scope_ids:
                     try:
                         files.start({'consent': True, 'courses': scope_ids})
+                        pipeline_seen['desktop'] = ds_done
                         return
                     except Exception:
-                        pass
+                        return
+                pipeline_seen['desktop'] = ds_done
             fs_done = fs.get('finished_at') if fs.get('status') in _PIPELINE_DONE_STATES else None
             if fs_done and fs_done != pipeline_seen['files']:
-                pipeline_seen['files'] = fs_done
                 if auto_download_enabled():
                     try:
                         res = download.start_batch({'consent': True})
+                        pipeline_seen['files'] = fs_done
                         if isinstance(res, dict) and res.get('status') == 'available':
                             trigger_cloud_if_enabled()
                         return
                     except Exception:
-                        pass
+                        return
+                pipeline_seen['files'] = fs_done
                 trigger_cloud_if_enabled()
                 return
             fd_done = fd.get('finished_at') if fd.get('status') in _PIPELINE_DONE_STATES else None

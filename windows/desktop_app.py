@@ -237,11 +237,32 @@ def _find_window_icon() -> Optional[str]:
 
 
 def _ensure_webview2_loopback_bypass():
-    """确保 WebView2 始终直连本地回环地址，不受 Clash/V2Ray 等 Windows 系统全局代理干扰。"""
+    """确保 WebView2 始终直连本地回环地址，剔除 <-loopback> 反向规则并合并已有代理绕过配置。"""
+    import shlex
     existing = (os.environ.get('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS') or '').strip()
-    if '--proxy-bypass-list' not in existing:
-        bypass = '--proxy-bypass-list=127.0.0.1;localhost'
-        os.environ['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = f'{existing} {bypass}'.strip()
+    tokens = []
+    if existing:
+        try:
+            tokens = shlex.split(existing, posix=False)
+        except ValueError:
+            tokens = existing.split()
+    kept = []
+    bypass_items = []
+    for tok in tokens:
+        low = tok.lower()
+        if low.startswith('--proxy-bypass-list='):
+            val = tok.split('=', 1)[1].strip().strip('"').strip("'")
+            for part in val.replace(',', ';').split(';'):
+                p = part.strip()
+                if p and p.lower() != '<-loopback>':
+                    bypass_items.append(p)
+        else:
+            kept.append(tok)
+    for must in ('127.0.0.1', 'localhost', '[::1]'):
+        if all(x.lower() != must for x in bypass_items):
+            bypass_items.append(must)
+    kept.append('--proxy-bypass-list=' + ';'.join(bypass_items))
+    os.environ['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = ' '.join(kept)
 
 
 def _run_native_window(url: str, storage_dir: Path) -> bool:
@@ -338,7 +359,14 @@ def _resolve_windows_base_dir(cli_base_dir=None):
             except OSError:
                 pass
     if raw:
-        target = Path(raw).expanduser()
+        raw_path = Path(raw).expanduser()
+        if not raw_path.is_absolute():
+            if source == 'pointer_file':
+                exe_dir = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else HERE.parent
+                raw_path = exe_dir / raw_path
+            else:
+                raw_path = Path.cwd() / raw_path
+        target = Path(os.path.abspath(str(raw_path)))
         anchor = Path(target.anchor) if target.anchor else None
         if anchor is not None and not anchor.exists():
             raise RuntimeError(f'external_drive_missing:{target}')

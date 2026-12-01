@@ -90,7 +90,9 @@ def build_single_task_ics(task):
 
     note = str(task.get("note") or "").strip()
     url = str(task.get("source") or "").strip()
-    uid = f"campuskeep-task-{abs(hash(str(task.get('key') or summary)))}-{dt_start}@campuskeep.local"
+    import hashlib as _hashlib
+    stable_id = _hashlib.sha256(str(task.get("key") or summary).encode("utf-8")).hexdigest()[:24]
+    uid = f"campuskeep-task-{stable_id}@campuskeep.local"
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
@@ -217,8 +219,9 @@ class ReminderNotifier:
                 self._recent.append({"id": marker, "key": key, "title": label, "body": body, "at": int(now_ts)})
                 self._recent = self._recent[-20:]
         if changed:
-            # 保留最近 200 条提醒去重记录
-            trimmed = dict(sorted(notified.items(), key=lambda kv: kv[1], reverse=True)[:200])
+            # 按 8 天补发窗口自然淘汰过期记录，不硬裁 200 条导致 7 天内未完成提醒反复触发
+            cutoff = int(now_ts) - 8 * 86400
+            trimmed = {k: v for k, v in notified.items() if isinstance(v, (int, float)) and v >= cutoff}
             try:
                 with self.wb.lock:
                     self.wb.store.set_setting(NOTIFIED_KEY, trimmed)
