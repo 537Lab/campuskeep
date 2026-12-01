@@ -807,8 +807,9 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
             (occupied / "data").mkdir(parents=True)
             (occupied / "data" / "workbench.sqlite3").write_bytes(b"SQLite format 3\x00")
             wb = types.SimpleNamespace(root=cur / "data", lock=threading.RLock())
-            with self.assertRaises(ValueError) as ctx2:
-                storage_location.relocate_storage(wb, str(occupied), migrate_existing=True)
+            with patch.object(storage_location, "default_channel_root", return_value=root / "DefaultCh"):
+                with self.assertRaises(ValueError) as ctx2:
+                    storage_location.relocate_storage(wb, str(occupied), migrate_existing=True)
             self.assertEqual(str(ctx2.exception), "storage_target_has_existing_data")
 
         # 3. 验证 Windows 重启脚本清理继承环境变量
