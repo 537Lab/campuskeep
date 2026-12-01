@@ -13,6 +13,8 @@
 
   // 资料页状态
   let fileSearch = '';
+  let fileListLimit = 200;
+  let fileListContext = '';
   let fileCourseFilter = '';
   let fileCategory = 'all'; // 'all' | 'lectures' | 'assignments' | 'exams'
   let fileFolderKey = '';
@@ -47,7 +49,7 @@
   let cloudDetectedFolders = null; // null | Array<{provider,label,folder,exists}>
   let cloudDetectBusy = false;
   let settingsTab = 'sync'; // 'sync' | 'cloud' | 'ai' | 'appearance' | 'updates'
-  let updateBannerDismissed = false;
+  let dismissedUpdateKey = '';
   let autoUpdateCheckedOnce = false;
 
   // 新用户欢迎与配置引导状态
@@ -81,6 +83,11 @@
   let toastTimer = null;
   let localThemeOverride = null;
   let lastSingleUndo = null;
+  let singleUndoTimer = null;
+  let isComposing = false;
+  let deferredContentRender = false;
+  let activeRouteHash = location.hash;
+  let lastRenderedRouteKey = '';
   let syncPollTimer = null;
 
   // 同步串联队列状态（作业/动态 -> 官方文件夹目录 -> 可选自动下载缺失课件）
@@ -901,7 +908,15 @@
     }
   }
 
+  // 后代集合随树对象缓存，目录刷新后自然失效，避免逐文件重复遍历。
+  const folderDescendantsCache = new WeakMap();
   function descendantFolderKeys(rootKey, byKey) {
+    let cache = folderDescendantsCache.get(byKey);
+    if (!cache) {
+      cache = new Map();
+      folderDescendantsCache.set(byKey, cache);
+    }
+    if (cache.has(rootKey)) return cache.get(rootKey);
     const out = new Set([rootKey]);
     const stack = [byKey.get(rootKey)];
     while (stack.length) {
@@ -914,6 +929,7 @@
         }
       }
     }
+    cache.set(rootKey, out);
     return out;
   }
 
@@ -1145,7 +1161,7 @@
         }
         syncNativeReminders();
         applyTheme();
-        renderAll();
+        renderAll({ background: true });
         pageDidRender();
         // 若已开启自动下载且检测到少量新课件尚未缓存（排除近期刚尝试失败的受限文件），静默启动增量下载补齐
         if (!autoDlBackfillAttempted && !S?.demo_semester && S?.workspace_preferences?.auto_download_files !== false
@@ -1192,8 +1208,9 @@
       for (const k of ['desktop_sync', 'file_sync', 'file_download', 'cloud_sync', 'app_update', 'auto_sync', 'notifications', 'ai_settings', 'storage']) {
         if (value[k] !== undefined) S[k] = value[k];
       }
-      renderAll();
-      if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
+      renderAll({ background: true });
+      const syncBody = $('#sync-modal-body');
+      if ($('#modal')?.open && syncBody && !isComposing && !syncBody.contains(document.activeElement)) renderSyncModalInner();
       const needFullRefresh = (
         (prevDs === 'running' && S.desktop_sync?.status !== 'running')
         || (S.desktop_sync?.finished_at && S.desktop_sync.finished_at !== prevDsAt)
@@ -1276,7 +1293,8 @@
 
   // ==================== 路由与侧栏 ====================
   function parseRoute() {
-    const hash = location.hash.slice(1) || 'due';
+    if (!draftState?.dirty) activeRouteHash = location.hash;
+    const hash = (activeRouteHash || '').slice(1) || 'due';
     const [rawPage, qs] = hash.split('?');
     const page = (rawPage === 'overview' || rawPage === 'tasks' || !rawPage) ? 'due' : rawPage;
     return { page, q: new URLSearchParams(qs || '') };
@@ -1426,6 +1444,8 @@
 
   function renderOnboardingBanner() {
     if (S?.demo_semester) return '';
+    const prefs = S?.workspace_preferences || {};
+    if (prefs.welcome_dismissed === true) return '';
     const connSaved = hasConfiguredCanvas();
     const hasCourses = courses().length > 0;
     const avail = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
@@ -1438,10 +1458,10 @@
         <div class="row-actions">
           <button type="button" class="btn btn-xs btn-primary" data-open-welcome-wizard="0">打开配置引导</button>
           <button type="button" class="btn btn-xs btn-soft" id="open-canvas-setup">直接填凭据</button>
+          <button type="button" class="btn btn-xs btn-ghost" id="onboard-dismiss">稍后提醒</button>
         </div>
       </div>`;
     }
-    const prefs = S?.workspace_preferences || {};
     const autoMode = S?.auto_sync?.mode || 'manual';
     const cloudType = S?.cloud_sync?.config?.type || 'disabled';
     // 已关闭引导、或已开启自动本地下载/自动同步/云盘同步时，绝不重复打扰
@@ -1492,11 +1512,31 @@
     </div>`;
   }
 
+  function clearSingleUndo(redraw = true) {
+    clearTimeout(singleUndoTimer);
+    singleUndoTimer = null;
+    lastSingleUndo = null;
+    // 即使正在输入而延迟整页重绘，也立即移除过期入口。
+    document.querySelectorAll('.undo-bar').forEach((bar) => bar.remove());
+    if (redraw) renderAll({ background: true });
+  }
+
+  function setSingleUndo(item) {
+    clearTimeout(singleUndoTimer);
+    lastSingleUndo = item;
+    singleUndoTimer = setTimeout(() => {
+      if (lastSingleUndo === item) clearSingleUndo();
+    }, 8000);
+  }
+
   function renderUndoBanner() {
     if (!lastSingleUndo) return '';
     return `<div class="undo-bar" role="status">
-      <span>已更新「${E(lastSingleUndo.title)}」</span>
-      <button type="button" id="undo-action" class="btn btn-xs btn-primary" data-single-undo="true">撤销</button>
+      <span>${lastSingleUndo.failed ? '撤销失败，可重试' : '已更新'}「${E(lastSingleUndo.title)}」</span>
+      <div class="row-actions">
+        <button type="button" id="undo-action" class="btn btn-xs btn-primary" data-single-undo="true"${lastSingleUndo.pending ? ' disabled' : ''}>${lastSingleUndo.pending ? '正在撤销…' : '撤销'}</button>
+        <button type="button" id="dismiss-undo-action" class="btn btn-xs btn-ghost" aria-label="关闭撤销通知" title="关闭">×</button>
+      </div>
     </div>`;
   }
 
@@ -1732,8 +1772,17 @@
     return { subFolders, directFiles, parentKey, shellKey: shell?.key || '' };
   }
 
+  function renderFileListHtml(rows) {
+    return `<div class="files-list">${rows.slice(0, fileListLimit).map(renderFileRowHtml).join('')}</div>${rows.length > fileListLimit ? `<div class="files-load-more"><button type="button" class="btn btn-sm btn-soft" id="files-load-more-btn">显示更多（剩余 ${rows.length - fileListLimit} 份）</button></div>` : ''}`;
+  }
+
   function renderTwoPaneFilesHtml(overrideScope = null) {
     const scope = overrideScope !== null ? overrideScope : fileCourseFilter;
+    const context = JSON.stringify([scope, fileFolderKey, fileSearch, fileCategory, fileOnlyAvail]);
+    if (context !== fileListContext) {
+      fileListContext = context;
+      fileListLimit = 200;
+    }
     const { scoped, rows, tree } = filteredFiles(overrideScope);
     const fd = S?.file_download || {};
     const dlRunning = fd.status === 'running';
@@ -1773,7 +1822,7 @@
         </div>
       `;
       mainBodyHtml = rows.length
-        ? `<div class="files-list">${rows.slice(0, 200).map(renderFileRowHtml).join('')}</div>${rows.length > 200 ? `<p class="meta">仅显示前 200 项，请缩小搜索范围。</p>` : ''}`
+        ? renderFileListHtml(rows)
         : '<div class="empty-card"><strong>没有匹配文件</strong></div>';
     } else if (!scope) {
       // 未选课程时：展示各门课的官方根目录卡片（像网盘首页，绝不把 2000 个文件堆成平铺列表）
@@ -1804,8 +1853,9 @@
       const { subFolders, directFiles, parentKey } = directDirectoryContent(scope, fileFolderKey, tree);
       const crumbs = fileFolderKey ? folderBreadcrumb(fileFolderKey, tree.byKey) : [];
       const curNode = fileFolderKey ? tree.byKey.get(fileFolderKey) : null;
-      const curScopeFiles = fileFolderKey
-        ? scoped.filter((f) => descendantFolderKeys(fileFolderKey, tree.byKey).has(f.folder_key))
+      const currentFolderKeys = fileFolderKey ? descendantFolderKeys(fileFolderKey, tree.byKey) : null;
+      const curScopeFiles = currentFolderKeys
+        ? scoped.filter((f) => currentFolderKeys.has(f.folder_key))
         : scoped;
       missingInView = curScopeFiles.filter((f) => f.status !== 'AVAILABLE' && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
 
@@ -1849,7 +1899,7 @@
         : '';
 
       const filesHtml = directFiles.length
-        ? `<div class="files-list">${directFiles.slice(0, 200).map(renderFileRowHtml).join('')}</div>${directFiles.length > 200 ? `<p class="meta">当前目录共 ${directFiles.length.toLocaleString()} 份文件，已展示前 200 份；可在上方搜索框快速定位单个文件。</p>` : ''}`
+        ? renderFileListHtml(directFiles)
         : '';
 
       mainBodyHtml = (foldersHtml || filesHtml)
@@ -3406,10 +3456,41 @@
     `);
   }
 
-  function renderAll() {
+  function contentHasInputFocus() {
+    const active = document.activeElement;
+    return Boolean(active?.matches('input, textarea, select') && $('#content')?.contains(active));
+  }
+
+  function mainScrollContainer(content) {
+    if (typeof getComputedStyle === 'function') {
+      for (let node = content; node && node !== document.body; node = node.parentElement) {
+        if (/(auto|scroll|overlay)/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight) return node;
+      }
+    }
+    return document.scrollingElement || document.documentElement || { scrollTop: 0 };
+  }
+
+  function flushDeferredRender() {
+    // 等焦点真正离开与组合输入最终提交后再绘制，避免在失焦事件中抢走新焦点。
+    setTimeout(() => {
+      if (deferredContentRender && !isComposing && !contentHasInputFocus()) renderAll({ background: true });
+    }, 0);
+  }
+
+  function renderAll({ background = false } = {}) {
     if (!S) return;
     routeState = parseRoute();
     renderSidebar();
+    if (isComposing || (background && contentHasInputFocus())) {
+      deferredContentRender = true;
+      return;
+    }
+    deferredContentRender = false;
+    const content = $('#content');
+    const nextRouteKey = `${routeState.page}?${routeState.q.toString()}`;
+    const routeChanged = Boolean(lastRenderedRouteKey && lastRenderedRouteKey !== nextRouteKey);
+    const scrollContainer = mainScrollContainer(content);
+    const scrollTop = routeChanged ? 0 : (scrollContainer.scrollTop || 0);
 
     let view;
     if (routeState.page === 'files') view = renderFilesPage();
@@ -3423,7 +3504,6 @@
     const badge = $('#context-badge');
     const headerActions = $('#header-actions');
     const banner = $('#banner');
-    const content = $('#content');
 
     if (title) title.textContent = view.title || 'CampusKeep';
     if (badge) {
@@ -3436,7 +3516,7 @@
     }
     if (headerActions) headerActions.innerHTML = view.actionsHtml || '';
     const upd = S?.app_update || {};
-    const showUpdBanner = !S?.demo_semester && !updateBannerDismissed
+    const showUpdBanner = !S?.demo_semester && dismissedUpdateKey !== `${upd.latest_version}:${upd.status}`
       && (upd.available || upd.status === 'downloading' || upd.status === 'verifying' || upd.status === 'ready');
     const updBannerHtml = showUpdBanner ? `<div class="update-banner">
       <div class="update-banner-text">
@@ -3475,6 +3555,9 @@
       }
     }
     applyCustomVisualProps(document);
+    lastRenderedRouteKey = nextRouteKey;
+    const targetScrollContainer = mainScrollContainer(content);
+    targetScrollContainer.scrollTop = routeChanged ? 0 : scrollTop;
   }
 
   // ==================== 新用户欢迎与配置引导 ====================
@@ -4199,6 +4282,19 @@
     fn();
   }
 
+  function navigateTo(hash, prepare = () => {}) {
+    guardDirtyAndRun(() => {
+      prepare();
+      clearSingleUndo(false);
+      drawer = null;
+      draftState = null;
+      renderDrawer();
+      const nextHash = `#${String(hash).replace(/^#/, '')}`;
+      if (location.hash !== nextHash) location.hash = nextHash;
+      else renderAll();
+    });
+  }
+
   function openTask(key) {
     guardDirtyAndRun(() => {
       drawer = { kind: 'task', key };
@@ -4260,9 +4356,10 @@
     const prev = taskSaveChains.get(key) || Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
     taskSaveChains.set(key, next);
-    next.finally(() => {
+    const cleanup = () => {
       if (taskSaveChains.get(key) === next) taskSaveChains.delete(key);
-    });
+    };
+    next.then(cleanup, cleanup);
     return next;
   }
 
@@ -4278,8 +4375,9 @@
       }
       try {
         const res = await api(body);
-        if (t && typeof res?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res.personal_revision)) {
-          t.personal_revision = res.personal_revision;
+        const current = tasks().find((x) => x.key === key);
+        if (current && typeof res?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res.personal_revision)) {
+          current.personal_revision = res.personal_revision;
         }
         return res;
       } catch (err) {
@@ -4291,8 +4389,9 @@
             retryBody.expected_revision = t2.personal_revision;
           }
           const res2 = await api(retryBody);
-          if (t2 && typeof res2?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res2.personal_revision)) {
-            t2.personal_revision = res2.personal_revision;
+          const current = tasks().find((x) => x.key === key);
+          if (current && typeof res2?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res2.personal_revision)) {
+            current.personal_revision = res2.personal_revision;
           }
           return res2;
         }
@@ -4310,7 +4409,8 @@
     taskOpSeq.set(key, mySeq);
     // 乐观更新：一帧内立刻反馈勾选状态与撤销条，按 key 串行化提交且仅最新操作允许回滚
     t.status = nextStatus;
-    lastSingleUndo = { key, title: t.title, patch: { status: prevStatus } };
+    const undoItem = { key, title: t.title, patch: { status: prevStatus } };
+    setSingleUndo(undoItem);
     renderAll();
     toast(nextStatus === 'done' ? '已标为已处理' : '已恢复待交');
     try {
@@ -4318,8 +4418,9 @@
       if (taskOpSeq.get(key) === mySeq) syncNativeReminders();
     } catch (err) {
       if (taskOpSeq.get(key) === mySeq) {
-        t.status = prevStatus;
-        if (lastSingleUndo?.key === key) lastSingleUndo = null;
+        const current = tasks().find((x) => x.key === key);
+        if (current) current.status = prevStatus;
+        if (lastSingleUndo === undoItem) clearSingleUndo(false);
         renderAll();
         toast(`更新失败：${humanError(err)}`);
       }
@@ -4368,9 +4469,17 @@
 
     const goBtn = el.closest('[data-go]');
     if (goBtn) {
-      if (goBtn.hasAttribute('data-close-drawer')) { drawer = null; draftState = null; }
-      if (goBtn.hasAttribute('data-close-modal')) { closeModal(); }
-      location.hash = goBtn.dataset.go;
+      e?.preventDefault?.();
+      navigateTo(goBtn.dataset.go, () => {
+        if (goBtn.hasAttribute('data-close-modal')) closeModal();
+      });
+      return;
+    }
+
+    const routeLink = el.closest('a[href^="#"]');
+    if (routeLink && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && (!routeLink.target || routeLink.target === '_self')) {
+      e?.preventDefault?.();
+      navigateTo(routeLink.getAttribute('href'));
       return;
     }
 
@@ -4417,7 +4526,7 @@
     if (wizGotoBtn) {
       const dest = wizGotoBtn.dataset.wizardGoto;
       await closeWelcomeWizard(true);
-      if (dest) location.hash = dest;
+      if (dest) navigateTo(dest);
       return;
     }
     const schoolPickBtn = el.closest('[data-school-pick]');
@@ -4501,6 +4610,7 @@
     }
 
     if (el.closest('[data-close-drawer]') || el.id === 'drawer-layer') {
+      e?.preventDefault?.();
       guardDirtyAndRun(() => { drawer = null; draftState = null; renderDrawer(); });
       return;
     }
@@ -4577,26 +4687,38 @@
       return;
     }
 
+    if (el.closest('#dismiss-undo-action')) {
+      clearSingleUndo();
+      return;
+    }
+
     if (el.closest('#undo-action') && lastSingleUndo) {
       const item = lastSingleUndo;
-      lastSingleUndo = null;
-      const t = tasks().find((x) => x.key === item.key);
-      const prevStatus = t ? t.status : null;
+      if (item.pending) return;
+      clearTimeout(singleUndoTimer);
+      singleUndoTimer = null;
+      item.pending = true;
+      item.failed = false;
       const mySeq = (taskOpSeq.get(item.key) || 0) + 1;
       taskOpSeq.set(item.key, mySeq);
-      if (t && item.patch?.status !== undefined) t.status = item.patch.status;
       renderAll();
-      toast('已撤销');
       try {
-        await saveTaskPatch(item.key, item.patch, false, mySeq);
-        if (taskOpSeq.get(item.key) === mySeq) syncNativeReminders();
-      } catch (err) {
-        if (taskOpSeq.get(item.key) === mySeq) {
-          if (t && prevStatus !== null) t.status = prevStatus;
-          lastSingleUndo = item;
-          renderAll();
-          toast(humanError(err));
+        const result = await saveTaskPatch(item.key, item.patch, false, mySeq);
+        if (!result?.superseded && taskOpSeq.get(item.key) === mySeq) {
+          const current = tasks().find((x) => x.key === item.key);
+          if (current && item.patch?.status !== undefined) current.status = item.patch.status;
+          syncNativeReminders();
         }
+        if (lastSingleUndo === item) clearSingleUndo();
+        toast(result?.superseded ? '已有更新操作，保留最新状态' : '已撤销');
+      } catch (err) {
+        if (lastSingleUndo === item) {
+          // 请求失败时保留重试入口，不再自动倒计时；新操作、关闭或换页仍会收起。
+          item.pending = false;
+          item.failed = true;
+          renderAll({ background: true });
+        }
+        toast(`撤销失败，请重试：${humanError(err)}`);
       }
       return;
     }
@@ -4676,6 +4798,12 @@
     if (dueCourseBtn) { dueCourseFilter = dueCourseBtn.dataset.dueCourse; renderAll(); return; }
 
     // 资料页双栏切换
+    if (el.closest('#files-load-more-btn')) {
+      fileListLimit += 200;
+      renderAll();
+      return;
+    }
+
     if (el.closest('#reset-file-browse')) {
       fileSearch = '';
       fileCategory = 'all';
@@ -4684,14 +4812,12 @@
     }
     const jumpFolderBtn = el.closest('[data-jump-course-folder]');
     if (jumpFolderBtn) {
-      fileCourseFilter = jumpFolderBtn.dataset.jumpCourseFolder || '';
-      fileFolderKey = jumpFolderBtn.dataset.jumpFolderKey || '';
-      fileCategory = 'all';
-      fileSearch = '';
-      drawer = null;
-      draftState = null;
-      location.hash = 'files';
-      renderAll();
+      navigateTo('files', () => {
+        fileCourseFilter = jumpFolderBtn.dataset.jumpCourseFolder || '';
+        fileFolderKey = jumpFolderBtn.dataset.jumpFolderKey || '';
+        fileCategory = 'all';
+        fileSearch = '';
+      });
       return;
     }
     const fcBtn = el.closest('[data-file-course]');
@@ -4995,9 +5121,9 @@
 
     const settingsTabBtn = el.closest('[data-settings-tab]');
     if (settingsTabBtn) {
-      settingsTab = settingsTabBtn.dataset.settingsTab;
-      location.hash = `settings?tab=${settingsTab}`;
-      renderAll();
+      navigateTo(`settings?tab=${settingsTabBtn.dataset.settingsTab}`, () => {
+        settingsTab = settingsTabBtn.dataset.settingsTab;
+      });
       return;
     }
 
@@ -5054,7 +5180,8 @@
     }
 
     if (el.closest('#dismiss-update-banner')) {
-      updateBannerDismissed = true;
+      const upd = S?.app_update || {};
+      dismissedUpdateKey = `${upd.latest_version}:${upd.status}`;
       renderAll();
       return;
     }
@@ -5505,6 +5632,13 @@
       return;
     }
   });
+
+  document.addEventListener('compositionstart', () => { isComposing = true; });
+  document.addEventListener('compositionend', () => {
+    isComposing = false;
+    flushDeferredRender();
+  });
+  document.addEventListener('focusout', flushDeferredRender);
 
   document.addEventListener('input', (e) => {
     const t = e.target;
@@ -5965,6 +6099,7 @@
   });
 
   document.addEventListener('keydown', (e) => {
+    if (isComposing || e.isComposing) return;
     if (e.key === 'Escape' && drawer && !$('#modal')?.open && !$('#welcome-wizard')?.open && !$('#cmdk-dialog')?.open) {
       guardDirtyAndRun(() => { drawer = null; draftState = null; renderDrawer(); });
     }
@@ -6008,7 +6143,23 @@
     }
   });
 
-  window.addEventListener('hashchange', () => { if (S) renderAll(); });
+  window.addEventListener('hashchange', () => {
+    const nextHash = location.hash;
+    if (nextHash === activeRouteHash) return;
+    if (draftState?.dirty) {
+      // 前进、后退和外部脚本也必须先确认；恢复地址不触发新的路由事件。
+      if (typeof history !== 'undefined' && history.replaceState) {
+        history.replaceState(history.state, '', `${location.pathname}${location.search}${activeRouteHash}`);
+      }
+      guardDirtyAndRun(() => { location.hash = nextHash; });
+      return;
+    }
+    activeRouteHash = nextHash;
+    clearSingleUndo(false);
+    drawer = null;
+    draftState = null;
+    if (S) renderAll();
+  });
   window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
     if (currentThemeChoice() === 'system') applyTheme('system');
   });

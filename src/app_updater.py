@@ -315,6 +315,7 @@ $backup = {backup}
 $exeName = {e}
 $logPath = {log_path}
 $targetPid = {int(current_pid)}
+$movedUnits = @()
 
 function Write-Log($msg) {{
   try {{ Add-Content -LiteralPath $logPath -Value ("[" + (Get-Date -Format 's') + "] " + $msg) -Encoding UTF8 }} catch {{}}
@@ -355,10 +356,17 @@ function Invoke-Rollback($reason) {{
     return $false
   }}
   try {{
-    if (Test-Path -LiteralPath $targetInternal) {{ Remove-Item -LiteralPath $targetInternal -Recurse -Force -ErrorAction SilentlyContinue }}
-    if (Test-Path -LiteralPath $targetExe) {{ Remove-Item -LiteralPath $targetExe -Force -ErrorAction SilentlyContinue }}
-    if (Test-Path -LiteralPath $backupInternal) {{ Move-Item -LiteralPath $backupInternal -Destination $targetInternal -Force }}
-    if (Test-Path -LiteralPath $backupExe) {{ Move-Item -LiteralPath $backupExe -Destination $targetExe -Force }}
+    foreach ($unit in $movedUnits) {{
+      $savedUnit = Join-Path $backup $unit
+      $targetUnit = Join-Path $target $unit
+      # 只有本次已成功备份且备份仍存在的单元才允许删除目标并恢复。
+      if (Test-Path -LiteralPath $savedUnit) {{
+        if (Test-Path -LiteralPath $targetUnit) {{ Remove-Item -LiteralPath $targetUnit -Recurse -Force -ErrorAction Stop }}
+        Move-Item -LiteralPath $savedUnit -Destination $targetUnit -Force
+      }} else {{
+        throw "rollback backup missing for $unit"
+      }}
+    }}
     Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $targetExe) {{
       Start-Process -FilePath $targetExe -WorkingDirectory $target
@@ -379,9 +387,11 @@ try {{
   # 1. 仅原子移走受管单元（CampusKeep.exe 与 _internal），保留同级 campuskeep-base-dir.txt 及用户数据，彻底消除新旧 DLL 混版
   if (Test-Path -LiteralPath $targetInternal) {{
     Move-Item -LiteralPath $targetInternal -Destination $backupInternal -Force
+    $movedUnits += '_internal'
   }}
   if (Test-Path -LiteralPath $targetExe) {{
     Move-Item -LiteralPath $targetExe -Destination $backupExe -Force
+    $movedUnits += $exeName
   }}
 
   # 2. 复制已校验的新版受管单元到位

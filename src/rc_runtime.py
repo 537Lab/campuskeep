@@ -879,7 +879,6 @@ def configure(wb):
             import sync as sync_mod
             import settings as settings_mod
             import bridge_runtime
-            orig_load = settings_mod.load_config
             rclone_bin = None
             try:
                 if cfg.get('type') == 'folder' and cloud_folder_root is not None:
@@ -887,20 +886,25 @@ def configure(wb):
                     if not cloud_folder_root.exists():
                         cloud_folder_root.mkdir(parents=False, exist_ok=True)
                 if cfg.get('type') == 'rclone':
-                    def _cloud_load_config():
-                        try:
-                            base_cfg = dict(orig_load())
-                        except Exception:
-                            base_cfg = {}
-                        base_cfg['data_root'] = str(wb.root)
-                        base_cfg['cloud_adapter'] = cfg
-                        return base_cfg
-                    settings_mod.load_config = _cloud_load_config
-                    rclone_bin = bridge_runtime._binary()
-                    _launch.cloud_rclone_bin = rclone_bin
-                with manual_network():
-                    adapter = sync_mod.cloud_adapter(cfg)
-                    outcome = adapter.publish(wb.root)
+                    try:
+                        base_cfg = dict(settings_mod.load_config())
+                    except Exception:
+                        base_cfg = {'canvas_url': settings_mod.canvas_url()}
+                    base_cfg['data_root'] = str(wb.root)
+                    base_cfg['cloud_adapter'] = cfg
+                    # 桥接层动态读取配置，覆盖必须限定在上传线程整个调用期间。
+                    with settings_mod.override_config(base_cfg):
+                        rclone_bin = bridge_runtime._binary()
+                        _launch.cloud_rclone_bin = rclone_bin
+                        with manual_network():
+                            outcome = sync_mod.cloud_adapter(cfg).publish(wb.root)
+                else:
+                    with manual_network():
+                        outcome = sync_mod.cloud_adapter(cfg).publish(wb.root)
+                expected = ('remote_check_passed' if cfg.get('type') == 'rclone'
+                            else 'local_mirror_written_remote_unverified')
+                if outcome != expected:
+                    raise ValueError('cloud_sync_unexpected_outcome: ' + str(outcome))
                 with cloud_guard:
                     cloud_runtime.update(
                         status='success',
@@ -913,7 +917,7 @@ def configure(wb):
             finally:
                 _cloud_write.root = None
                 _launch.cloud_rclone_bin = None
-                settings_mod.load_config = orig_load
+
         threading.Thread(target=worker, daemon=True).start()
         return {'ok': True, 'cloud_sync': cloud_snapshot()}
 

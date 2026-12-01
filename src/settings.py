@@ -4,12 +4,15 @@ import json
 import math
 import os
 import sys
+import threading
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 APP_NAME = "CampusKeep"
-VERSION = "6.10.25"
+VERSION = "6.10.26"
 IDENTIFIER_PREFIX = "io.github.537lab.campuskeep"
 BUNDLE_IDENTIFIER = IDENTIFIER_PREFIX + ".app"
 APP_BUNDLE_NAME = "CampusKeep.app"
@@ -65,11 +68,32 @@ def canvas_token_service():
     return credential_namespace() + '.canvas-token' if configured_channel() else TOKEN_SERVICE
 
 
+_CONFIG_LOCAL = threading.local()
+
+
+@contextmanager
+def override_config(config):
+    """仅覆盖当前线程的配置快照，支持嵌套与异常退出恢复。"""
+    previous = getattr(_CONFIG_LOCAL, "config", None)
+    _CONFIG_LOCAL.config = deepcopy(config)
+    try:
+        yield
+    finally:
+        if previous is None:
+            del _CONFIG_LOCAL.config
+        else:
+            _CONFIG_LOCAL.config = previous
+
+
 def load_config():
-    path = config_path()
-    if not path.is_file():
-        raise ValueError("config_missing: run install.py or copy config.example.json")
-    config = json.loads(path.read_text(encoding="utf-8"))
+    override = getattr(_CONFIG_LOCAL, "config", None)
+    if override is not None:
+        config = deepcopy(override)
+    else:
+        path = config_path()
+        if not path.is_file():
+            raise ValueError("config_missing: run install.py or copy config.example.json")
+        config = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(config,dict): raise ValueError('config_must_be_object')
     url = str(config.get("canvas_url", "")).rstrip("/")
     parsed = urlsplit(url)

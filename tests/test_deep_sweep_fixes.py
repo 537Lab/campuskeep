@@ -822,6 +822,94 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
         self.assertIn("taskOpSeq.get(key) === mySeq", js)
         self.assertIn("S.desktop_sync.finished_at !== prevDsAt", js)
 
+    def test_v61026_holistic_ux_and_architecture_fixes(self):
+        """回归验证 v6.10.26 双端整体体验与架构修复：撤销条自动关闭/可手动叉掉、冷启动异步扫盘、线程局部配置隔离、Windows 安全回滚与 macOS WKUIDelegate。"""
+        import app_updater
+        import settings
+        import storage_location
+
+        # 1. 验证 storage_snapshot 冷启动异步估算真正不阻塞：扫描被阻塞时立即返回 calculating=True，释放后后台落盘
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True)
+            (data_dir / "sample.bin").write_bytes(b"x" * 2048)
+            wb = types.SimpleNamespace(root=data_dir, lock=threading.RLock())
+            with storage_location._STORAGE_STATE_LOCK:
+                storage_location._SIZE_CACHE.update(root=None, ts=0.0, bytes=0)
+            started = threading.Event()
+            release = threading.Event()
+            real_scan = storage_location._scan_dir_size
+
+            def _slow_scan(p, max_files=None):
+                if max_files is not None:
+                    started.set()
+                    release.wait(timeout=3.0)
+                return real_scan(p, max_files=max_files)
+
+            with patch.object(storage_location, "default_channel_root", return_value=root), \
+                 patch.object(storage_location, "_scan_dir_size", side_effect=_slow_scan):
+                snap1 = storage_location.storage_snapshot(wb)
+                self.assertTrue(snap1["used_bytes_calculating"])
+                self.assertTrue(started.wait(timeout=2.0), "后台扫描线程应已启动")
+                release.set()
+                worker = storage_location._SIZE_WORKER
+                if worker is not None:
+                    worker.join(timeout=3.0)
+                snap2 = storage_location.storage_snapshot(wb)
+            self.assertFalse(snap2["used_bytes_calculating"])
+            self.assertGreaterEqual(snap2["used_bytes"], 2048)
+            self.assertGreaterEqual(storage_location._dir_size_bounded(data_dir, use_cache=False), 2048)
+
+        # 2. 验证 settings.override_config 线程隔离、支持嵌套且异常后完整恢复
+        fake_cfg = {"canvas_url": "https://canvas.example.edu", "data_root": "/tmp/ck-a"}
+        fake_cfg_inner = {"canvas_url": "https://canvas.example.edu", "data_root": "/tmp/ck-b"}
+        other_thread_saw_override = []
+
+        def _probe_other_thread():
+            other_thread_saw_override.append(getattr(settings._CONFIG_LOCAL, "config", None))
+
+        with settings.override_config(fake_cfg):
+            self.assertEqual(settings.load_config()["data_root"], "/tmp/ck-a")
+            t = threading.Thread(target=_probe_other_thread)
+            t.start()
+            t.join()
+            self.assertEqual(other_thread_saw_override, [None])
+            try:
+                with settings.override_config(fake_cfg_inner):
+                    self.assertEqual(settings.load_config()["data_root"], "/tmp/ck-b")
+                    raise RuntimeError("boom")
+            except RuntimeError:
+                pass
+            self.assertEqual(settings.load_config()["data_root"], "/tmp/ck-a")
+        self.assertIsNone(getattr(settings._CONFIG_LOCAL, "config", None))
+
+        # 3. 验证 Windows 更新回滚脚本仅恢复 $movedUnits，避免误删未备份目标
+        ps = app_updater.build_windows_apply_script(
+            Path("C:/Apps/CampusKeep"), Path("C:/Temp/staging"),
+            "CampusKeep.exe", 1234, Path("C:/Temp/cleanup"),
+        )
+        self.assertIn("$movedUnits = @()", ps)
+        self.assertIn("foreach ($unit in $movedUnits)", ps)
+
+        # 4. 验证前端撤销条自动收起/手动关闭、IME 与输入焦点保护、更新横幅分阶段关闭与文件渐进展开
+        js = (REPO / "src" / "web" / "app.js").read_text(encoding="utf-8")
+        for token in (
+            "dismiss-undo-action",
+            "singleUndoTimer",
+            "isComposing",
+            "dismissedUpdateKey",
+            "files-load-more-btn",
+            "typeof getComputedStyle === 'function'",
+        ):
+            self.assertIn(token, js)
+
+        # 5. 验证 macOS DesktopHost 实现 WKUIDelegate 与 hashchange 路由同步
+        swift = (REPO / "macos" / "DesktopHost.swift").read_text(encoding="utf-8")
+        self.assertIn("WKUIDelegate", swift)
+        self.assertIn("createWebViewWith", swift)
+        self.assertIn("hashchange", swift)
+
 
 if __name__ == "__main__":
     unittest.main()

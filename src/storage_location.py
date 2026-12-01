@@ -16,6 +16,9 @@ WIN_PORTABLE_POINTER = "campuskeep-base-dir.txt"
 _STORAGE_STATE_LOCK = threading.Lock()
 _PENDING_TARGET = {"dir": None}
 _SIZE_CACHE = {"root": None, "ts": 0.0, "bytes": 0}
+_SIZE_CACHE_TTL = 30.0
+_SIZE_WORKER = None
+_SIZE_REQUEST = None
 
 
 def default_channel_root():
@@ -51,37 +54,72 @@ def read_saved_custom_base_dir():
     return None
 
 
-def _dir_size_bounded(root: Path, max_files: int = 8000, use_cache: bool = True):
-    """有界估算目录已占用空间，并带 15 秒短缓存，避免前端轮询 /api/state 反复扫盘。"""
-    if not root.is_dir():
-        return 0
-    key = str(root)
-    now = time.monotonic()
-    if use_cache:
-        with _STORAGE_STATE_LOCK:
-            if _SIZE_CACHE["root"] == key and (now - _SIZE_CACHE["ts"]) < 15.0:
-                return int(_SIZE_CACHE["bytes"])
+def _scan_dir_size(root: Path, max_files=None):
+    """执行目录遍历；后台估算有文件数上限，迁移空间检查则完整遍历。"""
     total = 0
     count = 0
     try:
         for dirpath, _dirnames, filenames in os.walk(root):
             for name in filenames:
                 count += 1
-                if count > max_files:
-                    break
+                if max_files is not None and count > max_files:
+                    return total
                 try:
                     total += (Path(dirpath) / name).stat().st_size
                 except OSError:
                     pass
-            if count > max_files:
-                break
     except OSError:
         pass
-    with _STORAGE_STATE_LOCK:
-        _SIZE_CACHE["root"] = key
-        _SIZE_CACHE["ts"] = now
-        _SIZE_CACHE["bytes"] = total
     return total
+
+
+def _refresh_dir_size():
+    """单个守护线程合并刷新请求，锁内只交接状态，绝不在锁内扫盘。"""
+    global _SIZE_WORKER, _SIZE_REQUEST
+    while True:
+        with _STORAGE_STATE_LOCK:
+            request = _SIZE_REQUEST
+            if request is None:
+                _SIZE_WORKER = None
+                return
+        root, max_files = request
+        try:
+            total = _scan_dir_size(root, max_files)
+        except Exception:
+            # 后台估算失败保留历史值，下次请求可重试，不能永久停在计算中。
+            total = None
+        with _STORAGE_STATE_LOCK:
+            # 若存储根目录已经变化，丢弃旧请求结果并处理最新请求。
+            if _SIZE_REQUEST is request:
+                if total is not None:
+                    _SIZE_CACHE.update(root=str(root), ts=time.monotonic(), bytes=total)
+                _SIZE_REQUEST = None
+
+
+def _dir_size_bounded(root: Path, max_files: int = 8000, use_cache: bool = True):
+    """立即返回缓存，超过 30 秒由单个后台线程刷新；迁移显式使用同步完整统计。"""
+    global _SIZE_WORKER, _SIZE_REQUEST
+    root = Path(root)
+    if not use_cache:
+        return _scan_dir_size(root)
+    key = str(root)
+    with _STORAGE_STATE_LOCK:
+        cached = _SIZE_CACHE["root"] == key
+        value = int(_SIZE_CACHE["bytes"]) if cached else 0
+        if cached and time.monotonic() - _SIZE_CACHE["ts"] < _SIZE_CACHE_TTL:
+            return value
+        if _SIZE_REQUEST is None or str(_SIZE_REQUEST[0]) != key:
+            _SIZE_REQUEST = (root, max_files)
+        if _SIZE_WORKER is None:
+            worker = threading.Thread(target=_refresh_dir_size, daemon=True, name="campuskeep-storage-size")
+            _SIZE_WORKER = worker
+            try:
+                worker.start()
+            except Exception:
+                _SIZE_WORKER = None
+                _SIZE_REQUEST = None
+                raise
+        return value
 
 
 def _disk_usage_safe(path: Path):
@@ -118,6 +156,8 @@ def storage_snapshot(wb):
         is_custom = False
     with _STORAGE_STATE_LOCK:
         pending = _PENDING_TARGET.get("dir")
+        calculating = (_SIZE_CACHE["root"] != str(wb.root)
+                       or time.monotonic() - _SIZE_CACHE["ts"] >= _SIZE_CACHE_TTL)
     return {
         "current_dir": str(current_base),
         "data_dir": str(wb.root),
@@ -127,6 +167,7 @@ def storage_snapshot(wb):
         "disk_free_bytes": free_b,
         "disk_total_bytes": total_b,
         "used_bytes": used_b,
+        "used_bytes_calculating": calculating,
         "can_relocate": sys.platform in ("win32", "darwin"),
         "platform": sys.platform,
         "pending_dir": pending,

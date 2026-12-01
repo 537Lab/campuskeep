@@ -2,7 +2,7 @@ import AppKit
 import WebKit
 import UserNotifications
 
-final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation, WKScriptMessageHandler {
+final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation, WKScriptMessageHandler {
     var window: NSWindow!
     var web: WKWebView!
     var route = "overview"
@@ -50,6 +50,13 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private func finishConnection() {
         connectionDeadline?.cancel(); connectionDeadline = nil
     }
+    private func rememberCurrentRoute() {
+        // 显式跳转优先；换端口前仍读取旧页面，避免丢失日常导航位置。
+        guard pendingDestination == nil, let url = web?.url,
+              url.host == "127.0.0.1", url.port == loadedPort,
+              let fragment = url.fragment, !fragment.isEmpty else { return }
+        route = fragment
+    }
     @objc func reconnect(_ sender: Any? = nil) {
         guard !windowClosed else { return }
         // Reopen/deep-link events can arrive during the same initial connection.
@@ -71,6 +78,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             if self.hasLoadedPage && self.loadedPort == DesktopProfile.port && self.web.url?.port == DesktopProfile.port {
                 self.finishConnection();self.statusCover.isHidden = true;self.web.evaluateJavaScript("if(typeof refresh==='function')refresh()");return
             }
+            self.rememberCurrentRoute()
             var comps = URLComponents()
             comps.scheme = "http"
             comps.host = "127.0.0.1"
@@ -125,7 +133,13 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         },true);
         """
         configuration.userContentController.addUserScript(WKUserScript(source:reconnectScript,injectionTime:.atDocumentStart,forMainFrameOnly:true))
-        web=WKWebView(frame:.zero,configuration:configuration);web.navigationDelegate=self
+        let routeScript = """
+        window.addEventListener('hashchange', function(){
+          window.webkit.messageHandlers.campuskeepPage.postMessage('route:' + location.hash.slice(1));
+        });
+        """
+        configuration.userContentController.addUserScript(WKUserScript(source:routeScript,injectionTime:.atDocumentStart,forMainFrameOnly:true))
+        web=WKWebView(frame:.zero,configuration:configuration);web.navigationDelegate=self;web.uiDelegate=self
         let content=NSView()
         window.contentView=content
         web.translatesAutoresizingMaskIntoConstraints=false
@@ -270,7 +284,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         return false // This delegate handles the explicit reopen itself.
     }
     func windowWillClose(_ notification: Notification) {
-        if let fragment = web.url?.fragment, ["overview", "course", "tasks", "news", "changes", "files", "settings"].contains(fragment.components(separatedBy: "?")[0]) { route = fragment }
+        rememberCurrentRoute()
         windowClosed = true; connectionGeneration += 1; finishConnection(); web.stopLoading()
     }
     func applicationWillTerminate(_ notification: Notification) {
@@ -290,6 +304,11 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                   let current=web.url,current.host == "127.0.0.1",current.port == DesktopProfile.port,!windowClosed else {return}
             if message.body as? String == "ready" { presentPageIfReady() }
             else if message.body as? String == "failed" { showConnectionError("page_init_failed") }
+            else if let body = message.body as? String, body.hasPrefix("route:"), pendingDestination == nil {
+                // 只接受受控主页面的同步消息，保留查询参数等完整路由内容。
+                let fragment = String(body.dropFirst("route:".count))
+                route = fragment.isEmpty ? "overview" : fragment
+            }
             return
         }
         if message.name == "campuskeepAppearance" {
@@ -358,8 +377,50 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func application(_ app:NSApplication,open urls:[URL]) {
         if let u=urls.first, u.scheme==DesktopProfile.scheme { show((u.host ?? "tasks")+(u.query.map{"?"+$0} ?? "")) }
     }
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard navigationAction.targetFrame == nil, let url = navigationAction.request.url else { return nil }
+        if url.scheme == "http", url.host == "127.0.0.1", url.port == DesktopProfile.port {
+            webView.load(navigationAction.request)
+        } else if ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != "127.0.0.1" {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
+    }
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "CampusKeep 提示"
+        alert.informativeText = message
+        alert.addButton(withTitle: "确定")
+        if let window = webView.window {
+            alert.beginSheetModal(for: window) { _ in completionHandler() }
+        } else {
+            alert.runModal()
+            completionHandler()
+        }
+    }
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "CampusKeep 确认"
+        alert.informativeText = message
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        if let window = webView.window {
+            alert.beginSheetModal(for: window) { response in completionHandler(response == .alertFirstButtonReturn) }
+        } else {
+            completionHandler(alert.runModal() == .alertFirstButtonReturn)
+        }
+    }
     func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void) {
         guard let url=action.request.url else {decisionHandler(.cancel);return}
+        // 新窗口请求统一交给界面代理，避免外链重复打开或在此提前被取消。
+        if action.targetFrame == nil {
+            let local = url.scheme == "http" && url.host == "127.0.0.1" && url.port == DesktopProfile.port
+            let external = ["http", "https"].contains(url.scheme?.lowercased() ?? "") && url.host != "127.0.0.1"
+            decisionHandler(local || external ? .allow : .cancel); return
+        }
         if url.scheme=="http" && url.host=="127.0.0.1" && url.port==DesktopProfile.port {decisionHandler(.allow)}
         else {
             let manualSource = DesktopProfile.manualSyncRC && action.navigationType == .linkActivated && url.scheme == "https"
