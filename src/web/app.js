@@ -1035,7 +1035,7 @@
 
   async function localJSON(url, options = {}) {
     const { timeoutMs = 30000, ...rest } = options;
-    const seq = url === '/api/state' ? ++stateRequestSequence : 0;
+    const seq = url.startsWith('/api/state') ? ++stateRequestSequence : 0;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -1109,7 +1109,7 @@
     if (refreshPromise) return refreshPromise;
     refreshPromise = (async () => {
       try {
-        const { response, value } = await localJSON('/api/state');
+        const { response, value } = await localJSON('/api/state?view=compact');
         if (!response.ok) throw Error(value?.error || 'state_failed');
         S = value;
         startupRenderFailed = false;
@@ -1172,6 +1172,40 @@
     return refreshPromise;
   }
 
+  let livePollBusy = false;
+  async function pollLiveStatus() {
+    if (livePollBusy || !S) return;
+    livePollBusy = true;
+    try {
+      const prevDs = S.desktop_sync?.status;
+      const prevFs = S.file_sync?.status;
+      const prevFd = S.file_download?.status;
+      const prevFdDone = Number(S.file_download?.batch?.done || 0);
+      const prevAiBatch = S.ai_settings?.batch?.status;
+      const { response, value } = await localJSON('/api/live-status', { timeoutMs: 8000 });
+      if (!response.ok || !value || !S) return;
+      for (const k of ['desktop_sync', 'file_sync', 'file_download', 'cloud_sync', 'app_update', 'auto_sync', 'notifications', 'ai_settings', 'storage']) {
+        if (value[k] !== undefined) S[k] = value[k];
+      }
+      renderAll();
+      if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
+      const needFullRefresh = (
+        (prevDs === 'running' && S.desktop_sync?.status !== 'running')
+        || (prevFs === 'running' && S.file_sync?.status !== 'running')
+        || (prevFd === 'running' && S.file_download?.status !== 'running')
+        || (Number(S.file_download?.batch?.done || 0) > prevFdDone)
+        || (prevAiBatch === 'running' && S.ai_settings?.batch?.status !== 'running')
+      );
+      if (needFullRefresh) {
+        await refresh();
+      }
+    } catch {
+      // 轮询偶发抖动静默忽略，下轮自动重试
+    } finally {
+      livePollBusy = false;
+    }
+  }
+
   function scheduleSyncPoll() {
     const qcStatus = S?.cloud_sync?.quick_connect?.status;
     const upStatus = S?.app_update?.status;
@@ -1192,9 +1226,8 @@
       || upStatus === 'verifying'
       || upStatus === 'applying';
     if (busy && !syncPollTimer) {
-      syncPollTimer = setInterval(async () => {
-        await refresh();
-        if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
+      syncPollTimer = setInterval(() => {
+        pollLiveStatus();
       }, 1500);
     } else if (!busy) {
       if (syncPollTimer) {
@@ -4166,17 +4199,18 @@
   }
 
   function openNews(key) {
-    guardDirtyAndRun(async () => {
+    guardDirtyAndRun(() => {
       drawer = { kind: 'news', key };
-      renderAll();
       const item = activities().find((n) => n.key === key);
       if (item && item.read !== true) {
-        try {
-          await api({ action: 'activity_read', key, read: true });
-          await confirmLocalMutation();
-          await refresh();
-        } catch { /* 静默 */ }
+        // 乐观标记已读，一帧内刷新未读角标，后台静默落盘不闪屏
+        item.read = true;
+        api({ action: 'activity_read', key, read: true }).catch(() => {
+          item.read = false;
+          renderAll();
+        });
       }
+      renderAll();
     });
   }
 
@@ -4217,7 +4251,11 @@
       body.expected_revision = t.personal_revision;
     }
     try {
-      return await api(body);
+      const res = await api(body);
+      if (t && typeof res?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res.personal_revision)) {
+        t.personal_revision = res.personal_revision;
+      }
+      return res;
     } catch (err) {
       if (!retried && err?.message === 'task_revision_conflict') {
         await refresh();
@@ -4232,13 +4270,18 @@
     if (!t) return;
     const prevStatus = t.status || 'todo';
     const nextStatus = prevStatus === 'done' ? 'todo' : 'done';
+    // 乐观更新：一帧内立刻反馈勾选状态与撤销条，无需苦等后端全量重算
+    t.status = nextStatus;
+    lastSingleUndo = { key, title: t.title, patch: { status: prevStatus } };
+    renderAll();
+    toast(nextStatus === 'done' ? '已标为已处理' : '已恢复待交');
     try {
       await saveTaskPatch(key, { status: nextStatus });
-      lastSingleUndo = { key, title: t.title, patch: { status: prevStatus } };
-      await confirmLocalMutation();
-      await refresh();
-      toast(nextStatus === 'done' ? '已标为已处理' : '已恢复待交');
+      syncNativeReminders();
     } catch (err) {
+      t.status = prevStatus;
+      if (lastSingleUndo?.key === key) lastSingleUndo = null;
+      renderAll();
       toast(`更新失败：${humanError(err)}`);
     }
   }
@@ -4461,11 +4504,18 @@
     if (readBtn) {
       const k = readBtn.dataset.read;
       const item = activities().find((n) => n.key === k);
+      if (!item) return;
+      const prevRead = Boolean(item.read);
+      const nextRead = !prevRead;
+      item.read = nextRead;
+      renderAll();
       try {
-        await api({ action: 'activity_read', key: k, read: item?.read !== true });
-        await confirmLocalMutation();
-        await refresh();
-      } catch (err) { toast(humanError(err)); }
+        await api({ action: 'activity_read', key: k, read: nextRead });
+      } catch (err) {
+        item.read = prevRead;
+        renderAll();
+        toast(humanError(err));
+      }
       return;
     }
 
@@ -4474,25 +4524,36 @@
       const scopedList = activities().filter((n) => (!newsCourseFilter || scopeOf(n) === newsCourseFilter) && !n.read);
       const keys = scopedList.map((n) => n.key);
       if (!keys.length) return;
-      readAllBtn.disabled = true;
+      scopedList.forEach((n) => { n.read = true; });
+      renderAll();
+      toast(`已标 ${keys.length} 条动态为已读`);
       try {
         await api({ action: 'activity_read', keys, read: true });
-        await confirmLocalMutation();
-        await refresh();
-        toast(`已标 ${keys.length} 条动态为已读`);
-      } catch (err) { toast(humanError(err)); }
+      } catch (err) {
+        scopedList.forEach((n) => { n.read = false; });
+        renderAll();
+        toast(humanError(err));
+      }
       return;
     }
 
     if (el.closest('#undo-action') && lastSingleUndo) {
       const item = lastSingleUndo;
       lastSingleUndo = null;
+      const t = tasks().find((x) => x.key === item.key);
+      const prevStatus = t ? t.status : null;
+      if (t && item.patch?.status !== undefined) t.status = item.patch.status;
+      renderAll();
+      toast('已撤销');
       try {
         await saveTaskPatch(item.key, item.patch);
-        await confirmLocalMutation();
-        await refresh();
-        toast('已撤销');
-      } catch (err) { toast(humanError(err)); }
+        syncNativeReminders();
+      } catch (err) {
+        if (t && prevStatus !== null) t.status = prevStatus;
+        lastSingleUndo = item;
+        renderAll();
+        toast(humanError(err));
+      }
       return;
     }
 
@@ -5521,13 +5582,25 @@
       const dueStr = f.elements.personal_due.value;
       const parsedMs = dueStr ? Date.parse(dueStr) : null;
       const dueSec = parsedMs ? Math.floor(parsedMs / 1000) : null;
+      const patch = { status: f.elements.status.value, personal_due: dueSec, note: f.elements.note.value };
+      const t = tasks().find((x) => x.key === key);
+      const prevSnap = t ? { status: t.status, personal_due: t.personal_due, note: t.note } : null;
+      if (t) {
+        t.status = patch.status;
+        t.personal_due = patch.personal_due;
+        t.note = patch.note;
+      }
+      draftState = null;
+      renderAll();
+      toast('已保存到本机');
       try {
-        await saveTaskPatch(key, { status: f.elements.status.value, personal_due: dueSec, note: f.elements.note.value });
-        draftState = null;
-        await confirmLocalMutation();
-        await refresh();
-        toast('已保存到本机');
-      } catch (err) { toast(humanError(err)); }
+        await saveTaskPatch(key, patch);
+        syncNativeReminders();
+      } catch (err) {
+        if (t && prevSnap) Object.assign(t, prevSnap);
+        renderAll();
+        toast(humanError(err));
+      }
       return;
     }
 

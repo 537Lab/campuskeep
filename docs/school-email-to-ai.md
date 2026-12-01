@@ -12,7 +12,7 @@ CampusKeep 默认只通过官方 **Canvas API** 同步你的课程作业、公�
 
 1. 打开学校网页邮箱（Outlook on the web），点击右上角 **齿轮图标（设置 / Settings）**。
 2. 依次进入 **邮件（Mail） → 转发（Forwarding）**。
-3. 打开 **启用转发（Enable forwarding）**，填入你的个人 Gmail 地址（例如 `yourname@gmail.com`）。
+3. 打开 **启用转发（Enable forwarding）**，填入你自己的个人 Gmail 地址。
 4. **务必勾选「保留已转发邮件的副本（Keep a copy of forwarded messages）」**，避免原学校邮箱里找不到邮件。
 5. 点击 **保存（Save）**。
 
@@ -23,7 +23,7 @@ CampusKeep 默认只通过官方 **Canvas API** 同步你的课程作业、公�
 ## 第 2 步：在 Gmail 自动贴标签，避免和私人邮件混在一起（可选，强烈推荐）
 
 1. 打开 Gmail，点击顶部搜索框右侧的 **显示搜索选项（滑块图标）**。
-2. 在 **收件人（To）** 一栏填入你的学校邮箱地址（例如 `@my.cityu.edu.hk` 或 `@student.xxx.edu`）。
+2. 在 **收件人（To）** 一栏填入你的学校邮箱后缀（例如学校学生邮箱域名）。
 3. 点击 **创建过滤器（Create filter）**。
 4. 勾选 **应用标签（Apply the label）** → 新建标签，命名为 `学校邮件`（或 `University`）。
 5. 点击 **创建过滤器** 保存。以后所有来自学校的邮件都会自动带标签，既好找又方便让 AI 按标签检索。

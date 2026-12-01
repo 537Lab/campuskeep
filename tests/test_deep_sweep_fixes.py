@@ -302,7 +302,7 @@ const sandbox = {
   fetch: async (url, opts) => {
     const body = opts?.body ? JSON.parse(opts.body) : {};
     if (opts?.body) actions.push(body);
-    if (url === "/api/state") return { ok: true, json: async () => state };
+    if (url.startsWith("/api/state")) return { ok: true, json: async () => state };
     if (body.action === "semester_archive_preview") {
       return { ok: true, json: async () => ({ ok: true, preview: { courses: [{ scope: selectedScope }], summary: { courses_count: 1 } } }) };
     }
@@ -697,6 +697,92 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
         self.assertIn("data-confirm-quick-oauth", js)
         self.assertIn("school-email-tip-section", js)
         self.assertTrue((REPO / "docs" / "school-email-to-ai.md").is_file())
+
+    def test_v61024_perf_compact_state_live_status_and_updater_redirect_fallback(self):
+        """验证紧凑状态视图瘦身性能预算、轻量轮询路由、乐观更新与 GitHub 403 限流 302 兜底。"""
+        import urllib.error
+        import workbench_server
+        import app_updater
+
+        big_view = {
+            "activities": [{
+                "key": "a1", "title": "Notice", "read": False,
+                "source_confirmation": {"big": "x" * 600},
+                "action_steps": [{"step": "y" * 500}],
+                "work_entry": {"original_text": "Keep me", "submission": {"submission_types": ["online_upload"], "extra_junk": "z" * 1000}, "raw_html": "h" * 2000},
+            }],
+            "tasks": [{
+                "key": "t1", "title": "HW1", "status": "todo",
+                "canvas_status": {"state": "unsubmitted"},
+                "source_confirmation": {"big": "x" * 600},
+                "work_entry": {"original_text": "Submit PDF", "submission": {"group_category_id": None}},
+            }],
+            "news": [{"key": "a1", "events": "dup" * 500}],
+            "news_timeline": [{"key": "a1", "events": "dup" * 500}],
+            "decks": [{"key": "d1", "path": "/tmp/a.pdf", "source_confirmation": "x" * 500}],
+            "local_files": {
+                "status": "READY",
+                "entries": [{"key": f"f{i}", "name": f"L{i}.pdf", "filename": f"L{i}.pdf", "status": "AVAILABLE", "note": "long bilingual note " * 8} for i in range(50)],
+                "folders": [],
+            },
+        }
+        raw_sz = len(json.dumps(big_view, ensure_ascii=False).encode("utf-8"))
+        compact = workbench_server.compact_state_view(big_view)
+        compact_sz = len(json.dumps(compact, ensure_ascii=False).encode("utf-8"))
+        self.assertLess(compact_sz, raw_sz * 0.45)
+        self.assertNotIn("news", compact)
+        self.assertNotIn("news_timeline", compact)
+        self.assertNotIn("decks", compact)
+        self.assertEqual(compact["tasks"][0]["work_entry"]["original_text"], "Submit PDF")
+        self.assertEqual(compact["activities"][0]["work_entry"]["submission"]["submission_types"], ["online_upload"])
+        self.assertNotIn("note", compact["local_files"]["entries"][0])
+        self.assertNotIn("filename", compact["local_files"]["entries"][0])
+
+        # 验证 /api/live-status 白名单与前端乐观更新接入
+        ws_src = (REPO / "src" / "workbench_server.py").read_text(encoding="utf-8")
+        self.assertIn("'/api/live-status'", ws_src)
+        js = (REPO / "src" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("/api/state?view=compact", js)
+        self.assertIn("/api/live-status", js)
+        self.assertIn("t.personal_revision = res.personal_revision", js)
+
+        # 验证 GitHub API 403 限流时自动回退网页 302 跳转并校验 SHA256SUMS
+        with tempfile.TemporaryDirectory() as td:
+            wb = types.SimpleNamespace(root=Path(td), store=types.SimpleNamespace(setting=lambda k, d=None: d, set_setting=lambda k, v: None), lock=threading.RLock())
+            up = app_updater.AppUpdater(wb, allow_network_ctx=lambda: None, launch_guard_setter=lambda *_: None)
+
+            class FakeResp:
+                def __init__(self, url, body=b""):
+                    self._url = url
+                    self._body = body
+                def geturl(self):
+                    return self._url
+                def read(self):
+                    return self._body
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            asset = app_updater.expected_asset_name() or "CampusKeep-macOS-arm64.zip"
+            sha_hex = "a" * 64
+
+            def fake_open(req, timeout=15):
+                u = req.full_url
+                if "api.github.com" in u:
+                    raise urllib.error.HTTPError(u, 403, "rate limit", {}, None)
+                if u.endswith("/releases/latest"):
+                    return FakeResp("https://github.com/537Lab/campuskeep/releases/tag/v6.10.99")
+                if u.endswith("/SHA256SUMS.txt"):
+                    return FakeResp(u, f"{sha_hex}  {asset}\n".encode("utf-8"))
+                raise AssertionError(f"Unexpected URL: {u}")
+
+            fake_opener = types.SimpleNamespace(open=fake_open)
+            with patch("urllib.request.build_opener", return_value=fake_opener):
+                info = up._fetch_latest_release()
+            self.assertEqual(info["latest_version"], "6.10.99")
+            self.assertEqual(info["sha256"], sha_hex)
+            self.assertIn("/releases/download/v6.10.99/", info["download_url"])
 
 
 if __name__ == "__main__":

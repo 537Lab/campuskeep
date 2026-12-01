@@ -1046,6 +1046,35 @@ def configure(wb):
             # PDF 解析与 AI 整理按需在用户点击具体作业/操作时执行。
             return demo_project(wb.ai_organizer.project(view), wb.root)
     wb.overview = overview
+
+    def live_status():
+        """极速轻量轮询接口（< 4 KB / < 2 ms）：仅返回运行态进度与通知，不触发 Catalog 重扫与全量状态序列化。"""
+        from storage_location import storage_snapshot
+        ai_snap = {}
+        try:
+            ai_snap = wb.ai_organizer.snapshot()
+        except Exception:
+            ai_snap = {}
+        sched_obj = getattr(daily, 'scheduler', None) or daily
+        auto_snap = {}
+        try:
+            if hasattr(sched_obj, 'snapshot'):
+                auto_snap = sched_obj.snapshot()
+        except Exception:
+            auto_snap = {}
+        return {
+            'ok': True,
+            'desktop_sync': desktop_state(),
+            'file_sync': files.state(),
+            'file_download': download.state(),
+            'cloud_sync': cloud_snapshot(),
+            'app_update': updater.snapshot(),
+            'auto_sync': auto_snap,
+            'notifications': {'enabled': notifier.enabled(), 'recent': notifier.recent_events()},
+            'ai_settings': ai_snap,
+            'storage': storage_snapshot(wb),
+        }
+    wb.live_status = live_status
     original_settings = wb.settings_overview
     def settings_overview():
         value = original_settings()

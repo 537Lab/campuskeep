@@ -480,6 +480,42 @@ class AppUpdater:
         with self._lock:
             self._state.update(kwargs)
 
+    def _fetch_latest_release_via_redirect(self):
+        """当 GitHub 匿名 REST API 触发 60 次/小时限流（403/429）时，回退通过不计限流的 releases/latest 网页 302 跳转获取最新版本号与官方安装包。"""
+        from platform_compat import safe_proxy_handler
+        latest_web = f"https://github.com/{GITHUB_REPO}/releases/latest"
+        req = urllib.request.Request(latest_web, headers={"User-Agent": f"CampusKeep/{settings.VERSION}"})
+        opener = urllib.request.build_opener(safe_proxy_handler(latest_web))
+        with opener.open(req, timeout=15) as resp:
+            final_url = str(resp.geturl() or latest_web)
+        m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+        if not m:
+            raise RuntimeError("release_tag_not_found")
+        tag = m.group(1).strip()
+        latest_ver = tag.lstrip("vV")
+        asset_wanted = expected_asset_name()
+        download_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_wanted}" if asset_wanted else None
+        checksum_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt"
+        expected_sha = None
+        if asset_wanted:
+            try:
+                _validate_download_url(checksum_url)
+                creq = urllib.request.Request(checksum_url, headers={"User-Agent": f"CampusKeep/{settings.VERSION}"})
+                copener = urllib.request.build_opener(safe_proxy_handler(checksum_url))
+                with copener.open(creq, timeout=15) as cresp:
+                    sums = parse_sha256sums(cresp.read().decode("utf-8", errors="replace"))
+                expected_sha = sums.get(asset_wanted)
+            except Exception:
+                expected_sha = None
+        return {
+            "latest_version": latest_ver,
+            "release_url": final_url,
+            "release_notes": "",
+            "download_url": download_url,
+            "total_bytes": 0,
+            "sha256": expected_sha,
+        }
+
     def _fetch_latest_release(self):
         from platform_compat import safe_proxy_handler
         req = urllib.request.Request(
@@ -490,8 +526,13 @@ class AppUpdater:
             },
         )
         opener = urllib.request.build_opener(safe_proxy_handler(LATEST_RELEASE_API))
-        with opener.open(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with opener.open(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            if err.code in (403, 429):
+                return self._fetch_latest_release_via_redirect()
+            raise
         tag = str(data.get("tag_name") or "").strip()
         latest_ver = tag.lstrip("vV")
         release_url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest")

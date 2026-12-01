@@ -134,7 +134,7 @@ class Workbench:
     def overview(self):
         fp = self._overview_fingerprint()
         cached_ov = getattr(self, '_overview_cache', None)
-        if cached_ov is not None and cached_ov[0] == fp and (time.monotonic() - cached_ov[1]) < 15.0:
+        if cached_ov is not None and cached_ov[0] == fp and (time.monotonic() - cached_ov[1]) < 60.0:
             # 返回浅拷贝并更新当前时间与运行态任务列表，避免每次轮询重跑全量 HTML 解析与 2634 文件扫描
             base = dict(cached_ov[2])
             base['now'] = iso(time.time())
@@ -179,15 +179,17 @@ class Workbench:
                     timeline=build_timeline(connection,announcements,news,set(self.store.setting('seen_news',[])))
             except (sqlite3.Error,OSError,ValueError,KeyError,TypeError):
                 news_status={'status':'UNAVAILABLE','note':'时间索引暂时不可读取，数量与时间未知；来源和个人数据保留。 / Timeline unavailable; source and personal data retained.'}
-        # 同一 Workbench 进程内若 history.sqlite3 未变且在 4 秒窗口内，复用只读 Catalog 快照，避免高频轮询重复全盘 lstat
+        # 同一 Workbench 进程内若 history.sqlite3（含 WAL）未变且在 300 秒窗口内，复用只读 Catalog 快照，避免操作按钮触发重复全盘 lstat
         hist_db = self.root / 'history.sqlite3'
+        hist_wal = self.root / 'history.sqlite3-wal'
         try:
             hst = hist_db.stat()
-            cat_sig = (hst.st_mtime_ns, hst.st_size, canvas_url())
+            wst = hist_wal.stat() if hist_wal.is_file() else None
+            cat_sig = (hst.st_mtime_ns, hst.st_size, wst.st_mtime_ns if wst else 0, wst.st_size if wst else 0, canvas_url())
         except OSError:
             cat_sig = None
         cached_cat = getattr(self, '_catalog_cache', None)
-        if cat_sig is not None and cached_cat and cached_cat[0] == cat_sig and (time.monotonic() - cached_cat[1]) < 4.0:
+        if cat_sig is not None and cached_cat and cached_cat[0] == cat_sig and (time.monotonic() - cached_cat[1]) < 300.0:
             files = cached_cat[2]
         else:
             files = Catalog(self.root, canvas_url())
@@ -408,6 +410,93 @@ class Workbench:
         if native.get('status')=='notification_status':self.store.set_setting('desktop_native_status',dict(native,at=time.time()))
         self.store.set_setting('desktop_delivered',sorted(sent))
 
+def compact_state_view(view):
+    """面向现代前端 SPA 的紧凑状态视图：去除与 activities 重复的旧版数组与前端未读内部审计大字段，将 7.5 MB 体积压缩 70%+。"""
+    if not isinstance(view, dict):
+        return view
+    out = dict(view)
+    has_activities = isinstance(out.get('activities'), list)
+    if has_activities:
+        for drop_key in ('news', 'news_timeline', 'decks', 'candidates', 'trust_coverage', 'source_health', 'recent_changes', 'offline_replay'):
+            out.pop(drop_key, None)
+
+    def _slim_work_entry(we, dup_text=None):
+        if not isinstance(we, dict):
+            return we
+        slim = {}
+        orig = we.get('original_text')
+        if orig and orig != dup_text:
+            slim['original_text'] = orig
+        sub = we.get('submission')
+        if isinstance(sub, dict):
+            slim['submission'] = {k: sub[k] for k in ('submission_types', 'group_category_id', 'workflow_state', 'submitted_at', 'attempt', 'excused', 'score', 'grade', 'redo_request') if k in sub}
+        return slim
+
+    def _slim_canvas_status(cs):
+        if not isinstance(cs, dict):
+            return cs
+        slim = {k: cs[k] for k in ('state', 'needs_resubmission', 'group_assignment', 'submission_types', 'grade_visibility') if k in cs}
+        raw = cs.get('raw')
+        if isinstance(raw, dict):
+            slim_raw = {k: raw[k] for k in ('workflow_state', 'submitted_at', 'attempt', 'excused', 'score', 'grade', 'redo_request') if raw.get(k) is not None}
+            if slim_raw:
+                slim['raw'] = slim_raw
+        return slim
+
+    drop_item_fields = ('source_confirmation', 'submission_confirmation', 'action_steps', 'policy', 'enrollments', 'brief_retry')
+
+    if isinstance(out.get('tasks'), list):
+        slim_tasks = []
+        for t in out['tasks']:
+            if not isinstance(t, dict):
+                slim_tasks.append(t)
+                continue
+            nt = {k: v for k, v in t.items() if k not in drop_item_fields}
+            if 'work_entry' in nt:
+                nt['work_entry'] = _slim_work_entry(nt['work_entry'], dup_text=nt.get('text'))
+            if 'canvas_status' in nt:
+                nt['canvas_status'] = _slim_canvas_status(nt['canvas_status'])
+            slim_tasks.append(nt)
+        out['tasks'] = slim_tasks
+
+    if has_activities:
+        slim_acts = []
+        for a in out['activities']:
+            if not isinstance(a, dict):
+                slim_acts.append(a)
+                continue
+            na = {k: v for k, v in a.items() if k not in drop_item_fields}
+            if 'work_entry' in na:
+                na['work_entry'] = _slim_work_entry(na['work_entry'], dup_text=na.get('text'))
+            if 'canvas_status' in na:
+                na['canvas_status'] = _slim_canvas_status(na['canvas_status'])
+            slim_acts.append(na)
+        out['activities'] = slim_acts
+
+    if isinstance(out.get('announcements'), list):
+        out['announcements'] = [
+            {k: a[k] for k in ('key', 'scope', 'course', 'title', 'text', 'posted_at', 'source') if k in a}
+            if isinstance(a, dict) else a
+            for a in out['announcements']
+        ]
+
+    lf = out.get('local_files')
+    if isinstance(lf, dict) and isinstance(lf.get('entries'), list):
+        slim_entries = []
+        drop_file_keys = ('note', 'version', 'last_seen', 'source_updated_at', 'state')
+        for e in lf['entries']:
+            if not isinstance(e, dict):
+                slim_entries.append(e)
+                continue
+            ne = {k: v for k, v in e.items() if k not in drop_file_keys and v not in (None, False, '', [])}
+            if ne.get('filename') == ne.get('name'):
+                ne.pop('filename', None)
+            slim_entries.append(ne)
+        out['local_files'] = dict(lf, entries=slim_entries)
+
+    return out
+
+
 def load_json(s):
     try:return json.loads(s)
     except (ValueError,TypeError):return {}
@@ -436,7 +525,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():return self.reply(403,{'error':'invalid_host'})
         q=urllib.parse.urlsplit(self.path);args=urllib.parse.parse_qs(q.query);wb=self.server.wb
-        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/ping','/api/identity','/api/state','/api/preferences','/api/settings','/api/calendar.ics'):
+        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/ping','/api/identity','/api/state','/api/live-status','/api/preferences','/api/settings','/api/calendar.ics'):
             return self.reply(403,{'error':'rc_offline_operation_disabled'})
         try:
             if q.path=='/api/calendar.ics':
@@ -461,7 +550,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if q.path.startswith('/docs/'):
                 page=documentation_page(q.path[len('/docs/'):],Path(__file__).parent)
                 return self.reply(404,{'error':'not_found'}) if page is None else self.reply(200,page,'text/html; charset=utf-8')
-            if q.path=='/api/state':return self.reply(200,wb.overview())
+            if q.path=='/api/live-status':
+                live_fn = getattr(wb, 'live_status', None)
+                return self.reply(200, live_fn() if callable(live_fn) else {'ok': True, 'now': iso(time.time())})
+            if q.path=='/api/state':
+                view_data = wb.overview()
+                if (args.get('view') or [''])[0] == 'compact':
+                    view_data = compact_state_view(view_data)
+                return self.reply(200, view_data)
             if q.path=='/api/lecture':return self.reply(200,wb.library.analyze(args['id'][0]))
             if q.path=='/media':
                 if OFFLINE_RC:return self.reply(403,{'error':'rc_offline_operation_disabled'})
