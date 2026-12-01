@@ -89,9 +89,14 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let effectiveCode = code.isEmpty ? localService.diagnostic : code
         let codeLine = effectiveCode.isEmpty || effectiveCode == "not_checked" ? "" : "\n诊断码 / Code: \(effectiveCode)"
         let addrLine = DesktopProfile.port > 0 ? "\n本机地址：http://127.0.0.1:\(DesktopProfile.port)/" : ""
-        let hint = effectiveCode == "channel_in_use_or_upgrading"
-            ? "\n检测到另一个 CampusKeep 实例正在运行，请按 ⌘Q 完全退出旧应用（仅关闭窗口不会退出）后再重试。"
-            : "\n若开启了代理工具，请确认 127.0.0.1 已在系统代理绕过列表中。"
+        let hint: String
+        if effectiveCode == "channel_in_use_or_upgrading" {
+            hint = "\n检测到另一个 CampusKeep 实例正在运行，请按 ⌘Q 完全退出旧应用（仅关闭窗口不会退出）后再重试。"
+        } else if effectiveCode == "external_drive_missing" {
+            hint = "\n未检测到您自定义数据目录所在的外接硬盘，请先插好硬盘（确认卷名一致）后再点击重新连接。"
+        } else {
+            hint = "\n若开启了代理工具，请确认 127.0.0.1 已在系统代理绕过列表中。"
+        }
         showStatus("无法连接 CampusKeep 本地页面。现有资料保留。\n请点击重新连接以重试；未经验证的服务不会加载。\(addrLine)\(codeLine)\(hint)\n\nLocal service unavailable. Reconnect retries the trusted local service.", canRetry: true)
     }
     func createWindow() {

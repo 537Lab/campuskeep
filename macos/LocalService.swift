@@ -83,18 +83,45 @@ final class LocalService {
         }
         return URL(fileURLWithPath:path).standardized.resolvingSymlinksInPath().path
     }
-    private func securePath(_ path:String, directory:Bool, mutable:Bool=false) throws -> stat {
+    private func isExternalVolume(_ path:String) -> Bool {
+        return path.hasPrefix("/Volumes/")
+    }
+    private func resolveCustomPrivateRoot(_ defaultPrivateRoot:URL) throws -> URL {
+        let pointer=defaultPrivateRoot.appendingPathComponent("storage-location.json")
+        guard FileManager.default.fileExists(atPath:pointer.path) else { return defaultPrivateRoot }
+        var st=stat()
+        guard lstat(pointer.path,&st)==0, (st.st_mode & S_IFMT)==S_IFREG,
+              st.st_uid==getuid(), st.st_mode & 0o002==0 else { return defaultPrivateRoot }
+        guard let raw=try? Data(contentsOf:pointer),
+              let obj=try? JSONSerialization.jsonObject(with:raw) as? [String:Any],
+              let targetStr=(obj["base_dir"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines),
+              targetStr.hasPrefix("/") else { return defaultPrivateRoot }
+        if targetStr.hasPrefix("/Volumes/") {
+            let parts=targetStr.split(separator:"/")
+            if parts.count >= 2 {
+                let volPath="/Volumes/"+String(parts[1])
+                var isDir:ObjCBool=false
+                if !FileManager.default.fileExists(atPath:volPath,isDirectory:&isDir) || !isDir.boolValue {
+                    try fail("external_drive_missing")
+                }
+            }
+        }
+        return URL(fileURLWithPath:targetStr)
+    }
+    private func securePath(_ path:String, directory:Bool, mutable:Bool=false, allowExternalVolume:Bool=false) throws -> stat {
         guard path.hasPrefix("/"), URL(fileURLWithPath:path).standardized.path == path,
               Self.canonicalPath(path) == path else { try fail("unsafe_path") }
         let isTranslocated = path.contains("/AppTranslocation/")
         // 允许 /Applications 下由管理员账户安装、当前普通标准账户只读执行的已签名应用包（仍严禁 world-writable 0o002）
         let isSharedAppInstall = !mutable && path.hasPrefix("/Applications/")
+        let isExtVol = allowExternalVolume && isExternalVolume(path)
         var ancestor=URL(fileURLWithPath:path).deletingLastPathComponent().path
         while ancestor != "/" {
             var parent=stat()
             guard lstat(ancestor,&parent)==0,parent.st_mode & S_IFMT == S_IFDIR,
                   parent.st_uid==0 || parent.st_uid==getuid() || isTranslocated || isSharedAppInstall,
                   parent.st_mode & 0o002==0 ||
+                  (isExtVol && ancestor.hasPrefix("/Volumes/")) ||
                   (ancestor=="/private/tmp" && parent.st_uid==0 && parent.st_mode & S_ISVTX != 0) ||
                   (ancestor=="/Applications" && parent.st_uid==0 && parent.st_gid==80 && parent.st_mode & 0o002 == 0) ||
                   (parent.st_mode & S_ISVTX != 0)
@@ -104,7 +131,7 @@ final class LocalService {
         var s=stat()
         guard lstat(path,&s)==0, (s.st_mode & S_IFMT) == (directory ? S_IFDIR:S_IFREG),
               s.st_uid == getuid() || s.st_uid == 0 || isTranslocated || isSharedAppInstall,
-              s.st_mode & 0o002 == 0 else { try fail("unsafe_file_identity") }
+              (s.st_mode & 0o002 == 0 || isExtVol) else { try fail("unsafe_file_identity") }
         // Config may be atomically replaced; only its location/ownership is bound.
         return s
     }
@@ -140,12 +167,13 @@ final class LocalService {
                 python=Self.canonicalPath(resolvedResources.appendingPathComponent(m.python_executable).path)
             }
             let homeCanonical=URL(fileURLWithPath:Self.canonicalPath(DesktopProfile.userHome.path))
-            let privateRoot=homeCanonical.appendingPathComponent("Library/Application Support/CampusKeep/"+directory)
-            try channelLock(privateRoot)
-            let canonicalPrivateRoot=try initializeChannel(privateRoot)
+            let defaultPrivateRoot=homeCanonical.appendingPathComponent("Library/Application Support/CampusKeep/"+directory)
+            try channelLock(defaultPrivateRoot)
+            let targetPrivateRoot=try resolveCustomPrivateRoot(defaultPrivateRoot)
+            let canonicalPrivateRoot=try initializeChannel(targetPrivateRoot)
             let root=Self.canonicalPath(canonicalPrivateRoot.appendingPathComponent("data").path)
             let config=Self.canonicalPath(canonicalPrivateRoot.appendingPathComponent("config.json").path)
-            let identity=try securePath(root,directory:true)
+            let identity=try securePath(root,directory:true,allowExternalVolume:true)
             m=ServiceManifest(version:2,python_executable:python,python_sha256:m.python_sha256,
                 release_directory:release.path,files:m.files,code_resources_sha256:m.code_resources_sha256,
                 root:root,root_identity:serviceHash(Data(root.utf8)),root_device:UInt64(identity.st_dev),root_inode:UInt64(identity.st_ino),
@@ -155,8 +183,8 @@ final class LocalService {
         guard FileManager.default.isExecutableFile(atPath:m.python_executable) else { try fail("python_not_executable") }
         guard serviceHash(try Data(contentsOf:URL(fileURLWithPath:m.python_executable)))==m.python_sha256 else { try fail("python_digest_mismatch") }
         _=try securePath(m.release_directory,directory:true)
-        let root=try securePath(m.root,directory:true)
-        _=try securePath(m.config_path,directory:false,mutable:true)
+        let root=try securePath(m.root,directory:true,allowExternalVolume:true)
+        _=try securePath(m.config_path,directory:false,mutable:true,allowExternalVolume:true)
         guard UInt64(root.st_dev)==m.root_device,UInt64(root.st_ino)==m.root_inode,
               serviceHash(Data(m.root.utf8))==m.root_identity,
               serviceHash(Data(m.config_path.utf8))==m.config_identity else { try fail("root_config_identity_mismatch") }
@@ -190,10 +218,11 @@ final class LocalService {
     }
     private func initializeChannel(_ rawPrivateRoot:URL) throws -> URL {
         let fm=FileManager.default
+        let extVol=isExternalVolume(rawPrivateRoot.path)
         let created = !fm.fileExists(atPath:rawPrivateRoot.path)
         if created {try fm.createDirectory(at:rawPrivateRoot,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])}
         let privateRoot=URL(fileURLWithPath:Self.canonicalPath(rawPrivateRoot.path))
-        _=try securePath(privateRoot.path,directory:true)
+        _=try securePath(privateRoot.path,directory:true,allowExternalVolume:extVol)
         // Never adopt a nonempty, unidentified directory as a new writable channel.
         let marker=privateRoot.appendingPathComponent("channel.json")
         if !fm.fileExists(atPath:marker.path) {
@@ -201,16 +230,20 @@ final class LocalService {
             guard created || contents.isEmpty else {try fail("channel_requires_explicit_migration")}
             let body:[String:Any] = ["version":1,"channel":DesktopProfile.channel!]
             try JSONSerialization.data(withJSONObject:body,options:[.sortedKeys]).write(to:marker,options:.atomic)
-            try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:marker.path)
+            try? fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:marker.path)
         }
-        _=try securePath(marker.path,directory:false)
+        _=try securePath(marker.path,directory:false,allowExternalVolume:extVol)
         let identity=try JSONSerialization.jsonObject(with:Data(contentsOf:marker)) as? [String:Any]
         guard identity?["channel"] as? String == DesktopProfile.channel,identity?["version"] as? Int == 1 else {try fail("channel_identity_mismatch")}
         for name in ["data","logs","tmp","preferences","recordings"] {
             let path=privateRoot.appendingPathComponent(name)
             if !fm.fileExists(atPath:path.path) {try fm.createDirectory(at:path,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])}
-            let value=try securePath(path.path,directory:true)
-            guard value.st_uid==getuid(),value.st_mode & 0o077==0 else {try fail("channel_private_permissions_required")}
+            let value=try securePath(path.path,directory:true,allowExternalVolume:extVol)
+            if extVol {
+                guard access(path.path, R_OK | W_OK) == 0 else {try fail("channel_private_permissions_required")}
+            } else {
+                guard value.st_uid==getuid(),value.st_mode & 0o077==0 else {try fail("channel_private_permissions_required")}
+            }
         }
         let config=privateRoot.appendingPathComponent("config.json")
         if !fm.fileExists(atPath:config.path) {
@@ -218,7 +251,7 @@ final class LocalService {
                 "data_root":privateRoot.appendingPathComponent("data").path,"recordings_root":privateRoot.appendingPathComponent("recordings").path,
                 "rc_offline":true,"rc2_desktop":false,"hide_synthetic_courses":true,"rc4":true,"rc41":true,"rc5":true,"rc52":true,"rc53":true,"rc531":true]
             try JSONSerialization.data(withJSONObject:body,options:[.sortedKeys]).write(to:config,options:.atomic)
-            try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:config.path)
+            try? fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:config.path)
         }
         return privateRoot
     }
@@ -399,12 +432,14 @@ final class LocalService {
                             }
                             p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
                             let logs=URL(fileURLWithPath:m.config_path).deletingLastPathComponent().appendingPathComponent("logs").path
-                            if let directory=try? self.securePath(logs,directory:true),
-                               directory.st_uid==getuid(),directory.st_mode & 0o077==0 {
+                            let logsExtVol=self.isExternalVolume(logs)
+                            if let directory=try? self.securePath(logs,directory:true,allowExternalVolume:logsExtVol),
+                               (logsExtVol ? access(logs, R_OK | W_OK) == 0 : (directory.st_uid==getuid() && directory.st_mode & 0o077==0)) {
                                 let fd=open(logs+"/service.log",O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0o600)
                                 var info=stat()
-                                if fd>=0,fstat(fd,&info)==0,info.st_uid==getuid(),info.st_nlink==1,
-                                   info.st_mode & S_IFMT==S_IFREG,info.st_mode & 0o077==0 {
+                                if fd>=0,fstat(fd,&info)==0,info.st_nlink==1,
+                                   info.st_mode & S_IFMT==S_IFREG,
+                                   (logsExtVol || (info.st_uid==getuid() && info.st_mode & 0o077==0)) {
                                     p.standardError=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
                                 } else {
                                     if fd>=0 {close(fd)}

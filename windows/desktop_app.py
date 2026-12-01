@@ -338,12 +338,21 @@ def launch_ui(url: str, profile_dir: Path):
 
 
 def _resolve_windows_base_dir(cli_base_dir=None):
-    """解析 Windows 数据工作区根目录：--base-dir > CAMPUSKEEP_BASE_DIR > 安装目录同级 campuskeep-base-dir.txt > 默认 %LOCALAPPDATA%\\CampusKeep。"""
+    """解析 Windows 数据工作区根目录：--base-dir > CAMPUSKEEP_BASE_DIR > 界面保存的 storage-location.json > 安装目录同级 campuskeep-base-dir.txt > 默认 %LOCALAPPDATA%\\CampusKeep。"""
     raw = (cli_base_dir or '').strip()
     source = 'cli'
     if not raw:
         raw = (os.environ.get('CAMPUSKEEP_BASE_DIR') or '').strip()
         source = 'env'
+    if not raw:
+        try:
+            from storage_location import read_saved_custom_base_dir
+            saved = read_saved_custom_base_dir()
+            if saved is not None:
+                raw = str(saved)
+                source = 'storage_json'
+        except Exception:
+            pass
     if not raw:
         # 支持程序放在 D:\Application\CampusKeep、数据目录指向外接 E:\CampusKeep 的便携部署方式
         exe_dir = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else HERE.parent

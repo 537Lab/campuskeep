@@ -518,6 +518,96 @@ vm.runInNewContext(source.replace("\n  refresh();\n})();", hook), sandbox);
         uid2 = next(ln for ln in ics2.splitlines() if ln.startswith("UID:"))
         self.assertEqual(uid1, uid2)
 
+    def test_v61022_storage_location_migration_and_macos_updater_order(self):
+        """验证自定义存储位置校验、自动追加 CampusKeep、SQLite WAL 一致性迁移、原目录保留及 macOS 更新先退宿主顺序。"""
+        import sqlite3
+        import storage_location
+        import app_updater
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            default_ch = root / "DefaultChannel"
+            default_ch.mkdir()
+            cur_base = root / "CurrentBase"
+            (cur_base / "data" / "courses" / "CS101").mkdir(parents=True)
+            (cur_base / "recordings").mkdir(parents=True)
+            (cur_base / "data" / "courses" / "CS101" / "lec1.pdf").write_bytes(b"%PDF-1.7\nhello")
+            (cur_base / "channel.json").write_text(json.dumps({"version": 1, "channel": "stable"}), encoding="utf-8")
+            (cur_base / "config.json").write_text(
+                json.dumps({"data_root": str(cur_base / "data"), "recordings_root": str(cur_base / "recordings")}),
+                encoding="utf-8",
+            )
+            # 创建 WAL 模式 SQLite 数据库，确认在线 backup 迁移后数据完整可读
+            db_path = cur_base / "data" / "workbench.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE items(id INT PRIMARY KEY, title TEXT)")
+            conn.execute("INSERT INTO items VALUES (1, 'HW1')")
+            conn.commit()
+            conn.close()
+
+            # 1. 非空无关目录自动落到 <选定>/CampusKeep
+            unrelated = root / "MyFiles"
+            unrelated.mkdir()
+            (unrelated / "other.txt").write_text("keep", encoding="utf-8")
+            norm = storage_location.validate_and_normalize_target(str(unrelated), cur_base)
+            self.assertEqual(norm, unrelated / "CampusKeep")
+
+            # 2. 禁止当前目录自身、嵌套目录与系统根目录
+            with self.assertRaises(ValueError) as ctx:
+                storage_location.validate_and_normalize_target(str(cur_base), cur_base)
+            self.assertEqual(str(ctx.exception), "storage_path_unchanged")
+            with self.assertRaises(ValueError) as ctx:
+                storage_location.validate_and_normalize_target(str(cur_base / "sub"), cur_base)
+            self.assertEqual(str(ctx.exception), "storage_path_nested")
+            bad_sys = "C:\\Windows" if sys.platform == "win32" else "/Applications"
+            with self.assertRaises(ValueError) as ctx:
+                storage_location.validate_and_normalize_target(bad_sys, cur_base)
+            self.assertEqual(str(ctx.exception), "storage_path_forbidden")
+
+            # 3. 真实迁移：复制文件 + SQLite 一致性备份 + 重写 config.json + 写指针 + 保留原目录
+            wb = types.SimpleNamespace(root=cur_base / "data", lock=threading.RLock())
+            target_dir = root / "NewDrive" / "CampusKeep"
+            with patch.object(storage_location, "default_channel_root", return_value=default_ch):
+                res = storage_location.relocate_storage(wb, str(target_dir), migrate_existing=True)
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["needs_restart"])
+                self.assertEqual(Path(res["target_dir"]), target_dir)
+                self.assertEqual((target_dir / "data" / "courses" / "CS101" / "lec1.pdf").read_bytes(), b"%PDF-1.7\nhello")
+                # 原目录原封不动保留作安全备份
+                self.assertTrue((cur_base / "data" / "courses" / "CS101" / "lec1.pdf").is_file())
+                # config.json 路径已重写为新目录
+                new_cfg = json.loads((target_dir / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(new_cfg["data_root"], str(target_dir / "data"))
+                self.assertEqual(new_cfg["recordings_root"], str(target_dir / "recordings"))
+                # SQLite 数据库完整可读
+                c2 = sqlite3.connect(str(target_dir / "data" / "workbench.sqlite3"))
+                self.assertEqual(c2.execute("SELECT title FROM items WHERE id=1").fetchone(), ("HW1",))
+                c2.close()
+                # 指针已持久写入并可回读
+                self.assertEqual(storage_location.read_saved_custom_base_dir(), target_dir)
+                # Windows 启动器能优先从 storage-location.json 解析该自定义目录
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("win_desktop_app_storage", str(REPO / "windows" / "desktop_app.py"))
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                with patch.dict(os.environ, {"CAMPUSKEEP_BASE_DIR": ""}, clear=False):
+                    resolved, is_custom = mod._resolve_windows_base_dir("")
+                    self.assertTrue(is_custom)
+                    self.assertEqual(resolved, target_dir)
+                os.environ.pop("CAMPUSKEEP_BASE_DIR", None)
+                # 清理全局 pending 状态以免污染其他用例
+                storage_location._PENDING_TARGET["dir"] = None
+
+        # 4. 验证 macOS 更新脚本先只杀 HOST_PID 等其退出后再兜底清理 SVC_PID
+        script = app_updater.build_macos_apply_script("/Applications/CampusKeep.app", "/tmp/staged/CampusKeep.app", 1111, 2222, "/tmp/cleanup")
+        pos_host_term = script.find('kill -TERM "$HOST_PID"')
+        pos_host_wait = script.find('if ! kill -0 "$HOST_PID"')
+        pos_svc_term = script.find('kill -TERM "$SVC_PID"')
+        self.assertGreater(pos_host_term, 0)
+        self.assertGreater(pos_host_wait, pos_host_term)
+        self.assertGreater(pos_svc_term, pos_host_wait)
+
 
 if __name__ == "__main__":
     unittest.main()

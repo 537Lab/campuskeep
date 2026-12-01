@@ -125,6 +125,17 @@
     install_dir_read_only: '当前安装目录无写入权限，请先将应用拖入「应用程序」文件夹后重试',
     update_inplace_unsupported: '当前环境不支持原地覆盖更新，请点右侧链接手动下载',
     invalid_update_policy: '无效的更新策略选项',
+    storage_path_empty: '请输入或选择一个有效的存放文件夹路径',
+    storage_path_must_be_absolute: '请填写完整绝对路径（例如 D:\\CampusKeep 或 /Volumes/MySSD/CampusKeep）',
+    storage_drive_not_mounted: '目标磁盘或外接硬盘未就绪，请先确认盘符或硬盘已连接',
+    storage_path_forbidden: '为保障系统安全，不能选择系统目录、应用程序目录或用户主目录根路径',
+    storage_path_unchanged: '新位置与当前存放位置相同，无需迁移',
+    storage_path_nested: '新位置不能位于当前数据目录内部，也不能包含当前目录',
+    storage_path_inside_app: '不能将课件存放在程序安装目录内部，请选择独立文件夹（如 D:\\CampusKeep）',
+    storage_insufficient_disk_space: '目标磁盘可用空间不足（需容纳现有数据并预留至少 200 MB）',
+    storage_target_not_writable: '无法写入目标文件夹，请检查磁盘权限或更换其他位置',
+    storage_busy_sync_running: '当前正在同步或下载课件，请等待完成后再更改存放位置',
+    storage_picker_unsupported: '当前环境不支持系统文件夹选择器，请直接输入完整路径',
     missing_workbench_token: '本机服务尚未就绪，请重连后再试',
     ai_disabled: '请先在设置页启用 AI 总结',
     ai_invalid_model: '请先在设置页填写或选择模型名称',
@@ -2299,6 +2310,42 @@
           </div>
         </section>
 
+        ${!S?.demo_semester && S?.storage ? (() => {
+          const st = S.storage;
+          const badgeClass = st.needs_restart ? 'is-warn' : (st.is_custom ? 'is-good' : '');
+          const badgeText = st.needs_restart ? '待重启生效' : (st.is_custom ? '已自定义' : '默认位置');
+          return `
+            <section class="section-card" id="storage-location-section">
+              <div class="section-head">
+                <h2>本地存储位置</h2>
+                <span class="pill ${badgeClass}">${badgeText}</span>
+              </div>
+              ${st.needs_restart && st.pending_dir ? `
+                <div class="notice-banner is-plan">
+                  <span>已保存新位置：<code>${E(st.pending_dir)}</code>，重启后立即生效（原目录已保留作备份）。</span>
+                  <button type="button" class="btn btn-xs btn-primary" data-restart-storage>立即重启生效</button>
+                </div>
+              ` : (st.is_windows_c_drive ? `
+                <div class="notice-banner is-warn">
+                  <span>当前课件与数据库保存在系统盘（C 盘），建议改到 D 盘、E 盘或外接硬盘以节省系统空间。</span>
+                </div>
+              ` : '')}
+              <div class="storage-path-box">
+                <span class="storage-path-label">当前目录</span>
+                <code class="storage-path-value">${E(st.current_dir || '')}</code>
+              </div>
+              <div class="storage-meta-row">
+                <span>已占用空间：<strong>${fmtSize(st.used_bytes || 0)}</strong></span>
+                <span>所在磁盘剩余：<strong>${fmtSize(st.disk_free_bytes || 0)}</strong></span>
+              </div>
+              <div class="row-actions">
+                ${st.can_relocate ? `<button type="button" class="btn btn-soft" data-open-storage-modal>更改存放位置…</button>` : ''}
+                <button type="button" class="btn btn-ghost" id="open-courses-folder-btn">打开课件目录</button>
+              </div>
+            </section>
+          `;
+        })() : ''}
+
         <section class="section-card" id="welcome-guide-settings-section">
           <div class="settings-guide-row">
             <div class="settings-guide-copy">
@@ -3541,6 +3588,25 @@
             ${connSaved && !isDemo ? `<div class="row-actions"><button type="button" class="btn btn-sm btn-primary" id="wizard-refresh-courses-btn" ${welcomeWizardBusy ? 'disabled' : ''}>${welcomeWizardBusy ? '正在拉取课程…' : '立即拉取课程'}</button></div>` : ''}
           </div>
         `}
+        ${!isDemo && S?.storage?.can_relocate ? (() => {
+          const st = S.storage;
+          const displayDir = st.pending_dir || st.current_dir || '';
+          return `
+            <div class="storage-wizard-row">
+              <div class="storage-wizard-copy">
+                <div class="storage-wizard-title">
+                  <strong>课件与数据存放位置</strong>
+                  ${st.needs_restart ? '<span class="pill is-warn">待重启生效</span>' : (st.is_windows_c_drive ? '<span class="pill is-warn">位于 C 盘，建议更换</span>' : '')}
+                </div>
+                <code class="storage-wizard-path">${E(displayDir)}</code>
+              </div>
+              <div class="row-actions">
+                ${st.needs_restart ? '<button type="button" class="btn btn-xs btn-primary" data-restart-storage>立即重启生效</button>' : ''}
+                <button type="button" class="btn btn-xs btn-soft" data-open-storage-modal>更改位置…</button>
+              </div>
+            </div>
+          `;
+        })() : ''}
       `;
       footLeftHtml = `<button type="button" class="btn btn-ghost" data-wizard-step="1">← 上一步</button>`;
       footRightHtml = hasList && !isDemo
@@ -3906,6 +3972,67 @@
 
   function openSyncModal() {
     showModalHtml('同步中心', `<div id="sync-modal-body" class="settings-stack">${syncModalBodyHtml()}</div>`);
+  }
+
+  function openStorageLocationModal() {
+    const st = S?.storage || {};
+    const curDir = st.current_dir || '';
+    const defaultDir = st.default_dir || '';
+    const suggested = st.pending_dir || '';
+    const isWin = st.platform === 'win32';
+    const placeholder = isWin ? '例如 D:\\CampusKeep 或 E:\\CampusKeep' : '例如 /Volumes/MySSD/CampusKeep 或 ~/Documents/CampusKeep';
+    showModalHtml('更改课件与数据存放位置', `
+      <form id="storage-location-form" class="settings-stack">
+        <div class="storage-path-box">
+          <span class="storage-path-label">当前目录（已占用 ${fmtSize(st.used_bytes || 0)}）</span>
+          <code class="storage-path-value">${E(curDir)}</code>
+        </div>
+        <div class="field-group">
+          <label for="storage-target-input">新存放文件夹 <span class="field-hint">选择磁盘根目录（如 D:\\、E:\\ 或外接盘）会自动创建 CampusKeep 子文件夹</span></label>
+          <div class="storage-input-row">
+            <input id="storage-target-input" class="field-input" name="target_dir" type="text" required placeholder="${E(placeholder)}" value="${E(suggested)}">
+            <button type="button" class="btn btn-soft" id="storage-pick-folder-btn">选择文件夹…</button>
+          </div>
+        </div>
+        <label class="file-row">
+          <span class="file-left">
+            <input type="checkbox" name="migrate_existing" checked>
+            同时迁移现有课件与数据库到新位置（原目录保留作备份，绝不删除）
+          </span>
+        </label>
+        <div id="storage-modal-error" class="wizard-error-bar" hidden></div>
+        <div class="row-actions">
+          <button type="submit" class="btn btn-primary" id="storage-save-btn">保存并迁移</button>
+          ${st.is_custom && defaultDir ? `<button type="button" class="btn btn-soft" id="storage-fill-default-btn" data-default-dir="${E(defaultDir)}">填入默认位置</button>` : ''}
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+        </div>
+      </form>
+    `);
+  }
+
+  async function restartAppForStorage(triggerBtn) {
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = '正在重启…';
+    }
+    try {
+      const res = await api({ action: 'restart_app_for_storage' });
+      if (res?.restarting) {
+        toast('正在重启 CampusKeep，新存储位置即将生效…');
+      } else {
+        toast(res?.message || '请手动关闭并重新打开 CampusKeep 以使用新位置');
+        if (triggerBtn) {
+          triggerBtn.disabled = false;
+          triggerBtn.textContent = '立即重启生效';
+        }
+      }
+    } catch (err) {
+      toast(`重启失败：${humanError(err)}`);
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = '立即重启生效';
+      }
+    }
   }
 
   function openDownloadConsentModal(fileKey) {
@@ -4303,6 +4430,36 @@
     if (el.closest('#open-canvas-setup')) { openCanvasSetupModal(); return; }
     if (el.closest('#sync-open,#trigger-manual-sync-modal,[data-open-sync-modal]')) { openSyncModal(); return; }
     if (el.closest('#open-courses-folder-btn')) { openCoursesFolder(); return; }
+    if (el.closest('[data-open-storage-modal]')) { openStorageLocationModal(); return; }
+    const restartStorageBtn = el.closest('[data-restart-storage]');
+    if (restartStorageBtn) { restartAppForStorage(restartStorageBtn); return; }
+    const fillDefBtn = el.closest('#storage-fill-default-btn');
+    if (fillDefBtn) {
+      const inp = $('#storage-target-input');
+      if (inp) { inp.value = fillDefBtn.dataset.defaultDir || ''; inp.focus(); }
+      return;
+    }
+    const pickFolderBtn = el.closest('#storage-pick-folder-btn');
+    if (pickFolderBtn) {
+      pickFolderBtn.disabled = true;
+      const origTxt = pickFolderBtn.textContent;
+      pickFolderBtn.textContent = '等待选择…';
+      try {
+        const res = await api({ action: 'pick_storage_folder' });
+        if (res?.path) {
+          const inp = $('#storage-target-input');
+          if (inp) inp.value = res.path;
+          const errBox = $('#storage-modal-error');
+          if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+        }
+      } catch (err) {
+        toast(humanError(err));
+      } finally {
+        pickFolderBtn.disabled = false;
+        pickFolderBtn.textContent = origTxt;
+      }
+      return;
+    }
 
     const icsBtn = el.closest('[data-download-ics]');
     if (icsBtn) { downloadCalendar(icsBtn.dataset.downloadIcs || 'both'); return; }
@@ -5405,6 +5562,56 @@
       } finally {
         welcomeWizardBusy = false;
         renderWelcomeWizard();
+      }
+      return;
+    }
+
+    if (f.id === 'storage-location-form') {
+      e.preventDefault();
+      const targetDir = (f.elements.target_dir?.value || '').trim();
+      const migrateExisting = Boolean(f.elements.migrate_existing?.checked);
+      const saveBtn = $('#storage-save-btn');
+      const errBox = $('#storage-modal-error');
+      if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = migrateExisting ? '正在迁移并保存…' : '正在保存…';
+      }
+      try {
+        const res = await api({
+          action: 'set_storage_location',
+          target_dir: targetDir,
+          migrate_existing: migrateExisting,
+        });
+        await confirmLocalMutation();
+        await refresh();
+        if (welcomeWizardOpen) renderWelcomeWizard();
+        showModalHtml('新存储位置已就绪', `
+          <div class="settings-stack">
+            <div class="notice-banner is-plan">
+              <span>${res?.migrated ? '现有课件与数据库已安全复制到新目录，原目录已保留作为备份。' : '已绑定新的存放位置，重启后将从该目录读取并保存数据。'}</span>
+            </div>
+            <div class="storage-path-box">
+              <span class="storage-path-label">生效后的新目录</span>
+              <code class="storage-path-value">${E(res?.target_dir || targetDir)}</code>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn btn-primary" data-restart-storage>立即重启生效</button>
+              <button type="button" class="btn btn-soft" data-close-modal>稍后手动重启</button>
+            </div>
+          </div>
+        `);
+      } catch (err) {
+        if (errBox) {
+          errBox.textContent = humanError(err);
+          errBox.hidden = false;
+        } else {
+          toast(humanError(err));
+        }
+        if (saveBtn) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = '保存并迁移';
+        }
       }
       return;
     }

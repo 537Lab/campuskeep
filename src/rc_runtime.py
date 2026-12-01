@@ -21,6 +21,7 @@ _launch = threading.local()
 _network = threading.local()
 _legacy_read = threading.local()
 _cloud_write = threading.local()
+_storage_write = threading.local()
 DEMO = False
 
 
@@ -65,6 +66,40 @@ def _cloud_write_allowed(target_path):
         return Path(target_path).resolve().is_relative_to(allowed)
     except OSError:
         return False
+
+
+def _storage_write_allowed(target_path):
+    roots = getattr(_storage_write, "roots", None)
+    if not roots:
+        return False
+    try:
+        resolved = Path(target_path).resolve()
+        return any(resolved == r or resolved.is_relative_to(r) for r in roots)
+    except OSError:
+        return False
+
+
+@contextmanager
+def allow_storage_write(*roots):
+    """线程级受控写白名单：仅在用户显式更改数据存储位置时，放行新目标目录与指针目录写入。"""
+    resolved = []
+    for item in roots:
+        if item is None:
+            continue
+        try:
+            resolved.append(Path(item).resolve())
+        except OSError:
+            resolved.append(Path(os.path.abspath(str(item))))
+    prev = getattr(_storage_write, "roots", None)
+    _storage_write.roots = tuple(resolved)
+    try:
+        yield
+    finally:
+        _storage_write.roots = prev
+
+
+def _set_launch_guard(attr, value):
+    setattr(_launch, attr, value)
 
 
 def detect_cloud_folders():
@@ -338,6 +373,42 @@ def check_launch(executable, argv):
                     and expected_argv[2] == "-Command"
                     and "ToastNotificationManager" in str(expected_argv[3])):
                 return
+    if getattr(_launch, "storage_picker_argv", None):
+        expected_picker = tuple(_launch.storage_picker_argv)
+        if (executable == "/usr/bin/osascript"
+                and tuple(argv) == expected_picker
+                and len(expected_picker) == 3
+                and expected_picker[1] == "-e"
+                and str(expected_picker[2]).startswith("POSIX path of (choose folder ")):
+            return
+        if sys.platform == "win32":
+            from platform_compat import windows_system_exe
+            ps_exe = windows_system_exe("powershell.exe")
+            if (str(executable or "").lower() == ps_exe.lower()
+                    and tuple(argv) == expected_picker
+                    and len(expected_picker) == 5
+                    and str(expected_picker[0]).lower() == ps_exe.lower()
+                    and expected_picker[1:4] == ("-NoProfile", "-STA", "-Command")
+                    and "FolderBrowserDialog" in str(expected_picker[4])):
+                return
+    if getattr(_launch, "storage_restart_argv", None):
+        expected_restart = tuple(_launch.storage_restart_argv)
+        if (executable == "/bin/sh"
+                and tuple(argv) == expected_restart
+                and len(expected_restart) == 3
+                and expected_restart[1] == "-c"
+                and str(expected_restart[2]).startswith("sleep 1.2; /usr/bin/open -n ")):
+            return
+        if sys.platform == "win32":
+            from platform_compat import windows_system_exe
+            ps_exe = windows_system_exe("powershell.exe")
+            if (str(executable or "").lower() == ps_exe.lower()
+                    and tuple(argv) == expected_restart
+                    and len(expected_restart) == 7
+                    and str(expected_restart[0]).lower() == ps_exe.lower()
+                    and expected_restart[1:6] == ("-NonInteractive", "-InputFormat", "None", "-NoProfile", "-Command")
+                    and str(expected_restart[6]).startswith("Start-Sleep -Milliseconds 1600; Start-Process -FilePath ")):
+                return
     if sys.platform == "win32" and getattr(_launch, "win_native_argv", None):
         from platform_compat import windows_system_exe
         expected_win = tuple(_launch.win_native_argv)
@@ -552,13 +623,19 @@ def activate():
     if root.resolve() != root or config.parent != root.parent or root.name != 'data':
         raise ValueError('rc_isolation_required')
     private = root.parent
+    is_mac_ext_vol = (sys.platform == 'darwin' and str(private).startswith('/Volumes/'))
     for path in (private, root, config):
         if sys.platform == 'win32':
             from platform_compat import verify_safe_tree_windows
             verify_safe_tree_windows(path)
         else:
             info = path.lstat()
-            if info.st_uid != os.getuid() or info.st_mode & 0o077 or stat.S_ISLNK(info.st_mode):
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError('rc_private_permissions_required')
+            if is_mac_ext_vol:
+                if not os.access(path, os.R_OK | os.W_OK):
+                    raise ValueError('rc_private_permissions_required')
+            elif info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise ValueError('rc_private_permissions_required')
     value = json.loads(config.read_text(encoding="utf-8"))
     from demo_semester import enabled as demo_enabled
@@ -571,7 +648,18 @@ def activate():
     if channel is not None:
         from app_channels import channel_root
         marker = json.loads((private/'channel.json').read_text(encoding="utf-8"))
-        if channel not in ('beta','stable') or private != channel_root(channel).resolve() or marker.get('channel') != channel or marker.get('version') != 1:
+        default_root = channel_root(channel).resolve()
+        allowed_roots = {default_root}
+        ptr_file = default_root / 'storage-location.json'
+        if ptr_file.is_file() and not ptr_file.is_symlink():
+            try:
+                ptr_data = json.loads(ptr_file.read_text(encoding='utf-8'))
+                ptr_raw = str(ptr_data.get('base_dir') or '').strip()
+                if ptr_raw:
+                    allowed_roots.add(Path(ptr_raw).expanduser().resolve())
+            except Exception:
+                pass
+        if channel not in ('beta','stable') or private not in allowed_roots or marker.get('channel') != channel or marker.get('version') != 1:
             raise ValueError('channel_isolation_required')
     (private/'tmp').mkdir(mode=0o700, exist_ok=True)
     (private/'logs').mkdir(mode=0o700, exist_ok=True)
@@ -586,7 +674,7 @@ def activate():
             if not target.is_absolute():
                 base = Path(fcntl.fcntl(dir_fd, 50, bytes(1024)).split(b'\0')[0].decode()) if (dir_fd is not None and fcntl is not None) else private
                 target = base/target
-            if target != Path(os.devnull) and not target.resolve().is_relative_to(private) and not _cloud_write_allowed(target):
+            if target != Path(os.devnull) and not target.resolve().is_relative_to(private) and not _cloud_write_allowed(target) and not _storage_write_allowed(target):
                 raise PermissionError('rc_write_isolation')
         return original_open(path, flags, mode, dir_fd=dir_fd)
     os.open = guarded_open
@@ -604,15 +692,15 @@ def activate():
             if name.startswith('file:'):
                 from urllib.parse import urlsplit, unquote
                 name = unquote(urlsplit(name).path)
-            if not Path(name).resolve().is_relative_to(private) and not legacy_read_allowed(name,original_name):
+            if not Path(name).resolve().is_relative_to(private) and not legacy_read_allowed(name,original_name) and not _storage_write_allowed(name):
                 raise PermissionError('rc_database_isolation')
         if event == 'open' and isinstance(args[0], (str, bytes)):
             path = Path(os.fsdecode(args[0])).absolute()
             mode, flags = args[1:3]
             writing = isinstance(mode, str) and any(c in mode for c in 'wax+') or isinstance(flags, int) and flags & (os.O_WRONLY|os.O_RDWR|os.O_CREAT)
-            if ('/Library/Application Support/' in str(path) or 'CityU-Study' in str(path)) and not (channel and path.resolve().is_relative_to(private)) and not (not writing and legacy_read_allowed(path)):
+            if ('/Library/Application Support/' in str(path) or 'CityU-Study' in str(path)) and not (channel and path.resolve().is_relative_to(private)) and not (not writing and legacy_read_allowed(path)) and not _storage_write_allowed(path):
                 raise PermissionError('rc_formal_data_disabled')
-            if writing and path != Path(os.devnull) and not path.resolve().is_relative_to(private) and not _cloud_write_allowed(path):
+            if writing and path != Path(os.devnull) and not path.resolve().is_relative_to(private) and not _cloud_write_allowed(path) and not _storage_write_allowed(path):
                 raise PermissionError('rc_write_isolation')
     sys.addaudithook(audit)
     import settings
@@ -896,6 +984,8 @@ def configure(wb):
                 view['calendar_events'] = []
             view['timetable'] = project_timetable(wb, view)
             view['notifications'] = {'enabled': notifier.enabled(), 'recent': notifier.recent_events()}
+            from storage_location import storage_snapshot
+            view['storage'] = storage_snapshot(wb)
             # 不在 /api/state 热路径同步阻塞解析全量 PDF（防止有大量本地课件时阻塞 15s+ 触发启动超时）；
             # PDF 解析与 AI 整理按需在用户点击具体作业/操作时执行。
             return demo_project(wb.ai_organizer.project(view), wb.root)
@@ -1147,6 +1237,25 @@ def configure(wb):
             if body.get('consent') is not True:
                 raise ValueError('update_consent_required')
             return {'ok': True, 'app_update': updater.apply_staged()}
+        if name == 'pick_storage_folder':
+            from storage_location import pick_folder_native
+            chosen = pick_folder_native(initial_dir=str(Path(wb.root).parent), launch_guard_setter=_set_launch_guard)
+            return {'ok': True, 'path': chosen, 'cancelled': chosen is None}
+        if name == 'set_storage_location':
+            if (desktop.state().get('status') == 'running'
+                    or files.state().get('status') == 'running'
+                    or download.state().get('status') == 'running'):
+                raise ValueError('storage_busy_sync_running')
+            from storage_location import relocate_storage
+            return relocate_storage(
+                wb,
+                body.get('target_dir'),
+                migrate_existing=bool(body.get('migrate_existing', True)),
+                write_scope_ctx=allow_storage_write,
+            )
+        if name == 'restart_app_for_storage':
+            from storage_location import schedule_restart_for_storage
+            return schedule_restart_for_storage(wb, launch_guard_setter=_set_launch_guard)
         if name == 'sync_files':
             if download.state().get('status') == 'running': raise ValueError('sync_already_running')
             return files.start(body)

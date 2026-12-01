@@ -235,27 +235,31 @@ CLEANUP={c}
 HOST_PID={int(host_pid)}
 SVC_PID={int(service_pid)}
 
-# 1. 请求当前宿主与后端服务退出并等待进程与写锁完全释放
+# 1. 先只向宿主 App 发 TERM，等待 Swift 宿主自行优雅关闭后端并释放锁，避免误触发宿主看门狗抢先重启
 if [ "$HOST_PID" -gt 1 ]; then
   kill -TERM "$HOST_PID" 2>/dev/null || true
+  i=0
+  while [ $i -lt 24 ]; do
+    if ! kill -0 "$HOST_PID" 2>/dev/null; then break; fi
+    sleep 0.25
+    i=$((i + 1))
+  done
+  if kill -0 "$HOST_PID" 2>/dev/null; then
+    kill -KILL "$HOST_PID" 2>/dev/null || true
+  fi
 fi
-if [ "$SVC_PID" -gt 1 ]; then
-  kill -TERM "$SVC_PID" 2>/dev/null || true
-fi
-i=0
-while [ $i -lt 40 ]; do
-  alive=0
-  if [ "$HOST_PID" -gt 1 ] && kill -0 "$HOST_PID" 2>/dev/null; then alive=1; fi
-  if [ "$SVC_PID" -gt 1 ] && kill -0 "$SVC_PID" 2>/dev/null; then alive=1; fi
-  if [ "$alive" -eq 0 ]; then break; fi
-  sleep 0.25
-  i=$((i + 1))
-done
-if [ "$HOST_PID" -gt 1 ] && kill -0 "$HOST_PID" 2>/dev/null; then
-  kill -KILL "$HOST_PID" 2>/dev/null || true
-fi
+# 宿主退出后再兜底清理残留的后端服务进程
 if [ "$SVC_PID" -gt 1 ] && kill -0 "$SVC_PID" 2>/dev/null; then
-  kill -KILL "$SVC_PID" 2>/dev/null || true
+  kill -TERM "$SVC_PID" 2>/dev/null || true
+  j=0
+  while [ $j -lt 16 ]; do
+    if ! kill -0 "$SVC_PID" 2>/dev/null; then break; fi
+    sleep 0.25
+    j=$((j + 1))
+  done
+  if kill -0 "$SVC_PID" 2>/dev/null; then
+    kill -KILL "$SVC_PID" 2>/dev/null || true
+  fi
 fi
 sleep 0.5
 
