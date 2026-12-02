@@ -61,7 +61,7 @@ jobs:
         env:
           PYTHONPATH: src:tests
       - name: Run unit tests (macOS)
-        run: python -m unittest test_windows_compat test_calendar_export test_semester_archive test_demo_semester test_astra_state test_astra_store test_astra_requirements test_backup test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow test_app_updater test_v68_upgrades test_state_perf_cache test_app_updater_rollback_ready
+        run: python -m unittest test_windows_compat test_calendar_export test_semester_archive test_demo_semester test_astra_state test_astra_store test_astra_requirements test_backup test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow test_app_updater test_v68_upgrades test_state_perf_cache test_app_updater_rollback_ready test_cloud_export_no_hardlink
         env:
           PYTHONPATH: src:tests
       - name: Public release audit
@@ -122,7 +122,7 @@ jobs:
         env:
           PYTHONPATH: src;tests
       - name: Run cross-platform unit tests (Windows)
-        run: python -m unittest test_windows_compat test_calendar_export test_semester_archive test_demo_semester test_astra_state test_astra_store test_astra_requirements test_backup test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow test_app_updater test_v68_upgrades test_state_perf_cache test_app_updater_rollback_ready
+        run: python -m unittest test_windows_compat test_calendar_export test_semester_archive test_demo_semester test_astra_state test_astra_store test_astra_requirements test_backup test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow test_app_updater test_v68_upgrades test_state_perf_cache test_app_updater_rollback_ready test_cloud_export_no_hardlink
         env:
           PYTHONPATH: src;tests
       - name: Public release audit

@@ -63,6 +63,15 @@ class Workbench:
         self.catalog_snapshot={'rows':[],'error':None,'at':0,'state':'pending'}
         self.briefs=Worker(root,config_path().parent/'translation_config.json')
         self.integrations=integration_settings.Settings(config_path(),self.briefs.config)
+        try:
+            export_root=self.root/'cloud_export_v2'
+            export_stat=export_root.lstat()
+            if (stat.S_ISDIR(export_stat.st_mode) and
+                    export_stat.st_mode & 0o222 and os.access(export_root,os.W_OK)):
+                from sync import heal_cloud_export_hardlinks
+                heal_cloud_export_hardlinks(self.root)
+        except Exception:
+            pass
     def settings_overview(self):
         return settings_snapshot(config_path(), self.briefs.config, self.bridge.binary) | {'read_only': False, 'module_catalog_read_only': True, 'integration_configuration_writable': True, 'preferences': ui_preferences.snapshot(), 'token': self.token, 'integrations':self.integrations.snapshot()}
     def reminders_preview(self):

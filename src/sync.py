@@ -1,8 +1,9 @@
 #!/usr/bin/python3
 """Read-only Canvas mirror. Standard library only; no LLM dependency."""
-import argparse, datetime as dt, hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, time
+import argparse, datetime as dt, hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, time, stat, ctypes
 from platform_compat import atomic_replace_with_retry, fit_path_for_windows, lock_file, safe_proxy_handler, sanitize_filename_segment
 import concurrent.futures, threading, tempfile
+from contextlib import contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit, parse_qsl, quote
@@ -761,33 +762,219 @@ def _human_course_folder_name(course_id, code, name):
     return _safe_human_segment(label, fallback=f"course_{course_id}", max_len=76)
 
 
-def _link_or_copy_file(src, dst):
-    """优先同卷硬链接以节省本地暂存空间，跨盘或文件系统不支持时回退复制。"""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
+def _open_cloud_directory(path, create=False):
+    """Open every POSIX path component without following symlinks."""
+    parts = Path(os.path.abspath(path)).parts
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dfd = os.open(parts[0], flags)
+    try:
+        for name in parts[1:]:
+            if create:
+                try:
+                    os.mkdir(name, dir_fd=dfd)
+                except FileExistsError:
+                    pass
+            child = os.open(name, flags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = child
+        return dfd
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+_CLOUD_STAGES = set()  # Only directories currently owned by this process are skipped.
+
+
+@contextmanager
+def _private_cloud_stage(dfd):
+    """Keep unpublished inodes inside an owner-only, same-volume directory."""
+    for attempt in range(128):
+        name = '.ck-stage-' + os.urandom(16).hex()
         try:
-            st_s, st_d = src.stat(), dst.stat()
-            if st_s.st_ino == st_d.st_ino and st_s.st_dev == st_d.st_dev:
-                return
-            if st_s.st_size == st_d.st_size and file_digest(src) == file_digest(dst):
-                return
-        except OSError:
-            pass
-    tmp = dst.with_name(dst.name + '.uploading')
+            os.mkdir(name, 0o700, dir_fd=dfd)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError('Could not claim a private cloud stage')
+    stage_fd = None
+    identity = None
     try:
-        if tmp.exists():
-            tmp.unlink()
-    except OSError:
-        pass
+        stage_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                           dir_fd=dfd)
+        info = os.fstat(stage_fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise OSError('Unsafe cloud stage permissions or owner')
+        identity = (info.st_dev, info.st_ino)
+        _CLOUD_STAGES.add(identity)
+        yield stage_fd
+    finally:
+        try:
+            # Never remove a replacement directory substituted for our stage.
+            current = os.lstat(name, dir_fd=dfd)
+            if stage_fd is not None:
+                opened = os.fstat(stage_fd)
+                if (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino):
+                    os.rmdir(name, dir_fd=dfd)
+        finally:
+            if identity is not None:
+                _CLOUD_STAGES.discard(identity)
+            if stage_fd is not None:
+                os.close(stage_fd)
+
+
+def _publish_cloud_copy(src, target, dfd, sfd, hardlink=False):
+    with _private_cloud_stage(dfd) as stage_fd:
+        tmp = _clone_or_copy_file(src, stage_fd, 'copy.', sfd, hardlink=hardlink)
+        try:
+            os.replace(tmp, target, src_dir_fd=stage_fd, dst_dir_fd=dfd)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=stage_fd)
+            except FileNotFoundError:
+                pass
+
+
+def _link_or_copy_file(src, dst):
+    """Publish an independent inode, using anchored directories on POSIX."""
+    src, dst = Path(src), Path(dst)
+    if sys.platform == 'win32':
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _clone_or_copy_file(src, dst.parent, dst.name + '.')
+        try:
+            os.replace(tmp, dst)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+        return
+    dfd = _open_cloud_directory(dst.parent, create=True)
     try:
-        os.link(src, tmp)
+        sfd = _open_cloud_directory(src.parent)
+        try:
+            _publish_cloud_copy(src.name, dst.name, dfd, sfd)
+        finally:
+            os.close(sfd)
+    finally:
+        os.close(dfd)
+
+
+def _unique_cloud_tmp(parent, prefix):
+    # A candidate only: fclonefileat or O_EXCL must atomically claim this name.
+    name = prefix + os.urandom(16).hex() + '.uploading'
+    return Path(parent) / name if sys.platform == 'win32' else name
+
+
+def _clone_or_copy_file(src, parent, prefix, src_dir_fd=None, hardlink=False):
+    """Claim a fresh destination and copy through retained file descriptors."""
+    import errno
+    windows = sys.platform == 'win32'
+    kwargs = {} if windows else {'dir_fd': parent}
+    src_kwargs = {} if windows else {'dir_fd': src_dir_fd}
+    src_fd = os.open(src, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), **src_kwargs)
+    try:
+        info = os.fstat(src_fd)
+        if not stat.S_ISREG(info.st_mode) or (hardlink and info.st_nlink <= 1):
+            raise OSError('Source is not a regular hardlinked file')
+        for attempt in range(128):
+            tmp = _unique_cloud_tmp(parent, prefix)
+            owned = False
+            try:
+                if sys.platform == 'darwin':
+                    try:
+                        clone = ctypes.CDLL(None, use_errno=True).fclonefileat
+                        clone.argtypes = [ctypes.c_int, ctypes.c_int,
+                                          ctypes.c_char_p, ctypes.c_uint32]
+                        clone.restype = ctypes.c_int
+                        if clone(src_fd, parent, os.fsencode(tmp), 0) == 0:
+                            return tmp
+                        if ctypes.get_errno() == errno.EEXIST:
+                            continue
+                    except (AttributeError, OSError, TypeError):
+                        pass
+                try:
+                    tmp_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                                     getattr(os, 'O_NOFOLLOW', 0), 0o600, **kwargs)
+                except FileExistsError:
+                    continue
+                owned = True
+                with os.fdopen(tmp_fd, 'wb') as target:
+                    with os.fdopen(os.dup(src_fd), 'rb') as source:
+                        shutil.copyfileobj(source, target)
+                    target.flush()
+                    os.fsync(target.fileno())
+                return tmp
+            except BaseException:
+                if owned:
+                    os.unlink(tmp, **kwargs)
+                raise
+        raise FileExistsError('Could not claim a cloud export temporary file')
+    finally:
+        os.close(src_fd)
+
+
+def heal_cloud_export_hardlinks(root):
+    """Unlink historical exports without traversing symlinks on POSIX."""
+    def heal_entry(parent, name, windows=False):
+        kwargs = {} if windows else {'dir_fd': parent}
+        path = Path(parent) / name if windows else name
+        info = os.lstat(path, **kwargs)
+        if stat.S_ISDIR(info.st_mode):
+            if (info.st_dev, info.st_ino) in _CLOUD_STAGES:
+                return 0
+            if windows:
+                return walk(path)
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=parent)
+            try:
+                return walk(child)
+            finally:
+                os.close(child)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink <= 1:
+            return 0
+        if not windows:
+            _publish_cloud_copy(path, name, parent, parent, hardlink=True)
+            return 1
+        tmp = _clone_or_copy_file(path, parent, name + '.', hardlink=True)
+        try:
+            os.replace(tmp, path)
+            return 1
+        finally:
+            try:
+                os.unlink(tmp, **kwargs)
+            except FileNotFoundError:
+                pass
+
+    def walk(parent):
+        healed = 0
+        for name in os.listdir(parent):
+            try:
+                healed += heal_entry(parent, name, sys.platform == 'win32')
+            except OSError:
+                continue
+        return healed
+
+    export_root = Path(root) / 'cloud_export_v2'
+    try:
+        if sys.platform == 'win32':
+            if not stat.S_ISDIR(os.lstat(export_root).st_mode):
+                return 0
+            return walk(export_root)
+        dfd = _open_cloud_directory(export_root)
     except OSError:
-        shutil.copyfile(src, tmp)
-    os.replace(tmp, dst)
+        return 0
+    try:
+        return walk(dfd)
+    finally:
+        os.close(dfd)
 
 
 def _build_readable_courses(root, mirror):
     """在云盘镜像下构建面向普通学生的『我的课程/<课名>/<官方子目录>/<文件名>』直观可读目录。"""
+    heal_cloud_export_hardlinks(root)
     readable_root = mirror / READABLE_COURSES_DIR
     course_labels = {}
     folder_paths = {}  # (scope, folder_id) -> list[str]
