@@ -5,22 +5,29 @@ const vm = require('node:vm');
 const {Host, fixture, base} = require('./starfleet_r3_draft_harness.cjs');
 
 function mutate(source) {
+  source = source.replace(/\r\n/g, '\n');
   const original = '    stateObservationWatermark = ++stateRequestSequence;\n    if (refreshPromise) await refreshPromise;';
   assert.equal(source.split(original).length, 2, '防旧读变异锚点必须唯一');
   return source.replace(original, '    // 内存负对照：移除提交后的水位与排空保护。');
 }
-async function scenario(removeProtection = false) {
+async function scenario(removeProtection = false, options = {}) {
   // 场景状态独立注入；不得修改其他场景复用的导出夹具。
   const initialState = structuredClone(fixture);
   initialState.workspace_preferences.theme = 'light';
   const run = vm.runInContext;
-  let mutated = false;
+  let mutated = false, crlfInput = false;
   let host;
   try {
-    // 只变异传给 VM 的内存源码，绝不写 app.js。
-    if (removeProtection) vm.runInContext = function (source, context, options) {
-      if (options?.filename === 'src/web/app.js') { source = mutate(source); mutated = true; }
-      return run.call(this, source, context, options);
+    // 测试只变换传给 VM 的内存源码，绝不写 app.js。
+    if (removeProtection || options.crlfSource) vm.runInContext = function (source, context, runOptions) {
+      if (runOptions?.filename === 'src/web/app.js') {
+        if (options.crlfSource) {
+          source = source.replace(/\r?\n/g, '\r\n');
+          crlfInput = source.includes('\r\n');
+        }
+        if (removeProtection) { source = mutate(source); mutated = true; }
+      }
+      return run.call(this, source, context, runOptions);
     };
     host = new Host({state: initialState});
   } finally { vm.runInContext = run; }
@@ -88,10 +95,10 @@ async function scenario(removeProtection = false) {
     if (removeProtection) assert.ok(mutated, '负对照必须实际修改 VM 内存源码');
     host.finish();
     return {scenario: 'theme-save-stale-get', status: checks.every(x => x.pass) ? 'PASS' : 'FAIL',
-      engine: 'node:vm/full-app.js', checks, observed, events, mutation: removeProtection,
+      engine: 'node:vm/full-app.js', checks, observed, events, mutation: removeProtection, crlfInput,
       pendingTimers: host.clock.timers.size, externalRequests: host.forbidden.length,
       scope: '模拟内存 HTTP 与 DOM 的真实 app.js 按钮行为证据；不等于真实布局与原生验收。',
       uncovered: ['WKWebView', 'Windows native engine', 'sleep/wake', 'frozen package', 'repository-wide Playwright removal']};
   } finally { release(); host.clock.timers.clear(); }
 }
-module.exports = {scenario};
+module.exports = {scenario, mutate};

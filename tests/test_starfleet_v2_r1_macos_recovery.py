@@ -20,7 +20,7 @@ class MacOSZeroFlashRecoveryTests(unittest.TestCase):
         self.assertIsNotNone(shutil.which("swiftc"), "macOS 原生回归需要 swiftc")
         # 只有服务执行边界和页面数据使用合成 fixture，宿主及 WebKit 均真实编译执行。
         page = b"""<!doctype html><meta charset="utf-8"><title>Recovery fixture</title>
-<input id="draft"><script>
+<input id="draft"><input id="due-search"><input id="file-search"><script>
 window.mode = 'success';
 window.waiters = [];
 window.refreshCalls = 0;
@@ -107,11 +107,30 @@ window.addEventListener('load', () => {
 
     def test_loaded_page_never_shows_gray_recovery_cover(self):
         swift = (ROOT / "macos" / "DesktopHost.swift").read_text(encoding="utf-8")
-        # 1. 页面已加载后绝不因常规状态提示盖上全屏遮罩
-        self.assertIn("statusCover.isHidden = canRetry ? false : hasLoadedPage", swift)
+        # 首次就绪后，任何常规状态更新和后台复核都不能重新显示全屏层。
+        self.assertIn("private(set) var hasEverLoadedPage = false", swift)
+        self.assertIn("let showsCover = cover ?? !hasEverLoadedPage", swift)
+        self.assertIn("statusCover.isHidden = !showsCover", swift)
+        self.assertIn("statusBanner.isHidden = showsCover || !canRetry", swift)
+        self.assertIn("hasEverLoadedPage=true", swift)
+        self.assertIn("let needsCover = !hasEverLoadedPage || showRetryCover", swift)
+        self.assertIn("else if self.hasLoadedPage && self.serviceNeedsRefresh", swift)
         # 2. 彻底禁止后台恢复闪烁“正在验证本地页面恢复…”全屏灰幕
         self.assertNotIn("正在验证本地页面恢复", swift)
         self.assertNotIn("Verifying page recovery", swift)
+
+    def test_native_fixture_exercises_appearance_and_find(self):
+        swift = (ROOT / "macos" / "DesktopHost.swift").read_text(encoding="utf-8")
+        fixture = (ROOT / "tests" / "native_starfleet_v2_r1_recovery.swift").read_text(encoding="utf-8")
+        self.assertIn("#due-search", swift)
+        self.assertIn("#file-search", swift)
+        self.assertIn('message.body as? [String:Any])?["theme"] as? String', swift)
+        self.assertIn('"CampusKeep.DesktopAppearance"', swift)
+        self.assertIn("postMessage({theme:'dark'})", fixture)
+        self.assertIn("effectiveAppearance.bestMatch", fixture)
+        self.assertIn('appearanceDefaults.string(forKey:"CampusKeep.DesktopAppearance")', fixture)
+        self.assertIn('document.activeElement.id===\'due-search\'', fixture)
+        self.assertIn('document.activeElement.id===\'file-search\'', fixture)
 
     @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "仅在 macOS 环境执行 Swift 类型检查")
     def test_macos_swift_typechecks_cleanly(self):

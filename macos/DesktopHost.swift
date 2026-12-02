@@ -10,6 +10,9 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private(set) var statusLabel: NSTextField!
     private(set) var retryButton: NSButton!
     private var statusCover: NSView!
+    private var statusBanner: NSView!
+    private var coverStatusConstraints: [NSLayoutConstraint] = []
+    private var bannerStatusConstraints: [NSLayoutConstraint] = []
 
     private let localService = LocalService()
     private var wakeObserver: NSObjectProtocol?
@@ -17,6 +20,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private var connectionGeneration = 0
     private var connectionDeadline: DispatchWorkItem?
     private var hasLoadedPage = false
+    private(set) var hasEverLoadedPage = false
     private var loadedPort = 0
     private var activeNavigation: WKNavigation?
     private var pendingDestination: String?
@@ -27,19 +31,26 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private var pageRecoveryInFlight = false
     private var serviceRecheckInFlight: Int?
     private var pageRecoveryToken: UUID?
+    private var contentProcessRetryCount = 0
+    private let maxContentProcessRetries = 3
+    private var contentProcessRecoveryInFlight = false
+    private var contentProcessRetryWork: DispatchWorkItem?
+    private let appearanceDefaults: UserDefaults
+    private let appearanceDefaultsKey = "CampusKeep.DesktopAppearance"
     // 只读测试观测；恢复仍由真实生命周期入口驱动。
-    var recoveryStatus: (covered: Bool, needsRefresh: Bool, recovering: Bool) {
-        (statusCover?.isHidden != true, serviceNeedsRefresh, pageRecoveryInFlight)
+    var recoveryStatus: (covered: Bool, needsRefresh: Bool, recovering: Bool, errorVisible: Bool) {
+        (statusCover?.isHidden != true, serviceNeedsRefresh, pageRecoveryInFlight, statusBanner?.isHidden == false)
     }
     private let launchedAt = ProcessInfo.processInfo.systemUptime
     private var windowClosed = false
     private let injectedNotificationCenter:NotificationCenterAdapter?
     private let notificationDefaults:UserDefaults
     private let notificationCapable:Bool
-    init(notificationCenter:NotificationCenterAdapter?=nil,notificationDefaults:UserDefaults = .standard,notificationCapable:Bool?=nil) {
+    init(notificationCenter:NotificationCenterAdapter?=nil,notificationDefaults:UserDefaults = .standard,notificationCapable:Bool?=nil,appearanceDefaults:UserDefaults?=nil) {
         self.injectedNotificationCenter=notificationCenter
         self.notificationDefaults=notificationDefaults
         self.notificationCapable=notificationCapable ?? DesktopProfile.notificationsEnabled
+        self.appearanceDefaults=appearanceDefaults ?? notificationDefaults
         super.init()
     }
     private lazy var notifications=NativeNotificationCoordinator(center:injectedNotificationCenter ?? SystemNotificationCenterAdapter(),
@@ -47,14 +58,39 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             self?.notificationState(state)
         }
 
-    private func showStatus(_ message: String, canRetry: Bool) {
+    private func showStatus(_ message: String, canRetry: Bool, cover: Bool? = nil) {
         statusLabel.stringValue = message
         retryButton.isHidden = !canRetry
-        // 页面已加载后绝不因常规激活或后台刷新弹出全屏灰幕；仅首屏加载中或发生真实可重试断连错误时展示遮罩。
-        statusCover.isHidden = canRetry ? false : hasLoadedPage
-        if hasLoadedPage && canRetry {
-            web.evaluateJavaScript("if(typeof serviceRecovery==='function' && document.getElementById('banner')) document.getElementById('banner').innerHTML=serviceRecovery(true)")
+        // 首次页面成功展示后，全屏状态层永久退出常规恢复路径。
+        let showsCover = cover ?? !hasEverLoadedPage
+        statusCover.isHidden = !showsCover
+        statusBanner.isHidden = showsCover || !canRetry
+        statusView.removeFromSuperview()
+        if showsCover {
+            statusCover.addSubview(statusView)
+            NSLayoutConstraint.deactivate(bannerStatusConstraints)
+            NSLayoutConstraint.activate(coverStatusConstraints)
+        } else {
+            statusBanner.addSubview(statusView)
+            NSLayoutConstraint.deactivate(coverStatusConstraints)
+            NSLayoutConstraint.activate(bannerStatusConstraints)
         }
+    }
+    private func applyNativeAppearance(_ mode: String, persist: Bool = true) {
+        guard ["light", "dark", "system"].contains(mode) else { return }
+        let appearance: NSAppearance? = mode == "system" ? nil : NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
+        NSApp.appearance = appearance
+        window?.appearance = appearance
+        let effectiveName = (NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua) ? "dark" : "light"
+        let color = effectiveName == "dark"
+            ? NSColor(calibratedRed: 17.0 / 255, green: 19.0 / 255, blue: 23.0 / 255, alpha: 1)
+            : NSColor(calibratedRed: 247.0 / 255, green: 248.0 / 255, blue: 250.0 / 255, alpha: 1)
+        window?.backgroundColor = color
+        window?.contentView?.wantsLayer = true
+        window?.contentView?.layer?.backgroundColor = color.cgColor
+        web?.underPageBackgroundColor = color
+        statusCover?.layer?.backgroundColor = color.cgColor
+        if persist { appearanceDefaults.set(mode, forKey: appearanceDefaultsKey) }
     }
     private func finishConnection() {
         connectionDeadline?.cancel(); connectionDeadline = nil
@@ -70,7 +106,12 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         route = fragment
     }
     @objc func reconnect(_ sender: Any? = nil) {
+        beginReconnect(userInitiated: sender != nil)
+    }
+    private func beginReconnect(userInitiated: Bool) {
         guard !windowClosed else { return }
+        contentProcessRetryWork?.cancel(); contentProcessRetryWork=nil
+        contentProcessRecoveryInFlight=false; contentProcessRetryCount=0
         // Reopen/deep-link events can arrive during the same initial connection.
         guard connectionDeadline == nil else { return }
         connectionGeneration += 1; let generation = connectionGeneration
@@ -79,17 +120,17 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let deadline = DispatchWorkItem { [weak self] in
             guard let self = self, self.connectionGeneration == generation, !self.windowClosed else { return }
             self.connectionGeneration += 1
-            self.web.stopLoading(); self.showConnectionError("connection_timeout")
+            self.web.stopLoading(); self.showConnectionError("connection_timeout", showRetryCover: userInitiated)
         }
         connectionDeadline = deadline
         DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 65 : 45), execute: deadline)
         localService.connect(allowStart:true) { [weak self] good,code in
             guard let self=self,self.connectionGeneration==generation,!self.windowClosed else {return}
-            guard good else {self.showConnectionError(code);return}
+            guard good else {self.showConnectionError(code, showRetryCover: userInitiated);return}
             self.recordPresentation("service_verified")
             if self.hasLoadedPage && self.loadedPort == DesktopProfile.port && self.web.url?.port == DesktopProfile.port {
                 self.rememberCurrentRoute()
-                self.recoverLoadedPage(generation)
+                self.recoverLoadedPage(generation, showRetryCover: userInitiated)
                 return
             }
             self.rememberCurrentRoute()
@@ -104,7 +145,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                current.scheme == "http",current.host == "127.0.0.1",current.port == self.loadedPort {
                 comps.percentEncodedFragment = URLComponents(url:current,resolvingAgainstBaseURL:false)?.percentEncodedFragment
             }
-            guard let url = comps.url else { self.showConnectionError("invalid_local_url"); return }
+            guard let url = comps.url else { self.showConnectionError("invalid_local_url", showRetryCover: userInitiated); return }
             self.navigationFinished = false; self.hasLoadedPage = false; self.pagePresented = false; self.loadedPort = DesktopProfile.port
             self.showStatus("正在打开已保存的课程… / Opening saved courses…", canRetry:false)
             self.activeNavigation = self.web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:10))
@@ -114,9 +155,9 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard let url = web?.url else { return false }
         return url.scheme == "http" && url.host == "127.0.0.1" && url.port == DesktopProfile.port
     }
-    private func recoverLoadedPage(_ generation: Int) {
+    private func recoverLoadedPage(_ generation: Int, showRetryCover: Bool = false) {
         guard !windowClosed, connectionGeneration == generation, hasLoadedPage, !pageRecoveryInFlight else { return }
-        guard isTrustedPage() else { showConnectionError("page_origin_changed"); return }
+        guard isTrustedPage() else { showConnectionError("page_origin_changed", showRetryCover: showRetryCover); return }
         serviceNeedsRefresh = true
         let refreshRevision = serviceRefreshRevision
         pageRecoveryInFlight = true
@@ -125,7 +166,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             let deadline = DispatchWorkItem { [weak self] in
                 guard let self=self,self.connectionGeneration == generation,!self.windowClosed,
                       self.pageRecoveryToken == token else { return }
-                self.showConnectionError("connection_timeout")
+                self.showConnectionError("connection_timeout", showRetryCover: showRetryCover)
             }
             connectionDeadline = deadline
             DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 65 : 45), execute: deadline)
@@ -151,11 +192,11 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                   self.pageRecoveryToken == token else {return}
             self.pageRecoveryToken=nil
             self.pageRecoveryInFlight=false
-            guard self.isTrustedPage() else {self.showConnectionError("page_origin_changed");return}
+            guard self.isTrustedPage() else {self.showConnectionError("page_origin_changed", showRetryCover: showRetryCover);return}
             switch result {
             case .success(let value):
                 guard value as? String == "ready" else {
-                    self.showConnectionError(value as? String ?? "page_not_ready");return
+                    self.showConnectionError(value as? String ?? "page_not_ready", showRetryCover: showRetryCover);return
                 }
                 self.finishConnection()
                 // 本次回执只能消费启动恢复时已有的意图；期间的新唤醒合并为下一次复核。
@@ -164,6 +205,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 }
                 self.serviceNeedsRefresh=false
                 self.statusCover.isHidden=true
+                self.statusBanner.isHidden=true
                 self.window.contentView?.layoutSubtreeIfNeeded()
                 self.web.needsDisplay=true
                 self.recordPresentation("page_recovered")
@@ -173,11 +215,11 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     self.recordPresentation("page_presented")
                 }
             case .failure:
-                self.showConnectionError("page_refresh_failed")
+                self.showConnectionError("page_refresh_failed", showRetryCover: showRetryCover)
             }
         }
     }
-    private func showConnectionError(_ code: String = "") {
+    private func showConnectionError(_ code: String = "", showRetryCover: Bool = false) {
         // 新错误使在途回调失效，旧成功不能清除新错误。
         connectionGeneration += 1
         serviceNeedsRefresh = true
@@ -193,9 +235,12 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         } else {
             hint = "\n若开启了代理工具，请确认 127.0.0.1 已在系统代理绕过列表中。"
         }
-        showStatus("无法连接 CampusKeep 本地页面。现有资料保留。\n请点击重新连接以重试；未经验证的服务不会加载。\(addrLine)\(codeLine)\(hint)\n\nLocal service unavailable. Reconnect retries the trusted local service.", canRetry: true)
+        let needsCover = !hasEverLoadedPage || showRetryCover
+        showStatus("无法连接 CampusKeep 本地页面。现有资料保留。\n请点击重新连接以重试；未经验证的服务不会加载。\(addrLine)\(codeLine)\(hint)\n\nLocal service unavailable. Reconnect retries the trusted local service.", canRetry: true, cover: needsCover)
     }
     func createWindow() {
+        let savedAppearance = appearanceDefaults.string(forKey: appearanceDefaultsKey) ?? "light"
+        applyNativeAppearance(savedAppearance, persist: false)
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:1180,height:820),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.isReleasedWhenClosed=false
         window.delegate=self
@@ -210,6 +255,34 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         configuration.userContentController.add(self,name:"campuskeepNotifications")
         configuration.userContentController.add(self,name:"campuskeepAppearance")
         configuration.userContentController.add(self,name:"campuskeepPage")
+        let appearanceScript = """
+        (() => {
+          const send = theme => {
+            if (!['light','dark','system'].includes(theme)) return;
+            try { window.webkit.messageHandlers.campuskeepAppearance.postMessage({theme}); } catch (_) {}
+          };
+          document.addEventListener('click', event => {
+            const target = event.target;
+            const choice = target.closest && target.closest('[data-set-theme]');
+            if (choice) { send(choice.dataset.setTheme); return; }
+            if (target.closest && target.closest('#theme-toggle')) {
+              send(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+            }
+          }, true);
+          const observeTheme = () => {
+            const root = document.documentElement;
+            if (!root) return;
+            new MutationObserver(() => setTimeout(() => {
+              const state = window.CK && typeof window.CK.state === 'function' ? window.CK.state() : null;
+              const choice = state && (state.workspace_preferences?.theme || state.ui_preferences?.appearance);
+              send(['light','dark','system'].includes(choice) ? choice : (root.dataset.theme === 'dark' ? 'dark' : 'light'));
+            }, 0)).observe(root, {attributes:true, attributeFilter:['data-theme']});
+          };
+          if (document.documentElement) observeTheme();
+          else document.addEventListener('DOMContentLoaded', observeTheme, {once:true});
+        })();
+        """
+        configuration.userContentController.addUserScript(WKUserScript(source:appearanceScript,injectionTime:.atDocumentStart,forMainFrameOnly:true))
         // Capture the existing visible retry/refresh controls before the page's
         // refresh handler: native identity/start checks run first, preserving DOM.
         let reconnectScript="""
@@ -228,6 +301,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         """
         configuration.userContentController.addUserScript(WKUserScript(source:routeScript,injectionTime:.atDocumentStart,forMainFrameOnly:true))
         web=WKWebView(frame:.zero,configuration:configuration);web.navigationDelegate=self;web.uiDelegate=self
+        applyNativeAppearance(savedAppearance, persist: false)
         let content=NSView()
         window.contentView=content
         web.translatesAutoresizingMaskIntoConstraints=false
@@ -247,6 +321,21 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         statusView.spacing = 20
         statusView.translatesAutoresizingMaskIntoConstraints=false
         statusCover.addSubview(statusView)
+        statusBanner=NSView();statusBanner.wantsLayer=true
+        statusBanner.layer?.backgroundColor=NSColor.windowBackgroundColor.withAlphaComponent(0.96).cgColor
+        statusBanner.translatesAutoresizingMaskIntoConstraints=false
+        content.addSubview(statusBanner)
+        coverStatusConstraints=[
+            statusView.centerXAnchor.constraint(equalTo:content.centerXAnchor),
+            statusView.centerYAnchor.constraint(equalTo:content.centerYAnchor),
+            statusView.widthAnchor.constraint(lessThanOrEqualTo:content.widthAnchor,constant:-80)
+        ]
+        bannerStatusConstraints=[
+            statusView.leadingAnchor.constraint(equalTo:statusBanner.leadingAnchor,constant:12),
+            statusView.trailingAnchor.constraint(equalTo:statusBanner.trailingAnchor,constant:-12),
+            statusView.topAnchor.constraint(equalTo:statusBanner.topAnchor,constant:8),
+            statusView.bottomAnchor.constraint(equalTo:statusBanner.bottomAnchor,constant:-8)
+        ]
         NSLayoutConstraint.activate([
             web.leadingAnchor.constraint(equalTo:content.leadingAnchor),
             web.trailingAnchor.constraint(equalTo:content.trailingAnchor),
@@ -256,11 +345,12 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             statusCover.trailingAnchor.constraint(equalTo:content.trailingAnchor),
             statusCover.topAnchor.constraint(equalTo:content.topAnchor),
             statusCover.bottomAnchor.constraint(equalTo:content.bottomAnchor),
-            statusView.centerXAnchor.constraint(equalTo:content.centerXAnchor),
-            statusView.centerYAnchor.constraint(equalTo:content.centerYAnchor),
-            statusView.widthAnchor.constraint(lessThanOrEqualTo:content.widthAnchor,constant:-80),
+            statusBanner.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:16),
+            statusBanner.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-16),
+            statusBanner.topAnchor.constraint(equalTo:content.topAnchor,constant:12),
             statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant:620)
         ])
+        statusBanner.isHidden=true
         showStatus("正在连接本地服务… / Connecting to the local service…", canRetry: false)
     }
     func show(_ destination: String) {
@@ -289,7 +379,21 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
     @objc func openSettings(_ sender: Any? = nil) { show("settings") }
     @objc func searchPage(_ sender: Any? = nil) {
-        web.evaluateJavaScript("(document.getElementById('ux-settings-search')||document.getElementById('search'))?.focus()")
+        let script = """
+        (() => {
+          const fields = Array.from(document.querySelectorAll('#due-search, #file-search, #news-search, input[type="search"], input.search-input'));
+          const field = fields.find(input => {
+            if (input.disabled || input.hidden || input.closest('[hidden],[aria-hidden="true"]')) return false;
+            const style = getComputedStyle(input);
+            return style.display !== 'none' && style.visibility !== 'hidden' && input.getClientRects().length > 0;
+          });
+          if (!field) return false;
+          field.focus({preventScroll:true});
+          field.select();
+          return true;
+        })();
+        """
+        web.evaluateJavaScript(script)
     }
     @objc func addPersonalTask(_ sender: Any? = nil) {
         web.evaluateJavaScript("document.querySelector('[data-action=new_task]')?.click()")
@@ -330,9 +434,9 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        let page=(web?.url?.fragment ?? route).components(separatedBy:"?")[0]
-        if item.action == #selector(searchPage(_:)) { return hasLoadedPage && ["tasks","files","news","changes","course"].contains(page) }
-        if item.action == #selector(addPersonalTask(_:)) { return hasLoadedPage && ["overview","tasks"].contains(page) }
+        if item.action == #selector(searchPage(_:)) { return hasLoadedPage }
+        let page = (web.url?.fragment ?? route).components(separatedBy: "?")[0]
+        if item.action == #selector(addPersonalTask(_:)) { return hasLoadedPage && ["overview","tasks","due"].contains(page) }
         return true
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -381,11 +485,14 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
     func windowWillClose(_ notification: Notification) {
         rememberCurrentRoute()
-        windowClosed = true; connectionGeneration += 1; finishConnection(); web.stopLoading()
+        windowClosed = true; connectionGeneration += 1; finishConnection()
+        contentProcessRetryWork?.cancel(); contentProcessRetryWork=nil
+        web.stopLoading()
     }
     func applicationWillTerminate(_ notification: Notification) {
         windowClosed = true
         connectionGeneration += 1; finishConnection()
+        contentProcessRetryWork?.cancel(); contentProcessRetryWork=nil
         serviceTimer?.invalidate()
         if let observer=wakeObserver {NSWorkspace.shared.notificationCenter.removeObserver(observer)}
         web.configuration.userContentController.removeScriptMessageHandler(forName:"campuskeepReconnect")
@@ -410,9 +517,9 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         if message.name == "campuskeepAppearance" {
             guard message.frameInfo.isMainFrame, origin.protocol == "http", origin.host == "127.0.0.1", origin.port == DesktopProfile.port,
-                  let body=message.body as? [String:String], let mode=body["mode"], ["light","dark","system"].contains(mode) else {return}
-            let appearance: NSAppearance? = mode == "system" ? nil : NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
-            NSApp.appearance=appearance
+                  let mode = (message.body as? String) ?? ((message.body as? [String:Any])?["theme"] as? String) ?? ((message.body as? [String:Any])?["mode"] as? String),
+                  ["light","dark","system"].contains(mode) else {return}
+            applyNativeAppearance(mode)
             return
         }
         if message.name == "campuskeepNotifications" {
@@ -426,7 +533,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
               message.body as? String=="reconnect",
               let current=web.url,current.scheme=="http",current.host=="127.0.0.1",current.port==DesktopProfile.port,
               !windowClosed else {return}
-        reconnect()
+        beginReconnect(userInitiated:true)
     }
     private func notificationState(_ value: String) {
         DispatchQueue.main.async { [weak self] in
@@ -542,7 +649,11 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             guard let self=self,self.connectionGeneration==generation,!self.windowClosed,!self.hasLoadedPage,
                   self.isTrustedPage(),value as? Bool == true else {return}
             self.hasLoadedPage=true
+            self.hasEverLoadedPage=true
             self.finishConnection()
+            self.contentProcessRetryCount=0
+            self.contentProcessRecoveryInFlight=false
+            self.contentProcessRetryWork?.cancel(); self.contentProcessRetryWork=nil
             if let destination=self.pendingDestination {
                 self.pendingDestination=nil
                 if self.web.url?.fragment != destination,
@@ -553,6 +664,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 }
             }
             self.statusCover.isHidden=true
+            self.statusBanner.isHidden=true
             self.window.contentView?.layoutSubtreeIfNeeded()
             self.web.needsDisplay=true
             self.pagePresented=true
@@ -568,7 +680,10 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func webView(_ webView:WKWebView,decidePolicyFor response:WKNavigationResponse,decisionHandler:@escaping(WKNavigationResponsePolicy)->Void) {
         if response.isForMainFrame, let http=response.response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
-            decisionHandler(.cancel); showConnectionError("http_status_\(http.statusCode)"); return
+            decisionHandler(.cancel)
+            if contentProcessRecoveryInFlight { scheduleContentProcessRecovery() }
+            else { showConnectionError("http_status_\(http.statusCode)") }
+            return
         }
         decisionHandler(.allow)
     }
@@ -577,6 +692,11 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let failure=error as NSError
         // Closing the window or replacing a navigation deliberately cancels it.
         if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+        if contentProcessRecoveryInFlight {
+            activeNavigation=nil
+            scheduleContentProcessRecovery()
+            return
+        }
         showConnectionError("navigation_\(failure.code)")
     }
     func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) {
@@ -590,9 +710,43 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func webViewWebContentProcessDidTerminate(_ webView:WKWebView) {
         // The document may have navigated since the last native menu action.
         if let fragment=webView.url?.fragment {route=fragment}
+        guard !windowClosed else { return }
         connectionGeneration += 1; finishConnection()
-        hasLoadedPage=false;navigationFinished=false;activeNavigation=nil;loadedPort=0
-        if !windowClosed {showConnectionError("web_content_terminated")}
+        hasLoadedPage=false;navigationFinished=false;activeNavigation=nil
+        contentProcessRecoveryInFlight=true
+        scheduleContentProcessRecovery()
+    }
+    private func scheduleContentProcessRecovery() {
+        guard !windowClosed, contentProcessRecoveryInFlight else { return }
+        contentProcessRetryWork?.cancel(); contentProcessRetryWork=nil
+        guard contentProcessRetryCount < maxContentProcessRetries else {
+            contentProcessRecoveryInFlight=false
+            showConnectionError("web_content_terminated", showRetryCover:true)
+            return
+        }
+        contentProcessRetryCount += 1
+        let attempt=contentProcessRetryCount
+        let generation=connectionGeneration
+        let delay=min(0.5 * pow(2.0, Double(attempt - 1)), 2.0)
+        let work=DispatchWorkItem { [weak self] in
+            guard let self=self,!self.windowClosed,self.connectionGeneration==generation,
+                  self.contentProcessRecoveryInFlight else { return }
+            var components=URLComponents()
+            components.scheme="http";components.host="127.0.0.1";components.port=DesktopProfile.port
+            components.path="/"
+            components.fragment=self.route
+            if let current=self.web.url,current.host=="127.0.0.1",current.port==self.loadedPort,
+               let encoded=URLComponents(url:current,resolvingAgainstBaseURL:false)?.percentEncodedFragment {
+                components.percentEncodedFragment=encoded
+            }
+            guard let url=components.url else {
+                self.scheduleContentProcessRecovery();return
+            }
+            self.loadedPort=DesktopProfile.port
+            self.activeNavigation=self.web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:10))
+        }
+        contentProcessRetryWork=work
+        DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
     }
     func userNotificationCenter(_ center:UNUserNotificationCenter,didReceive response:UNNotificationResponse,withCompletionHandler completion:@escaping()->Void) {
         show(NativeNotificationCoordinator.destination(response.notification.request.content.userInfo));completion()

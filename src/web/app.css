@@ -188,6 +188,15 @@ a { color: inherit; text-decoration: none; }
 
 .brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .brand-logo { width: 30px; height: 30px; border-radius: 8px; flex: none; }
+html[data-theme="dark"] .brand-logo {
+  padding: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  filter: invert(0.92) contrast(1.06);
+  background: transparent;
+  box-shadow: none;
+  object-fit: contain;
+}
 .brand-copy strong { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; }
 
 .icon-btn {
@@ -568,6 +577,9 @@ a { color: inherit; text-decoration: none; }
 .stat-tile.is-danger strong { color: var(--ck-danger); }
 .stat-tile.is-primary strong { color: var(--ck-primary); }
 .stat-tile.is-good strong { color: var(--ck-emerald); }
+html[data-theme="dark"] .stat-tile span { color: #C4C4CC; }
+html[data-theme="dark"] .stat-tile-note { color: #A1A1AA; }
+html[data-theme="dark"] .stat-tile.is-primary strong { color: #93C5FD; }
 
 /* ==================== Sections & Task Cards ==================== */
 .section-block { display: flex; flex-direction: column; gap: 10px; }
@@ -616,9 +628,10 @@ a { color: inherit; text-decoration: none; }
   border-radius: var(--ck-radius-md);
   border: 1px solid var(--ck-line);
   background: var(--ck-card-bg);
+  cursor: pointer;
   transition: border-color 140ms ease, background 140ms ease;
 }
-.due-card:hover { border-color: var(--ck-line-strong); background: var(--ck-subtle-bg); }
+.due-card:hover { border-color: color-mix(in srgb, var(--ck-primary) 48%, var(--ck-line-strong)); background: var(--ck-subtle-bg); }
 .due-card.is-overdue { border-color: var(--ck-danger-border); border-left: 3px solid var(--ck-danger); }
 .due-card.selected { border-color: var(--ck-primary); background: var(--ck-primary-soft); }
 
@@ -1034,7 +1047,8 @@ a { color: inherit; text-decoration: none; }
   transition: border-color 140ms ease, background 140ms ease;
 }
 .news-card:hover { border-color: var(--ck-line-strong); background: var(--ck-subtle-bg); }
-.news-card.unread { border-left: 3px solid var(--ck-primary); }
+.news-card.unread { border-left: 4px solid var(--ck-primary); }
+.news-card.unread .news-title { font-weight: 700; }
 .news-card-btn {
   flex: 1;
   min-width: 0;
@@ -1057,6 +1071,7 @@ a { color: inherit; text-decoration: none; }
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  text-overflow: ellipsis;
 }
 .news-digest.is-ai { color: var(--ck-ink); font-weight: 500; }
 .news-meta-line { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12px; color: var(--ck-muted); }
@@ -1135,6 +1150,16 @@ a { color: inherit; text-decoration: none; }
 
 /* ==================== Settings ==================== */
 .settings-stack { display: flex; flex-direction: column; gap: 14px; }
+:is(.settings-stack, .settings-pane) .row-actions { align-items: center; gap: 8px; }
+:is(.settings-stack, .settings-pane) .row-actions > .btn { min-height: 34px; }
+:is(.settings-stack, .settings-pane) .row-actions > .btn:not(.btn-primary):not(.btn-ai):not(.btn-danger):not(.btn-plan) {
+  border-color: var(--ck-line);
+  background: var(--ck-subtle-bg);
+  color: var(--ck-ink-2);
+}
+:is(.settings-stack, .settings-pane) .row-actions > .btn:not(.btn-primary):not(.btn-ai):not(.btn-danger):not(.btn-plan):hover:not(:disabled) {
+  background: var(--ck-subtle-hover);
+}
 .archive-stats-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1771,10 +1796,18 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   border-radius: 14px;
   background: var(--ck-surface);
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ck-primary) var(--ck-surface-2, rgba(255, 255, 255, 0.04));
 }
+.tt-board::-webkit-scrollbar { height: 8px; }
+.tt-board::-webkit-scrollbar-track { background: var(--ck-surface-2, rgba(255, 255, 255, 0.04)); }
+.tt-board::-webkit-scrollbar-thumb { border-radius: 999px; background: var(--ck-primary); }
 .tt-head-row {
   display: grid;
-  grid-template-columns: 54px repeat(7, minmax(112px, 1fr));
+  min-width: 0;
+  grid-template-columns: 44px repeat(7, minmax(0, 1fr));
   border-bottom: 1px solid var(--ck-border);
   background: var(--ck-surface-2, rgba(255, 255, 255, 0.02));
 }
@@ -1801,8 +1834,48 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
 }
 .tt-body {
   display: grid;
-  grid-template-columns: 54px repeat(7, minmax(112px, 1fr));
+  min-width: 0;
+  grid-template-columns: 44px repeat(7, minmax(0, 1fr));
   position: relative;
+}
+.tt-allday-row {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 44px repeat(7, minmax(0, 1fr));
+  border-bottom: 1px solid var(--ck-border);
+  background: var(--ck-surface-2, rgba(15, 23, 42, 0.025));
+}
+.tt-allday-cell {
+  min-width: 0;
+  padding: 5px 4px;
+  border-left: 1px solid var(--border, var(--ck-border));
+  color: var(--ck-muted);
+  font-size: 11px;
+}
+.tt-allday-cell:first-child { border-left: none; }
+.tt-allday-chip {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 4px 6px;
+  border: 1px solid color-mix(in srgb, var(--tone-color, var(--ck-primary)) 20%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--tone-color, var(--ck-primary)) 10%, var(--ck-surface));
+  color: var(--ck-text);
+  font-size: 11px;
+  line-height: 1.3;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.tt-allday-chip + .tt-allday-chip { margin-top: 3px; }
+.tt-allday-chip:hover {
+  background: color-mix(in srgb, var(--tone-color, var(--ck-primary)) 18%, var(--ck-surface));
+  border-color: var(--tone-color, var(--ck-primary));
 }
 .tt-axis {
   position: relative;
@@ -1819,16 +1892,21 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   font-variant-numeric: tabular-nums;
 }
 .tt-day-col {
+  --tt-grid-line: rgba(15, 23, 42, 0.08);
   position: relative;
+  min-width: 0;
   height: 728px;
-  border-left: 1px solid var(--ck-border);
+  border-left: 1px solid var(--border, var(--ck-border));
   background-image: repeating-linear-gradient(
     to bottom,
     transparent 0,
     transparent 51px,
-    var(--ck-border) 51px,
-    var(--ck-border) 52px
+    var(--tt-grid-line) 51px,
+    var(--tt-grid-line) 52px
   );
+}
+html[data-theme="dark"] .tt-day-col {
+  --tt-grid-line: rgba(255, 255, 255, 0.08);
 }
 .tt-day-col.is-today {
   background-color: color-mix(in srgb, var(--ck-primary) 4%, transparent);
@@ -1882,6 +1960,23 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   border: 1px dashed var(--ck-border);
   color: var(--ck-muted);
   font-size: 13px;
+}
+@media (max-width: 680px) {
+  .tt-head-row, .tt-allday-row, .tt-body {
+    grid-template-columns: 44px repeat(7, minmax(100px, 1fr));
+    min-width: 744px;
+  }
+}
+
+@media (max-width: 1080px) {
+  .stat-tile { gap: 8px; }
+  .stat-tile-head { flex: 1 1 auto; }
+  .stat-tile-note {
+    font-size: 10.5px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+  }
 }
 
 /* ==================== 新用户欢迎与配置引导 (Welcome Setup Wizard) ==================== */

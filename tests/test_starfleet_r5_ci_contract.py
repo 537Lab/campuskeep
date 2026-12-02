@@ -19,13 +19,14 @@ GATES = (
 NEW_GATES = (
     "test_starfleet_r6_save_order.py",
     "test_starfleet_r6_recovery.py",
+    "test_starfleet_r7_ux_polish.py",
     "test_starfleet_r8_startup_vm.py",
 )
 UNIT_MODULES = (
     "test_windows_compat test_calendar_export test_semester_archive test_demo_semester "
     "test_astra_state test_astra_store test_astra_requirements test_backup "
     "test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow "
-    "test_app_updater test_v68_upgrades"
+    "test_app_updater test_v68_upgrades test_state_perf_cache test_app_updater_rollback_ready"
 )
 # 明确许可本轮测试用到的标准库；新增导入需要显式审查，不依赖 Python 3.10 属性。
 PY_STDLIB = set("ast collections contextlib copy datetime functools hashlib io itertools json math os pathlib re shutil subprocess sys tempfile textwrap time traceback types typing unittest warnings".split())

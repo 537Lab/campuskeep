@@ -7,6 +7,7 @@ if '--offline-rc' in sys.argv:
     import faulthandler
     faulthandler.dump_traceback_later(4, repeat=False)
 import contextlib
+from collections import OrderedDict
 import stat
 import argparse,datetime,hashlib,http.server,json,mimetypes,os,re,secrets,signal,socket,sqlite3,subprocess,sys,threading,time,urllib.parse,uuid
 from pathlib import Path
@@ -29,6 +30,7 @@ from study_briefs import Worker,enrich,automatic_target
 from power_state import lid_state
 from trust_coverage import coverage
 from module_registry import settings_snapshot, documentation_page
+import settings
 import ui_preferences
 import integration_settings
 import reminder_preferences
@@ -417,7 +419,9 @@ def compact_state_view(view):
     out = dict(view)
     has_activities = isinstance(out.get('activities'), list)
     if has_activities:
-        for drop_key in ('news', 'news_timeline', 'decks', 'candidates', 'trust_coverage', 'source_health', 'recent_changes', 'offline_replay'):
+        # activities 是现代前端的动态列表；保留其它顶层状态块，避免 compact
+        # 响应让旧页面或其它客户端丢失仍在使用的功能数据。
+        for drop_key in ('news', 'news_timeline'):
             out.pop(drop_key, None)
 
     def _slim_work_entry(we, dup_text=None):
@@ -522,6 +526,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
             self.end_headers();self.wfile.write(payload)
         except (BrokenPipeError,ConnectionResetError):pass  # Window closed/reloaded.
+    def reply_state(self, entry):
+        """Send cached state bytes, using precompressed bytes when negotiated."""
+        json_bytes, gzip_bytes, etag = entry
+        use_gzip = gzip_bytes is not None and 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
+        payload = gzip_bytes if use_gzip else json_bytes
+        validators = {item.strip() for item in self.headers.get('If-None-Match', '').split(',')}
+        if etag in validators or '*' in validators:
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Vary', 'Accept-Encoding')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(payload)))
+            self.send_header('ETag', etag)
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Vary', 'Accept-Encoding')
+            if use_gzip:
+                self.send_header('Content-Encoding', 'gzip')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.end_headers()
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
     def do_GET(self):
         if not self.valid_host():return self.reply(403,{'error':'invalid_host'})
         q=urllib.parse.urlsplit(self.path);args=urllib.parse.parse_qs(q.query);wb=self.server.wb
@@ -554,10 +588,55 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 live_fn = getattr(wb, 'live_status', None)
                 return self.reply(200, live_fn() if callable(live_fn) else {'ok': True, 'now': iso(time.time())})
             if q.path=='/api/state':
+                cache_lock = getattr(self.server, '_state_response_lock', None)
+                if cache_lock is None:
+                    cache_lock = threading.Lock()
+                    self.server._state_response_lock = cache_lock
+                with cache_lock:
+                    epoch_before = getattr(self.server, '_state_epoch', 0)
+                fingerprint_fn = (getattr(wb, '_state_response_fingerprint', None)
+                                  or getattr(wb, '_overview_fingerprint', None))
+                fp_before = fingerprint_fn() if callable(fingerprint_fn) else None
+                view = 'compact' if (args.get('view') or [''])[0] == 'compact' else 'full'
+                with cache_lock:
+                    cache = getattr(self.server, '_state_response_cache', None)
+                    if cache is None:
+                        cache = OrderedDict()
+                        self.server._state_response_cache = cache
+                    stale_epoch = getattr(self.server, '_state_epoch', 0) != epoch_before
+                    cache_key = (epoch_before, fp_before, view)
+                    entry = cache.get(cache_key) if fp_before and not stale_epoch else None
+                    if entry is not None:
+                        cache.move_to_end(cache_key)
+                        self.server._state_response_cache_hits = getattr(self.server, '_state_response_cache_hits', 0) + 1
+                if stale_epoch:
+                    return self.do_GET()
+                if entry is not None:
+                    return self.reply_state(entry)
+
                 view_data = wb.overview()
-                if (args.get('view') or [''])[0] == 'compact':
+                if view == 'compact':
                     view_data = compact_state_view(view_data)
-                return self.reply(200, view_data)
+                json_bytes = json.dumps(view_data, ensure_ascii=False).encode('utf-8')
+                gzip_bytes = None
+                if len(json_bytes) > 4096:
+                    import gzip
+                    gzip_bytes = gzip.compress(json_bytes, compresslevel=1)
+                etag = '"' + hashlib.sha256(json_bytes).hexdigest()[:16] + '"'
+                entry = (json_bytes, gzip_bytes, etag)
+                fp_after = fingerprint_fn() if callable(fingerprint_fn) else None
+                with cache_lock:
+                    epoch_after = getattr(self.server, '_state_epoch', 0)
+                    if (fp_before and fp_before == fp_after and epoch_before == epoch_after):
+                        cache[cache_key] = entry
+                        cache.move_to_end(cache_key)
+                        while len(cache) > 4:
+                            cache.popitem(last=False)
+                with cache_lock:
+                    stale_before_reply = getattr(self.server, '_state_epoch', 0) != epoch_before
+                if stale_before_reply:
+                    return self.do_GET()
+                return self.reply_state(entry)
             if q.path=='/api/lecture':return self.reply(200,wb.library.analyze(args['id'][0]))
             if q.path=='/media':
                 if OFFLINE_RC:return self.reply(403,{'error':'rc_offline_operation_disabled'})
@@ -631,7 +710,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except (ValueError,UnicodeError):raise ValueError('integration_invalid') from None
                 try:
                     operation=self.server.wb.integrations.credential if self.path=='/api/integration-credential' else self.server.wb.integrations.save
-                    return self.reply(200,operation(payload))
+                    result = operation(payload)
+                    self.invalidate_state_cache()
+                    return self.reply(200,result)
                 except (OSError,ValueError,KeyError,TypeError) as error:
                     allowed={'integration_busy','integration_invalid','integration_unavailable','integration_consent_required','integration_conflict','integration_other_active_provider_requires_manual_review','integration_legacy_secret_requires_manual_migration','integration_managed_provider_conflict','credential_invalid','credential_configuration_unavailable','credential_save_failed'}
                     label=str(error) if isinstance(error,ValueError) and str(error) in allowed else 'integration_unavailable'
@@ -640,7 +721,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if length>4096:raise ValueError('preferences_invalid')
                 try:payload=json.loads(self.rfile.read(length))
                 except (ValueError,UnicodeError):raise ValueError('preferences_invalid') from None
-                return self.reply(200,(reminder_preferences if self.path=='/api/reminders-policy' else ui_preferences).save(payload))
+                result = (reminder_preferences if self.path=='/api/reminders-policy' else ui_preferences).save(payload)
+                self.invalidate_state_cache()
+                return self.reply(200,result)
             if self.path!='/api/action':return self.reply(404,{'error':'not_found'})
             raw_body=self.rfile.read(length)
             body=json.loads(raw_body)
@@ -650,12 +733,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise ValueError('request_size')
             elif length>100000:
                 raise ValueError('request_size')
-            return self.reply(200,self.server.wb.action(body))
+            result = self.server.wb.action(body)
+            self.invalidate_state_cache()
+            return self.reply(200,result)
         except sqlite3.Error:return self.reply(400,{'error':'local_source_unavailable'})
         except (OSError,ValueError,KeyError) as e:return self.reply(400,{'error':str(e) if isinstance(e,ValueError) else type(e).__name__})
         except Exception as e:
             print(f'[CampusKeep POST_error] path={self.path} type={type(e).__name__}', file=sys.stderr, flush=True)
             return self.reply(500,{'error':'internal_service_error'})
+    def invalidate_state_cache(self):
+        lock = getattr(self.server, '_state_response_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self.server._state_response_lock = lock
+        with lock:
+            self.server._state_epoch = getattr(self.server, '_state_epoch', 0) + 1
+            cache = getattr(self.server, '_state_response_cache', None)
+            if cache is not None:
+                cache.clear()
     def stream(self,path,attachment=False,verified=None):
         if verified and not verified.unchanged():raise ValueError('local_file_changed')
         size=os.fstat(verified.stream.fileno()).st_size if verified else path.stat().st_size;start=0;end=size-1;status=200
@@ -687,7 +782,7 @@ def path_identity(path):
 
 def service_identity(root,no_background):
     # Never expose paths, configuration, request tokens or domain data here.
-    return {'application':'CampusKeep','protocol':1,'server_sha256':RUNNING_SHA,
+    return {'application':'CampusKeep','version':settings.VERSION,'protocol':1,'server_sha256':RUNNING_SHA,
             'code_resources_sha256':RUNNING_RESOURCES_SHA,'python_sha256':RUNNING_PYTHON_SHA,
             'root_identity':path_identity(root),'config_identity':path_identity(config_path()),
             'no_background':bool(no_background)}

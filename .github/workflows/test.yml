@@ -52,12 +52,16 @@ jobs:
         run: python -m unittest discover -s tests -p "test_starfleet_r6_recovery.py"
         env:
           PYTHONPATH: src:tests
+      - name: Starfleet R7 UX polish gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r7_ux_polish.py"
+        env:
+          PYTHONPATH: src:tests
       - name: Starfleet R8 startup VM gate
         run: python -m unittest discover -s tests -p "test_starfleet_r8_startup_vm.py"
         env:
           PYTHONPATH: src:tests
       - name: Run unit tests (macOS)
-        run: python -m unittest test_windows_compat test_calendar_export test_semester_archive test_demo_semester test_astra_state test_astra_store test_astra_requirements test_backup test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow test_app_updater test_v68_upgrades
+        run: python -m unittest test_windows_compat test_calendar_export test_semester_archive test_demo_semester test_astra_state test_astra_store test_astra_requirements test_backup test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow test_app_updater test_v68_upgrades test_state_perf_cache test_app_updater_rollback_ready
         env:
           PYTHONPATH: src:tests
       - name: Public release audit
@@ -109,12 +113,16 @@ jobs:
         run: python -m unittest discover -s tests -p "test_starfleet_r6_recovery.py"
         env:
           PYTHONPATH: src;tests
+      - name: Starfleet R7 UX polish gate
+        run: python -m unittest discover -s tests -p "test_starfleet_r7_ux_polish.py"
+        env:
+          PYTHONPATH: src;tests
       - name: Starfleet R8 startup VM gate
         run: python -m unittest discover -s tests -p "test_starfleet_r8_startup_vm.py"
         env:
           PYTHONPATH: src;tests
       - name: Run cross-platform unit tests (Windows)
-        run: python -m unittest test_windows_compat test_calendar_export test_semester_archive test_demo_semester test_astra_state test_astra_store test_astra_requirements test_backup test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow test_app_updater test_v68_upgrades
+        run: python -m unittest test_windows_compat test_calendar_export test_semester_archive test_demo_semester test_astra_state test_astra_store test_astra_requirements test_backup test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow test_app_updater test_v68_upgrades test_state_perf_cache test_app_updater_rollback_ready
         env:
           PYTHONPATH: src;tests
       - name: Public release audit

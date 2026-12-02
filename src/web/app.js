@@ -366,10 +366,12 @@
   function courseFullTitle(item) {
     const c = courseRecord(item);
     const raw = String(c?.course_name || c?.name || courseCode(c));
-    return raw.replace(/^\d{4,6}([A-Za-z]{2,6}\d{3,5}[A-Za-z]?)\s*[-·:：]?\s*/, '').trim() || courseCode(c);
+    const code = courseCode(c).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return raw.replace(/^\d{4,6}([A-Za-z]{2,6}\d{3,5}[A-Za-z]?)\s*[-·:：]?\s*/, '')
+      .trim().replace(new RegExp(`^${code}(?=$|[\\s\\-·:：])\\s*[-·:：]?\\s*`, 'i'), '').trim() || courseCode(c);
   }
 
-  // ==================== 作业分类：来源待核对与确认未交分开 ====================
+  // ==================== 作业分类：提交状态与个人处理状态 ====================
   function rawDueOf(t) {
     if (t.kind === 'manual') return t.personal_due ?? t.personal_due_override ?? t.due_epoch ?? null;
     // 显式 null 表示来源无截止，不能被历史别名重新激活。
@@ -1003,7 +1005,13 @@
         if (idx === 0) score += 1;
         return { s, score };
       }).sort((a, b) => b.score - a.score);
-      digest = scored.slice(0, 2).map((x) => x.s).join(' ').slice(0, 210);
+      digest = scored.slice(0, 2).map((x) => x.s).join(' ');
+    }
+    const digestChars = Array.from(digest);
+    if (digestChars.length > 210) {
+      let clipped = digestChars.slice(0, 210).join('');
+      if (/[A-Za-z0-9]$/.test(clipped) && /^[A-Za-z0-9]/.test(digestChars[210])) clipped = clipped.replace(/\s+\S*$/, '');
+      digest = clipped.trimEnd() + '…';
     }
 
     // 提取关键日期/分值胶囊
@@ -1033,6 +1041,7 @@
   function applyTheme(choice = currentThemeChoice()) {
     const resolved = resolveTheme(choice);
     document.documentElement.dataset.theme = resolved === 'dark' ? 'dark' : 'light';
+    try { window.webkit?.messageHandlers?.campuskeepAppearance?.postMessage({ theme: choice }); } catch {}
     const btn = $('#theme-toggle');
     if (btn) {
       btn.title = resolved === 'dark' ? '切换浅色外观' : '切换深色外观';
@@ -1404,7 +1413,7 @@
   }
 
   // ==================== 页面 1：待交作业（首页第一屏） ====================
-  function renderDueCardHtml(t, info) {
+  function renderDueCardHtml(t, info, currentCourseScope = '') {
     const tone = toneFor(t);
     const cd = countdownBadge(t, info);
     const atts = attachmentsFor(t);
@@ -1427,11 +1436,11 @@
     }
     if (!isManual && lockMs !== null && (info.dueMs === null || Math.abs(lockMs - info.dueMs) > 60000)) availBits.push(`Available until ${fmtDate(lockMs)}`);
 
-    return `<article class="due-card${info.bucket === 'overdue' ? ' is-overdue' : ''}${isSel ? ' selected' : ''}" data-tone="${tone}">
+    return `<article class="due-card${info.bucket === 'overdue' ? ' is-overdue' : ''}${isSel ? ' selected' : ''}" data-tone="${tone}" data-card-task="${E(t.key)}">
       <button type="button" class="check-circle${t.status === 'done' ? ' checked' : ''}" data-complete="${E(t.key)}" aria-label="标为已处理 ${E(t.title)}" title="标为已处理"></button>
       <div class="due-card-main" data-task="${E(t.key)}" role="button" tabindex="0">
         <div class="due-title-line">
-          <span class="course-badge" data-tone="${tone}">${E(courseCode(t))}</span>
+          ${currentCourseScope && scopeOf(t) === currentCourseScope ? '' : `<span class="course-badge" data-tone="${tone}">${E(courseCode(t))}</span>`}
           <span class="due-title">${E(t.title)}</span>
           ${info.bucket === 'overdue' ? `<span class="pill is-danger">${E(info.pillText)}</span>` : ''}
           ${info.isSubmitted ? `<span class="pill is-good">${E(info.pillText)}</span>` : ''}
@@ -1449,7 +1458,7 @@
         </div>` : ''}
       </div>
       <div class="due-card-right">
-        <span class="countdown-badge ${cd.cls}">${E(cd.text)}</span>
+        ${info.isSubmitted && cd.text === '已交' ? '' : `<span class="countdown-badge ${info.isSubmitted ? '' : cd.cls}">${E(cd.text)}</span>`}
         ${info.bucket === 'overdue' ? `<div class="row-actions"><button type="button" class="btn btn-xs btn-soft" data-complete="${E(t.key)}">标已处理</button></div>` : ''}
       </div>
     </article>`;
@@ -2048,14 +2057,6 @@
               ${fileOnlyAvail ? '✓ 仅本地可用' : '仅本地可用'}
             </label>
           </div>
-          <div class="chip-strip">
-            <button type="button" class="filter-chip${fileCourseFilter === '' ? ' selected' : ''}" data-file-course="">全部 (${allSum.displayTotal})</button>
-            ${courses().map((c) => {
-              const sc = scopeOf(c);
-              const cnt = summarizeFileEntries(entries.filter((f) => scopeOf(f) === sc)).displayTotal;
-              return `<button type="button" class="filter-chip${fileCourseFilter === sc ? ' selected' : ''}" data-file-course="${E(sc)}">${E(courseCode(c))} (${cnt})</button>`;
-            }).join('')}
-          </div>
         </div>
         <div id="files-pane-region">${renderTwoPaneFilesHtml()}</div>
       `,
@@ -2082,7 +2083,7 @@
         </div>
       </button>
       <div class="row-actions">
-        <button type="button" class="btn btn-xs btn-soft" data-read="${E(n.key)}">${n.read ? '标未读' : '已读'}</button>
+        <button type="button" class="btn btn-xs btn-soft" data-read="${E(n.key)}">${n.read ? '标为未读' : '标为已读'}</button>
       </div>
     </article>`;
   }
@@ -2303,8 +2304,8 @@
         : '<div class="empty-card"><strong>暂无课程动态</strong></div>';
     } else {
       bodyHtml = `
-        ${cPending.length ? `<div class="stack-list">${cPending.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>` : '<div class="empty-card"><strong>本课程暂无待交作业</strong></div>'}
-        ${cRest.length ? `<div class="section-block"><div class="section-head"><h2>已提交 / 已处理</h2><span class="section-count">${cRest.length}</span></div><div class="stack-list">${cRest.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div></div>` : ''}
+        ${cPending.length ? `<div class="stack-list">${cPending.map((x) => renderDueCardHtml(x.t, x.info, sc)).join('')}</div>` : '<div class="empty-card"><strong>本课程暂无待交作业</strong></div>'}
+        ${cRest.length ? `<div class="section-block"><div class="section-head"><h2>已提交 / 已处理</h2><span class="section-count">${cRest.length}</span></div><div class="stack-list">${cRest.map((x) => renderDueCardHtml(x.t, x.info, sc)).join('')}</div></div>` : ''}
       `;
     }
 
@@ -2412,9 +2413,9 @@
           </div>
           ${!S?.demo_semester ? `
             <div class="option-grid-3">
-              <button type="button" class="option-card${isPer(120) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="120"><span>打开 + 每 2 小时</span>${isPer(120) ? '<span>✓</span>' : ''}</button>
-              <button type="button" class="option-card${isPer(60) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="60"><span>打开 + 每 60 分钟</span>${isPer(60) ? '<span>✓</span>' : ''}</button>
               <button type="button" class="option-card${isPer(30) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="30"><span>打开 + 每 30 分钟</span>${isPer(30) ? '<span>✓</span>' : ''}</button>
+              <button type="button" class="option-card${isPer(60) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="60"><span>打开 + 每 60 分钟</span>${isPer(60) ? '<span>✓</span>' : ''}</button>
+              <button type="button" class="option-card${isPer(120) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="120"><span>打开 + 每 2 小时</span>${isPer(120) ? '<span>✓</span>' : ''}</button>
               <button type="button" class="option-card${isPer(240) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="240"><span>打开 + 每 4 小时</span>${isPer(240) ? '<span>✓</span>' : ''}</button>
               <button type="button" class="option-card${mode === 'launch' ? ' selected' : ''}" data-set-auto-sync="launch" data-sync-interval="120"><span>仅打开时同步</span>${mode === 'launch' ? '<span>✓</span>' : ''}</button>
               <button type="button" class="option-card${mode === 'manual' ? ' selected' : ''}" data-set-auto-sync="manual" data-sync-interval="120"><span>仅手动</span>${mode === 'manual' ? '<span>✓</span>' : ''}</button>
@@ -3313,6 +3314,15 @@
   }
 
   // ==================== 周课表页面 ====================
+  function nearestTimetableWeekOffset() {
+    const today = new Date();
+    const dates = (S?.timetable?.canvas_events || []).map((ev) => Date.parse(ev.start_at)).filter(Number.isFinite);
+    if (!dates.length) return null;
+    const nearest = new Date(dates.reduce((a, b) => Math.abs(a - today.getTime()) <= Math.abs(b - today.getTime()) ? a : b));
+    const weekStart = (date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7));
+    return Math.round((weekStart(nearest) - weekStart(today)) / (7 * 86400000));
+  }
+
   function renderTimetablePage() {
     const tt = S?.timetable || { entries: [], canvas_events: [] };
     const entries = Array.isArray(tt.entries) ? tt.entries : [];
@@ -3347,6 +3357,7 @@
     };
 
     const byDay = new Map(weekDays.map((d) => [d.weekday, []]));
+    const allDayOrEdgeByDay = Array.from({ length: 7 }, () => []);
     for (const item of entries) {
       const wd = Number(item.weekday);
       if (!byDay.has(wd)) continue;
@@ -3355,11 +3366,13 @@
       const top = Math.max(0, ((sMin - START_HOUR * 60) / 60) * HOUR_PX);
       const height = Math.max(30, ((eMin - sMin) / 60) * HOUR_PX - 2);
       const cObj = item.course_scope ? courses().find((c) => scopeOf(c) === item.course_scope) : null;
-      byDay.get(wd).push({
+      const target = item.all_day || sMin < START_HOUR * 60 || sMin >= END_HOUR * 60
+        ? allDayOrEdgeByDay[wd - 1] : byDay.get(wd);
+      target.push({
         kind: 'entry',
         id: item.id,
         title: item.title,
-        time: `${item.start_time}–${item.end_time}`,
+        time: item.all_day ? '全天' : `${item.start_time}–${item.end_time}`,
         location: item.location || '',
         course_scope: item.course_scope || '',
         tone: cObj ? toneFor(cObj) : '0',
@@ -3382,11 +3395,13 @@
       const height = Math.max(30, ((eMin - sMin) / 60) * HOUR_PX - 2);
       const cObj = ev.course_scope ? courses().find((c) => scopeOf(c) === ev.course_scope) : null;
       const fmtHm = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-      byDay.get(wd)?.push({
+      const target = ev.all_day || sMin < START_HOUR * 60 || sMin >= END_HOUR * 60
+        ? allDayOrEdgeByDay[wd - 1] : byDay.get(wd);
+      target.push({
         kind: 'canvas',
         id: ev.id,
         title: ev.title,
-        time: `${fmtHm(sDate)}–${fmtHm(eDate)}`,
+        time: ev.all_day ? '全天' : `${fmtHm(sDate)}–${fmtHm(eDate)}`,
         location: ev.location || 'Canvas 日历',
         course_scope: ev.course_scope || '',
         tone: cObj ? toneFor(cObj) : '4',
@@ -3397,6 +3412,8 @@
 
     const hours = Array.from({ length: END_HOUR - START_HOUR + 1 }, (_, i) => START_HOUR + i);
     const totalCount = entries.length + canvasEvents.length;
+    const weekCount = [...byDay.values(), ...allDayOrEdgeByDay].reduce((sum, items) => sum + items.length, 0);
+    const nearestWeek = weekCount === 0 ? nearestTimetableWeekOffset() : null;
 
     return {
       title: '课表',
@@ -3426,11 +3443,26 @@
           </div>
         ` : ''}
 
-        <div class="tt-board">
+        ${weekCount === 0 && canvasEvents.length ? `
+          <div class="tt-empty-hint">
+            <span>本周暂无日程</span>
+            ${nearestWeek !== null ? '<button type="button" class="btn btn-xs btn-soft" id="tt-nearest-week">跳到最近有日程的一周</button>' : ''}
+          </div>
+        ` : ''}
+
+        <div class="tt-board" role="region" aria-label="每周时间网格" tabindex="0">
           <div class="tt-head-row">
             <div class="tt-head-cell"></div>
             ${weekDays.map((d) => `<div class="tt-head-cell${d.isToday ? ' is-today' : ''}"><strong>${d.label}</strong><span>${d.shortDate}</span></div>`).join('')}
           </div>
+          ${allDayOrEdgeByDay.some((items) => items.length) ? `
+            <div class="tt-allday-row tt-head-row">
+              <div class="tt-head-cell">全天/晚间</div>
+              ${allDayOrEdgeByDay.map((items) => `<div class="tt-head-cell" style="min-width:0;display:flex;flex-direction:column;align-items:stretch;gap:4px;padding:6px">
+                ${items.map((b) => `<button type="button" class="tt-allday-chip btn btn-xs btn-soft" data-tone="${E(b.tone)}" style="width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere;text-align:left" ${b.kind === 'entry' ? `data-tt-edit="${E(b.id)}"` : (b.course_scope ? `data-go="course?id=${encodeURIComponent(b.course_scope)}"` : '')}>${E(b.time)} · ${E(b.title)}</button>`).join('')}
+              </div>`).join('')}
+            </div>
+          ` : ''}
           <div class="tt-body">
             <div class="tt-axis">
               ${hours.slice(0, -1).map((h, idx) => `<div class="tt-hour-label" data-tt-top="${idx * HOUR_PX}" data-tt-height="16">${String(h).padStart(2, '0')}:00</div>`).join('')}
@@ -3530,6 +3562,11 @@
     return Boolean(active?.matches('input, textarea, select') && $('#content')?.contains(active));
   }
 
+  function drawerHasInputFocus() {
+    const active = document.activeElement;
+    return Boolean(drawer && active?.closest('input, textarea, select, [contenteditable]') && $('#drawer-layer')?.contains(active));
+  }
+
   function mainScrollContainer(content) {
     if (typeof getComputedStyle === 'function') {
       for (let node = content; node && node !== document.body; node = node.parentElement) {
@@ -3609,7 +3646,7 @@
     }
 
     // 若用户正在作业抽屉内编辑未保存的笔记/提醒时间，后台轮询刷新时不覆写抽屉输入框
-    if (!(drawer?.kind === 'task' && draftState?.dirty && $('#task-edit'))) {
+    if (!(background && drawerHasInputFocus()) && !(drawer?.kind === 'task' && draftState?.dirty && $('#task-edit'))) {
       renderDrawer();
     }
     if (!welcomeWizardAutoChecked && S) {
@@ -4827,8 +4864,12 @@
       return;
     }
 
+    const taskCard = el.closest('[data-card-task]');
     const taskTrigger = el.closest('[data-task]');
-    if (taskTrigger) { openTask(taskTrigger.dataset.task, taskTrigger); return; }
+    if (taskCard ? !el.closest('button, a, input, label, select, textarea, .due-check, [data-action]') : taskTrigger) {
+      openTask(taskCard ? taskCard.dataset.cardTask : taskTrigger.dataset.task, taskTrigger || taskCard.querySelector('[data-task]'));
+      return;
+    }
 
     const newsTrigger = el.closest('[data-news]');
     if (newsTrigger) { openNews(newsTrigger.dataset.news, newsTrigger); return; }
@@ -5539,6 +5580,13 @@
         const res = await api({ action: 'test_notification' });
         toast(res?.delivered === false ? '测试通知发送失败，请检查系统通知权限' : '已发送测试通知');
       } catch (err) { toast(humanError(err)); }
+      return;
+    }
+
+    if (el.closest('#tt-nearest-week')) {
+      const nearestWeek = nearestTimetableWeekOffset();
+      if (nearestWeek !== null) ttWeekOffset = nearestWeek;
+      renderAll();
       return;
     }
 

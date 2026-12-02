@@ -55,6 +55,7 @@ func eval(_ script:String)->Any? {
     host.web.evaluateJavaScript(script){v,e in result=v;done=true}
     _ = until{done};return result
 }
+let appearanceDefaults=defaults
 func recovered()->Int{LocalService.events.filter{$0=="page_recovered"}.count}
 func wake(){host.workspaceDidWake(Notification(name:NSWorkspace.didWakeNotification))}
 func mode(_ name:String){_ = eval("window.mode='"+name+"';void 0")}
@@ -64,6 +65,18 @@ host.web.configuration.userContentController.addUserScript(WKUserScript(source:"
 host.show("tasks?key=manual%2Frecovery&view=edit")
 check(until{LocalService.events.contains("page_presented")},"initial real WK page presented")
 check(!host.recoveryStatus.covered,"first presented page hides native status cover")
+// The production search action runs against real fixture DOM fields and focuses the active page field.
+host.searchPage()
+check(until{eval("document.activeElement.id==='due-search'") as? Bool == true},"Cmd+F search action focuses the due search field")
+_ = eval("document.getElementById('file-search').focus();void 0")
+_ = eval("document.getElementById('due-search').hidden=true;void 0")
+host.searchPage()
+check(until{eval("document.activeElement.id==='file-search'") as? Bool == true},"Cmd+F search action focuses the file search field")
+_ = eval("document.getElementById('due-search').hidden=false;void 0")
+_ = eval("window.webkit.messageHandlers.campuskeepAppearance.postMessage({theme:'dark'});void 0")
+check(until{NSApp.effectiveAppearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua && appearanceDefaults.string(forKey:"CampusKeep.DesktopAppearance")=="dark"},"appearance bridge applies and persists dark preference")
+_ = eval("window.webkit.messageHandlers.campuskeepAppearance.postMessage({theme:'light'});void 0")
+check(until{appearanceDefaults.string(forKey:"CampusKeep.DesktopAppearance")=="light"},"appearance bridge restores light preference")
 // 监听真实 NSView 属性变化，连同两次采样之间的瞬间遮挡也算失败。
 var silentPhase:String?="ordinary recheck and wake"
 var silentCoverShows:[String]=[]
@@ -96,14 +109,15 @@ check(!host.recoveryStatus.covered && !host.recoveryStatus.needsRefresh,"ready c
 silentPhase=nil
 for scenario in ["missing","reject","throw","not_ready"] {
     mode(scenario);wake()
-    check(until{host.recoveryStatus.covered && !host.retryButton.isHidden && !host.recoveryStatus.recovering},scenario+" retains native retry")
+    check(until{host.recoveryStatus.errorVisible && !host.retryButton.isHidden && !host.recoveryStatus.recovering},scenario+" shows nonblocking retry banner")
+    check(!host.recoveryStatus.covered,scenario+" failure keeps full-screen cover hidden")
     check(host.recoveryStatus.needsRefresh,scenario+" retains pending refresh")
     let code=scenario == "missing" ? "page_refresh_missing" : (scenario == "not_ready" ? "page_not_ready":"page_refresh_failed")
     check(host.statusLabel.stringValue.contains(code) && host.retryButton.isEnabled,scenario+" exposes actual failure code and enabled native retry")
     mode("success")
     let count=recovered();host.show(host.route)
     check(until{recovered()==count+1},scenario+" serviceNeedsRefresh branch uses recovery")
-    check(!host.recoveryStatus.covered,scenario+" successful retry hides error cover")
+    check(!host.recoveryStatus.errorVisible && !host.recoveryStatus.covered,scenario+" successful retry hides error banner")
 }
 silentPhase="delayed Promise and coalesced wake/activation"
 mode("delay");let before=recovered();wake()
@@ -126,7 +140,8 @@ check(!host.recoveryStatus.covered,"held follow-up refresh stays uncovered until
 wake();mode("reject");let failedFollowupCount=recovered()
 silentPhase=nil
 _ = eval("waiters.shift()();void 0")
-check(until{host.recoveryStatus.covered && !host.retryButton.isHidden && !host.recoveryStatus.recovering},"newer wake recovery failure retains retry cover")
+check(until{host.recoveryStatus.errorVisible && !host.retryButton.isHidden && !host.recoveryStatus.recovering},"newer wake recovery failure retains retry banner")
+check(!host.recoveryStatus.covered,"newer wake failure does not cover loaded page")
 check(host.recoveryStatus.needsRefresh && recovered()==failedFollowupCount,"older success cannot consume failing newer intent")
 mode("success");host.show(host.route)
 check(until{recovered()==failedFollowupCount+1 && !host.recoveryStatus.needsRefresh},"ordinary retry consumes intent only after corresponding page success")
@@ -136,7 +151,8 @@ check(LocalService.permissions.filter{$0}.count==starts,"automatic recovery does
 
 // 点击真实原生重试按钮必须恢复同一文档；等待 Promise 时也不能重新盖住已展示页面。
 mode("reject");wake()
-check(until{host.recoveryStatus.covered && !host.retryButton.isHidden && !host.recoveryStatus.recovering},"actual refresh failure exposes native retry button")
+check(until{host.recoveryStatus.errorVisible && !host.retryButton.isHidden && !host.recoveryStatus.recovering},"actual refresh failure exposes native retry button")
+check(!host.recoveryStatus.covered,"actual refresh failure leaves full-screen cover hidden")
 mode("delay");let retryStarts=LocalService.permissions.filter{$0}.count;let retryCount=recovered()
 // 点击前已有错误遮罩；从首次隐藏起监听，覆盖点击同步阶段内的重新显示。
 var retryCoverHidden=false
@@ -150,7 +166,7 @@ check(until{eval("waiters.length===1") as? Bool == true},"native retry button st
 check(!host.recoveryStatus.covered && host.recoveryStatus.needsRefresh,"native retry silently waits for delayed Promise")
 silentPhase="native retry completion"
 _ = eval("waiters.shift()();void 0")
-check(until{recovered()==retryCount+1 && !host.recoveryStatus.needsRefresh},"native retry consumes intent after actual ready receipt")
+check(until{recovered()==retryCount+1 && !host.recoveryStatus.needsRefresh && !host.recoveryStatus.errorVisible},"native retry consumes intent and hides banner after actual ready receipt")
 check(LocalService.permissions.filter{$0}.count==retryStarts+1,"only explicit native retry requests service start permission")
 check(eval("document.getElementById('draft')===savedNode && savedNode.value==='unsaved'") as? Bool == true && host.web.url?.absoluteString==originalURL && LocalService.events.filter{$0=="navigation_finished"}.count==initialNavigationCount,"native retry preserves document input and full route without reload")
 check(retryCoverHidden && retryCoverShows==0,"native retry never shows error cover again after hiding it")
@@ -165,7 +181,7 @@ host.show(host.route)
 check(host.statusLabel.stringValue.contains("service_failed"),"new generation reports distinct service error")
 let newError=host.statusLabel.stringValue
 _ = eval("waiters.shift()();void 0");spin(0.15)
-check(recovered()==closedCount && host.recoveryStatus.covered && host.recoveryStatus.needsRefresh && host.statusLabel.stringValue==newError,"old page receipt cannot clear new-generation error")
+check(recovered()==closedCount && !host.recoveryStatus.covered && host.recoveryStatus.errorVisible && host.recoveryStatus.needsRefresh && host.statusLabel.stringValue==newError,"old page receipt cannot clear new-generation error")
 LocalService.good=true;mode("success");host.show(host.route)
 check(until{recovered()==closedCount+1},"new generation remains recoverable")
 silentPhase="late page receipt after close"
@@ -185,7 +201,7 @@ check(!host.statusLabel.stringValue.contains("obsolete_closed"),"service callbac
 LocalService.hold=false;LocalService.good=false;host.show(host.route)
 let latest=host.statusLabel.stringValue;let latestCount=recovered()
 old(true,"obsolete_success");old(false,"obsolete_error")
-check(host.statusLabel.stringValue==latest && recovered()==latestCount && host.recoveryStatus.covered,"old service callbacks cannot overwrite new connection")
+check(host.statusLabel.stringValue==latest && recovered()==latestCount && !host.recoveryStatus.covered,"old service callbacks cannot overwrite new connection")
 LocalService.good=true;mode("success");host.show(host.route);_ = until{!host.recoveryStatus.recovering}
 LocalService.hold=true;wake();let duplicate=LocalService.pending.removeFirst();let duplicateBefore=recovered()
 duplicate(true,"synthetic");duplicate(true,"synthetic");duplicate(false,"duplicate_error")

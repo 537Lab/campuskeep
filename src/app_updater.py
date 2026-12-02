@@ -12,6 +12,7 @@
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -218,13 +219,39 @@ def validate_staged_windows_dir(stage_dir):
     return app_dir
 
 
-def build_macos_apply_script(target_app, staged_app, host_pid, service_pid, cleanup_dir):
-    """生成带同卷预备、原子 rename 切换、全进程退出确认与自动回滚的独立 macOS 更新脚本。"""
+def build_macos_apply_script(target_app, staged_app, host_pid, service_pid, cleanup_dir,
+                             readiness_ports=None, expected_root_identity=None,
+                             readiness_timeout=30, target_version=None):
+    """生成原子切换脚本；生产调用会在有界服务就绪验收后才清理旧包。"""
     t = shlex.quote(str(target_app))
     s = shlex.quote(str(staged_app))
     c = shlex.quote(str(cleanup_dir))
     backup = shlex.quote(f"{target_app}.backup.{os.getpid()}")
     new_stage = shlex.quote(f"{target_app}.new.{os.getpid()}")
+    log_path = shlex.quote(str(Path(cleanup_dir).parent / f"apply_update_{os.getpid()}.log"))
+    ports = []
+    for port in readiness_ports or ():
+        try:
+            value = int(port)
+            if 1 <= value <= 65535 and value not in ports:
+                ports.append(value)
+        except (TypeError, ValueError):
+            continue
+    readiness_enabled = bool(ports and re.fullmatch(r"[0-9a-f]{64}", str(expected_root_identity or "")))
+    ready_ports = shlex.quote(" ".join(str(port) for port in ports))
+    ready_root = shlex.quote(str(expected_root_identity or ""))
+    if target_version is None:
+        try:
+            with (Path(staged_app) / "Contents" / "Info.plist").open("rb") as info:
+                target_version = plistlib.load(info).get("CFBundleShortVersionString")
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            pass
+    # Quote the complete ERE so version punctuation cannot become regex/shell syntax.
+    ready_version = shlex.quote(str(target_version or ""))
+    ready_version_pattern = shlex.quote(
+        r'"version"[[:space:]]*:[[:space:]]*"' + re.escape(str(target_version or "")) + '"'
+    )
+    ready_timeout = max(1, min(int(readiness_timeout), 120))
     return f"""#!/bin/sh
 set -u
 TARGET={t}
@@ -232,8 +259,56 @@ STAGED={s}
 BACKUP={backup}
 NEW_STAGE={new_stage}
 CLEANUP={c}
+LOG={log_path}
 HOST_PID={int(host_pid)}
 SVC_PID={int(service_pid)}
+READY_ENABLED={'true' if readiness_enabled else 'false'}
+READY_PORTS={ready_ports}
+READY_ROOT_IDENTITY={ready_root}
+READY_VERSION={ready_version}
+READY_VERSION_PATTERN={ready_version_pattern}
+READY_TIMEOUT={ready_timeout}
+
+write_log() {{
+  printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" >> "$LOG" 2>/dev/null || true
+}}
+
+wait_for_service() {{
+  [ "$READY_ENABLED" = true ] || return 0
+  started=$(date +%s)
+  while :; do
+    elapsed=$(( $(date +%s) - started ))
+    [ "$elapsed" -ge "$READY_TIMEOUT" ] && return 1
+    for port in $READY_PORTS; do
+      identity=$(/usr/bin/curl --noproxy '*' --fail --silent --show-error \\
+        --connect-timeout 0.25 --max-time 1 \\
+        "http://127.0.0.1:$port/api/identity" 2>/dev/null || true)
+      if printf '%s' "$identity" | /usr/bin/grep -Eq '"root_identity"[[:space:]]*:[[:space:]]*"'$READY_ROOT_IDENTITY'"'; then
+        if [ -z "$READY_VERSION" ] || printf '%s' "$identity" | /usr/bin/grep -Eq "$READY_VERSION_PATTERN"; then
+          return 0
+        fi
+      fi
+      elapsed=$(( $(date +%s) - started ))
+      [ "$elapsed" -ge "$READY_TIMEOUT" ] && return 1
+    done
+    sleep 0.25
+  done
+}}
+
+restore_old_app() {{
+  reason=$1
+  write_log "$reason; restoring old application from $BACKUP"
+  /usr/bin/pkill -TERM -f "$TARGET/Contents/MacOS/CampusKeep" 2>/dev/null || true
+  sleep 0.5
+  rm -rf "$TARGET"
+  if mv "$BACKUP" "$TARGET"; then
+    /usr/bin/open -n "$TARGET" >/dev/null 2>&1 || true
+    write_log "rollback restored old application; backup contents returned to target"
+    return 0
+  fi
+  write_log "rollback failed; backup retained at $BACKUP"
+  return 1
+}}
 
 # 1. 先只向宿主 App 发 TERM，等待 Swift 宿主自行优雅关闭后端并释放锁，避免误触发宿主看门狗抢先重启
 if [ "$HOST_PID" -gt 1 ]; then
@@ -264,31 +339,39 @@ fi
 sleep 0.5
 
 # 2. 先复制到同卷临时 .app.new，再用极短原子 mv 切换，断电也不会留下残缺 .app
-rm -rf "$NEW_STAGE" "$BACKUP"
+rm -rf "$NEW_STAGE"
+if [ -e "$BACKUP" ] || [ -L "$BACKUP" ]; then
+  write_log "previous backup exists at $BACKUP; manual recovery required"
+  exit 1
+fi
 if ! /usr/bin/ditto "$STAGED" "$NEW_STAGE"; then
+  write_log "staged application copy failed"
   rm -rf "$NEW_STAGE"
   exit 1
 fi
 /usr/bin/xattr -dr com.apple.quarantine "$NEW_STAGE" 2>/dev/null || true
 
 if ! mv "$TARGET" "$BACKUP"; then
+  write_log "could not move current application to backup"
   rm -rf "$NEW_STAGE"
   exit 1
 fi
 if mv "$NEW_STAGE" "$TARGET"; then
   if /usr/bin/open -n "$TARGET"; then
+    write_log "launched updated application; checking local service readiness"
+    if ! wait_for_service; then
+      write_log "new local service readiness failed or timed out after {ready_timeout}s"
+      if restore_old_app "new application did not become ready"; then exit 1; else exit 2; fi
+    fi
+    write_log "new local service passed readiness check"
     rm -rf "$BACKUP" "$CLEANUP"
+    rm -f "$LOG"
     exit 0
   else
-    rm -rf "$TARGET"
-    mv "$BACKUP" "$TARGET"
-    /usr/bin/open -n "$TARGET" 2>/dev/null || true
-    exit 1
+    if restore_old_app "new application launch failed"; then exit 1; else exit 2; fi
   fi
 else
-  mv "$BACKUP" "$TARGET"
-  /usr/bin/open -n "$TARGET" 2>/dev/null || true
-  exit 1
+  if restore_old_app "atomic application swap failed"; then exit 1; else exit 2; fi
 fi
 """
 
@@ -298,11 +381,13 @@ def _ps_single_quote(text):
     return "'" + str(text).replace("'", "''") + "'"
 
 
-def build_windows_apply_script(target_dir, staged_dir, exe_name, current_pid, cleanup_dir):
+def build_windows_apply_script(target_dir, staged_dir, exe_name, current_pid, cleanup_dir,
+                               readiness_path=None, expected_version=None,
+                               readiness_timeout=30, expected_root_identity=None):
     """生成仅替换受管单元、保留用户数据的 Windows 更新事务脚本。
 
     失败时只恢复本次成功备份的单元，并保留备份、暂存与日志供人工恢复。
-    启动验收仅观察进程未立即退出，不证明应用、服务或界面已完全就绪。
+    正式调用还会核对新进程 PID、运行状态文件及本地服务返回的目标版本。
     """
     t = _ps_single_quote(str(target_dir))
     s = _ps_single_quote(str(staged_dir))
@@ -310,6 +395,11 @@ def build_windows_apply_script(target_dir, staged_dir, exe_name, current_pid, cl
     e = _ps_single_quote(str(exe_name))
     backup = _ps_single_quote(f"{target_dir}.backup.{os.getpid()}")
     log_path = _ps_single_quote(str(Path(cleanup_dir).parent / f"apply_update_{os.getpid()}.log"))
+    readiness_enabled = bool(readiness_path and expected_version)
+    runtime_path = _ps_single_quote(str(readiness_path or ""))
+    expected = _ps_single_quote(str(expected_version or ""))
+    expected_root = _ps_single_quote(str(expected_root_identity or ""))
+    ready_timeout = max(1, min(int(readiness_timeout), 120))
     return f"""$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $target = {t}
@@ -318,6 +408,11 @@ $cleanup = {c}
 $backup = {backup}
 $exeName = {e}
 $logPath = {log_path}
+$readinessPath = {runtime_path}
+$expectedVersion = {expected}
+$expectedRootIdentity = {expected_root}
+$readinessEnabled = ${str(readiness_enabled).lower()}
+$readinessTimeoutSeconds = {ready_timeout}
 $targetPid = {int(current_pid)}
 $movedUnits = @()
 $backupCreated = $false
@@ -372,6 +467,57 @@ function Assert-RestoreCopy($source, $destination) {{
   foreach ($entry in $entries) {{
     Assert-RestoreCopy $entry.FullName (Join-Path $destination $entry.Name)
   }}
+}}
+
+function Test-NewInstanceReady($process) {{
+  if (-not $readinessEnabled) {{ return $true }}
+  $deadline = [DateTime]::UtcNow.AddSeconds($readinessTimeoutSeconds)
+  while ([DateTime]::UtcNow -lt $deadline) {{
+    try {{
+      $process.Refresh()
+      if ($process.HasExited) {{
+        Write-Log "new process exited before service readiness (code=$($process.ExitCode))"
+        return $false
+      }}
+      if (Test-Path -LiteralPath $readinessPath) {{
+        $runtime = Get-Content -LiteralPath $readinessPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $port = 0
+        $runtimePid = 0
+        if ([int]::TryParse([string]$runtime.port, [ref]$port) -and
+            [int]::TryParse([string]$runtime.pid, [ref]$runtimePid) -and
+            $runtimePid -eq $process.Id -and $port -ge 1 -and $port -le 65535) {{
+          $rootIdentity = $expectedRootIdentity
+          if (-not $rootIdentity) {{ $rootIdentity = [string]$runtime.root_identity }}
+          if ($rootIdentity -cnotmatch '^[0-9a-f]{{64}}$' -or
+              [string]$runtime.root_identity -cne $rootIdentity) {{ throw 'readiness root identity mismatch' }}
+          $request = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$port/api/identity")
+          $request.Proxy = $null
+          $request.Timeout = 1200
+          $request.ReadWriteTimeout = 1200
+          $request.KeepAlive = $false
+          $response = $request.GetResponse()
+          try {{
+            $reader = New-Object System.IO.StreamReader($response.GetResponseStream())
+            try {{ $identity = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop }} finally {{ $reader.Dispose() }}
+          }} finally {{ $response.Dispose() }}
+          $process.Refresh()
+          if (-not $process.HasExited -and
+              [string]$identity.application -ceq 'CampusKeep' -and
+              [string]$identity.root_identity -ceq $rootIdentity -and
+              [string]$identity.version -ceq $expectedVersion) {{
+            Write-Log "new local service ready pid=$($process.Id) version=$($identity.version)"
+            return $true
+          }}
+          Write-Log "readiness identity/version mismatch expected=$expectedVersion actual=$($identity.version)"
+        }}
+      }}
+    }} catch {{
+      # Runtime JSON 与 HTTP 监听启动期间可能短暂不可用；继续有界探测。
+    }}
+    Start-Sleep -Milliseconds 250
+  }}
+  Write-Log "new local service readiness timed out after $readinessTimeoutSeconds seconds"
+  return $false
 }}
 
 function Invoke-Rollback($reason) {{
@@ -544,7 +690,7 @@ try {{
     exit 1
   }}
 
-  # 3. 仅确认新版进程在观察期内未退出；这不等于应用、服务或界面完全就绪。
+  # 3. 先确认新进程短暂存活，再在生产调用中验收它自己的本地服务和版本身份。
   Write-Log "launching updated exe: $targetExe"
   $started = Start-Process -FilePath $targetExe -WorkingDirectory $target -PassThru
   Start-Sleep -Milliseconds 1500
@@ -554,7 +700,12 @@ try {{
     if (-not $ok) {{ exit 2 }}
     exit 1
   }}
-  Write-Log "update succeeded new_pid=$($started.Id); process survival only, application readiness not verified"
+  if (-not (Test-NewInstanceReady $started)) {{
+    $ok = Invoke-Rollback "new local service readiness failed or timed out"
+    if (-not $ok) {{ exit 2 }}
+    exit 1
+  }}
+  Write-Log "update succeeded new_pid=$($started.Id); local service readiness verified"
   Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $cleanup -Recurse -Force -ErrorAction SilentlyContinue
   try {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}
@@ -910,6 +1061,16 @@ class AppUpdater:
                     host_pid=os.getppid(),
                     service_pid=os.getpid(),
                     cleanup_dir=staged["cleanup_dir"],
+                    readiness_ports=(
+                        getattr(self.wb, "port", None),
+                        os.environ.get("CAMPUSKEEP_PORT"),
+                        18474,
+                        18591,
+                    ),
+                    expected_root_identity=hashlib.sha256(
+                        str(Path(self.wb.root).resolve()).encode("utf-8")
+                    ).hexdigest(),
+                    target_version=staged["version"],
                 )
                 script_path.write_text(script_text, encoding="utf-8")
                 os.chmod(script_path, 0o700)
@@ -935,6 +1096,11 @@ class AppUpdater:
                     exe_name=exe_name,
                     current_pid=os.getpid(),
                     cleanup_dir=staged["cleanup_dir"],
+                    readiness_path=self.private_dir / "logs" / "runtime.json",
+                    expected_version=staged["version"],
+                    expected_root_identity=hashlib.sha256(
+                        str(Path(self.wb.root).resolve()).encode("utf-8")
+                    ).hexdigest(),
                 )
                 # UTF-8 with BOM 确保 Windows PowerShell 5.1 准确按 UTF-8 解析中文路径
                 script_path.write_text(script_text, encoding="utf-8-sig")

@@ -265,6 +265,41 @@ def _ensure_webview2_loopback_bypass():
     os.environ['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = ' '.join(kept)
 
 
+def _windows_prefers_dark_mode() -> bool:
+    """只读 Windows 当前用户的系统主题设置；任何读取异常都安全回退浅色。"""
+    if sys.platform != 'win32':
+        return False
+    try:
+        import winreg
+        key_path = r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
+            value, _ = winreg.QueryValueEx(key, 'AppsUseLightTheme')
+        return type(value) is int and value == 0
+    except Exception:
+        return False
+
+
+def _apply_dark_title_bar(window):
+    """尽力同步 WebView2 原生窗口标题栏外观；DWM 不可用时不影响启动。"""
+    if sys.platform != 'win32':
+        return
+    try:
+        native = getattr(window, 'native', None)
+        handle = getattr(native, 'Handle', None)
+        if not handle:
+            return
+        hwnd = ctypes.c_void_p(int(handle))
+        enabled = ctypes.c_int(1)
+        dwm = ctypes.windll.dwmapi
+        for attribute in (20, 19):  # Windows 11 属性，兼容旧版 Windows 10 属性。
+            result = dwm.DwmSetWindowAttribute(
+                hwnd, attribute, ctypes.byref(enabled), ctypes.sizeof(enabled))
+            if result == 0:
+                return
+    except Exception:
+        pass
+
+
 def _run_native_window(url: str, storage_dir: Path) -> bool:
     """使用 Windows 系统内置 WebView2 运行时创建真正的独立原生桌面应用窗口（不依赖外部 Edge 浏览器进程）。"""
     _ensure_webview2_loopback_bypass()
@@ -278,7 +313,8 @@ def _run_native_window(url: str, storage_dir: Path) -> bool:
         if isinstance(getattr(webview, 'settings', None), dict):
             webview.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER'] = True
             webview.settings['ALLOW_DOWNLOADS'] = True
-        webview.create_window(
+        dark_mode = _windows_prefers_dark_mode()
+        window = webview.create_window(
             'CampusKeep',
             url=url,
             js_api=_NativeWindowBridge(),
@@ -289,8 +325,13 @@ def _run_native_window(url: str, storage_dir: Path) -> bool:
             focus=True,
             text_select=True,
             zoomable=True,
-            background_color='#F7F8FA',
+            background_color='#111317' if dark_mode else '#F7F8FA',
         )
+        if dark_mode:
+            try:
+                window.events.shown += lambda: _apply_dark_title_bar(window)
+            except Exception:
+                pass
         icon_path = _find_window_icon()
         start_kwargs = {
             'gui': 'edgechromium',
