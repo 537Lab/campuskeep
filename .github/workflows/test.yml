@@ -2,6 +2,9 @@ name: Cross-platform tests
 on: [push, pull_request]
 permissions:
   contents: read
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
 jobs:
   test-macos:
     runs-on: macos-15

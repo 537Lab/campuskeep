@@ -21,11 +21,12 @@ class FrontendRouteStateTests(unittest.TestCase):
             cwd=str(ROOT),
             env=dict(os.environ),
             text=True,
+            encoding="utf-8",
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=15,
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, (result.stdout or "") + (result.stderr or ""))
         receipt = json.loads(result.stdout.strip().splitlines()[-1])
         self.assertEqual(receipt["scenario"], scenario)
         self.assertEqual(receipt["status"], "PASS")
@@ -66,9 +67,9 @@ class FrontendRouteStateTests(unittest.TestCase):
             cwd=str(ROOT),
             env={key: value for key, value in os.environ.items()
                  if key.upper() not in {"NODE_PATH", "NODE_OPTIONS"}},
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+            text=True, encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, (result.stdout or "") + (result.stderr or ""))
         receipt = json.loads(result.stdout.strip().splitlines()[-1])
         self.assertEqual(receipt["status"], "PASS")
         self.assertEqual(receipt["engine"], "node:vm/full-app.js")
