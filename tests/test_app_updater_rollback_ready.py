@@ -121,6 +121,7 @@ class AppUpdaterRollbackReadyTests(unittest.TestCase):
                 self.assertNotRegex(script, r"\$\d+s\b")
                 self.assertIn(f"timed out after {timeout}s", script)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS bash 更新脚本测试仅在 macOS 执行")
     def test_macos_readiness_failure_restores_old_app_and_success_cleans_backup(self):
         failed, target, cleanup = self._run_macos_script(ready=False)
         self.assertEqual(failed.returncode, 1, failed.stderr)
@@ -145,6 +146,7 @@ class AppUpdaterRollbackReadyTests(unittest.TestCase):
         self.assertFalse(Path(str(target) + f".backup.{os.getpid()}").exists())
         self.assertFalse(cleanup.exists(), "就绪成功后应清理旧版备份和暂存目录")
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS bash 更新脚本测试仅在 macOS 执行")
     def test_macos_old_service_version_times_out_and_retains_recovery_log(self):
         for reported in ("6.10.28", None, "6x10x29", "6.10.29-extra"):
             with self.subTest(reported=reported):
@@ -161,6 +163,7 @@ class AppUpdaterRollbackReadyTests(unittest.TestCase):
                 self.assertIn("timed out after 1s", log.read_text())
                 self.assertIn("rollback restored old application", log.read_text())
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS bash 更新脚本测试仅在 macOS 执行")
     def test_macos_target_version_ready_cleans_backup(self):
         for explicit in (None, "6.10.29"):
             with self.subTest(explicit=explicit):
@@ -174,6 +177,7 @@ class AppUpdaterRollbackReadyTests(unittest.TestCase):
                 self.assertFalse(cleanup.exists())
                 self.assertFalse((target.parent / f"apply_update_{os.getpid()}.log").exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS bash 更新脚本测试仅在 macOS 执行")
     def test_macos_matching_version_wrong_root_rolls_back(self):
         result, target, cleanup = self._run_macos_script(
             identity={"version": "6.10.29", "root_identity": "b" * 64},
