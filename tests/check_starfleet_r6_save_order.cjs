@@ -232,28 +232,27 @@ async function main() {
     assert.equal(input.value, '任务乙尚未提交的后续输入');
     assert.equal(h.$('#task-edit').dataset.dirty, 'true');
   });
-  await scenario('来源投影下个人无日期及已处理待核对事项仍在默认页可发现', async () => {
+  await scenario('无日期个人待办独立分组，超6小时旧同步作业仍在即将截止清晰展示，标已处理后立刻移出待交页', async () => {
     const manualKey = 'manual/no-date';
     const h = await setup([{key: manualKey, kind: 'manual', title: '个人无日期', status: 'todo', personal_due: null,
       task_view: {schema: 'campuskeep.task-view.v1', source_obligation: false}}]);
-    h.server.tasks[0].canvas_status = {state: 'unknown', current: false};
-    h.server.tasks[0].task_view = {schema: 'campuskeep.task-view.v1', source_obligation: false, received: false};
+    // 即使超过 24 小时未同步，真实未交作业依然正常展示在即将截止，绝不打成待核对
+    h.server.tasks[0].canvas_status = {state: 'unsubmitted', current: false, observed_at: new Date(Date.now() - 86400000).toISOString()};
+    h.server.tasks[0].task_view = {schema: 'campuskeep.task-view.v1', source_obligation: true, received: false};
     await h.click('#drawer-layer [data-close-drawer]');
     await h.window.CK.refresh(); await h.settle();
     await h.click('#content [data-due-tab=pending]');
-    function discoverable() {
-      for (const [label, taskKey] of [['未设日期', manualKey], ['待核对', key]]) {
-        assert.ok(h.$('#due-additional-region section[aria-label="' + label + '"] [data-task="' + taskKey + '"]'));
-      }
-      assert.equal(h.$('#content [data-due-tab=pending] small').textContent, '2');
-      assert.match(h.$('#due-list-region').textContent, /暂无已核实的近期提交截止/);
-    }
-    discoverable();
+    assert.ok(h.$('#due-list-region section[aria-label="即将截止"] [data-task="' + key + '"]'));
+    assert.ok(h.$('#due-list-region section[aria-label="无截止日期"] [data-task="' + manualKey + '"]'));
+    assert.equal(h.$('#content [data-due-tab=pending] small').textContent, '2');
+    assert.ok(!/待核对|暂无已核实的近期提交截止/.test(h.$('#due-list-region').textContent));
+    // 用户点击标已处理后，立刻从默认待交列表移出，可在「全部」分栏查到并打开抽屉
     await h.click('#content .check-circle[data-complete="' + key + '"]');
     await reply(h);
-    assert.equal(task(h).status, 'done'); listStatus(h, 'done'); discoverable();
-    await h.window.CK.refresh(); await h.settle();
-    assert.equal(task(h).status, 'done'); listStatus(h, 'done'); discoverable();
+    assert.equal(task(h).status, 'done');
+    assert.equal(h.$('#content [data-due-tab=pending] small').textContent, '1');
+    assert.equal(h.document.querySelector('#due-list-region [data-task="' + key + '"]'), null);
+    await h.click('#content [data-due-tab=all]');
     await h.click('#content [data-task="' + key + '"]');
     formStatus(h, 'done');
   });

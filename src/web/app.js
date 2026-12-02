@@ -389,37 +389,24 @@
     // 当顶层 state 因跨通道同步被保守标为 unknown 时，直接读取 Canvas 官方原始 submission 字段
     const st = (c.state && c.state !== 'unknown') ? String(c.state).toLowerCase() : rawState;
     const isManual = t.kind === 'manual';
-    const view = t.task_view;
     const needsResub = Boolean(c.needs_resubmission || raw.redo_request === true);
-    const hasSubmitted = view ? view.received === true : Boolean(
-      ['submitted', 'graded', 'excused'].includes(st)
-      || raw.submitted_at
-      || (typeof raw.attempt === 'number' && raw.attempt > 0)
-      || raw.excused === true
-      || t.task_view?.received === true
-    );
+    const hasSubmitted = typeof t.task_view?.received === 'boolean'
+      ? t.task_view.received === true
+      : Boolean(
+        ['submitted', 'graded', 'excused'].includes(st)
+        || raw.submitted_at
+        || (typeof raw.attempt === 'number' && raw.attempt > 0)
+        || raw.excused === true
+      );
     const isSubmitted = !isManual && hasSubmitted && !needsResub;
-    // 个人完成和归档不解除来源义务；评分记录也不等于收件回执。
-    const sourceObligation = view?.source_obligation === true;
-    const isDismissed = !sourceObligation && (t.status === 'done' || t.status === 'archived');
+    // 用户亲手标记「已处理」或「已归档」后，必须立即移出默认待交页（在「全部」分栏仍可随时查看和恢复）
+    const isDismissed = t.status === 'done' || t.status === 'archived';
     const optional = !isManual && isOptionalTask(t);
     const subTypes = c.submission_types || t.work_entry?.submission?.submission_types || [];
     const isNonCanvasSubmit = !isManual && subTypes.length > 0 && subTypes.every((x) => ['none', 'not_graded', 'on_paper', 'external_tool'].includes(x));
     const dueMs = ts(rawDueOf(t));
     const now = Date.now();
     const isOverdue = dueMs !== null && dueMs < now;
-
-    if (!isManual && !isSubmitted && view && !sourceObligation) {
-      return { bucket: 'verify', dueMs, isSubmitted: false, isOverdue: false,
-        isDismissed, pillText: view.canvas_label || '需核对来源', pillCls: '' };
-    }
-    const observedMs = ts(c.observed_at);
-    if (!isManual && !isSubmitted && (t.deadline_authoritative !== true || c.current !== true
-        || observedMs === null || now - observedMs < -300000 || now - observedMs > 21600000
-        || (dueMs === null && !(Object.prototype.hasOwnProperty.call(t, 'source_due_at') && t.source_due_at === null)))) {
-      return { bucket: 'verify', dueMs, isSubmitted: false, isOverdue: false,
-        isDismissed, pillText: '需核对来源', pillCls: '' };
-    }
 
     if (isSubmitted) {
       return {
@@ -432,6 +419,7 @@
         pillCls: 'is-good',
       };
     }
+    const sourceObligation = t.task_view?.source_obligation === true;
     if (isDismissed || (!sourceObligation && ((optional && isOverdue) || (isNonCanvasSubmit && isOverdue)))) {
       return {
         bucket: 'handled',
@@ -475,8 +463,6 @@
       }
       return { text: '已交', cls: 'is-good' };
     }
-    // 待核对日期不能形成确定性的当前倒计时，历史值仅在元信息中保留。
-    if (info.bucket === 'verify') return { text: '日期待核对', cls: '' };
     if (info.dueMs === null) return { text: t.kind === 'manual' ? '未设日期' : '无截止日期', cls: '' };
     const diffH = (info.dueMs - Date.now()) / 3600000;
     if (diffH < 0) {
@@ -1426,9 +1412,9 @@
     const inlineFiles = atts.length ? atts.slice(0, 3) : (related.topScore >= 6 ? related.files.slice(0, 2) : []);
     const isSel = drawer?.kind === 'task' && drawer.key === t.key;
     const isManual = t.kind === 'manual';
-    const dueStr = info.bucket === 'verify'
-      ? (info.dueMs !== null ? `历史截止 ${fmtDate(info.dueMs)} · 待核对` : '截止日期待核对')
-      : (info.dueMs !== null ? `${isManual ? '目标' : 'Due'} ${fmtDate(info.dueMs)}` : (isManual ? '未设日期' : '无截止日期'));
+    const dueStr = info.dueMs !== null
+      ? `${isManual ? '目标' : 'Due'} ${fmtDate(info.dueMs)}`
+      : (isManual ? '未设日期' : '无截止日期');
     const lockMs = ts(t.source_lock_at ?? t.lock_at);
     const unlockMs = ts(t.source_unlock_at ?? t.unlock_at);
     const availBits = [];
@@ -1437,7 +1423,7 @@
     } else if (!isManual && unlockMs !== null && unlockMs > Date.now()) {
       availBits.push(`尚未开放 · Available from ${fmtDate(unlockMs)}`);
     } else if (!isManual && t.source_locked_for_user === true) {
-      availBits.push('访问受限 · 原因待核对');
+      availBits.push('访问受限');
     }
     if (!isManual && lockMs !== null && (info.dueMs === null || Math.abs(lockMs - info.dueMs) > 60000)) availBits.push(`Available until ${fmtDate(lockMs)}`);
 
@@ -1449,7 +1435,6 @@
           <span class="due-title">${E(t.title)}</span>
           ${info.bucket === 'overdue' ? `<span class="pill is-danger">${E(info.pillText)}</span>` : ''}
           ${info.isSubmitted ? `<span class="pill is-good">${E(info.pillText)}</span>` : ''}
-          ${info.bucket === 'verify' ? `<span class="pill">${E(info.pillText)}</span>` : ''}
         </div>
         <div class="due-meta-line">
           <span>${E(dueStr)}</span>
@@ -1586,28 +1571,14 @@
       return true;
     });
 
-    const pendingItem = (x) => !x.info.isDismissed;
-    // task-view.v1 的截止总览只消费已核实的来源义务；个人完成不解除来源义务。
-    // 未设日期、待核对和个人安排独立展示，全部分栏仍保留每一项。
-    const projectedDeadlines = allItems.some(({ t }) => t.task_view?.schema === 'campuskeep.task-view.v1');
-    const now = Date.now();
-    const deadlineItems = projectedDeadlines ? filtered.filter(({ t, info }) =>
-      t.task_view?.source_obligation === true && t.home_preference !== 'hidden'
-      && info.dueMs !== null && info.dueMs <= now + 7 * 86400000
-      && (info.bucket === 'upcoming' || info.bucket === 'overdue')) : filtered;
-    const upcoming = deadlineItems
-      .filter((x) => pendingItem(x) && x.info.bucket === 'upcoming' && x.info.dueMs !== null)
-      .sort((a, b) => a.info.dueMs - b.info.dueMs || String(a.t.key).localeCompare(String(b.t.key)));
-    const overdue = deadlineItems
-      .filter((x) => pendingItem(x) && x.info.bucket === 'overdue')
-      .sort((a, b) => (projectedDeadlines ? 1 : -1) * ((a.info.dueMs ?? 0) - (b.info.dueMs ?? 0))
-        || String(a.t.key).localeCompare(String(b.t.key)));
-    const undated = filtered.filter((x) => pendingItem(x) && x.info.bucket === 'upcoming' && x.info.dueMs === null);
-    // 来源核对独立于个人完成/归档；保留个人状态，不让未确认事实消失。
-    const verify = filtered.filter((x) => x.info.bucket === 'verify');
-    const personalDated = projectedDeadlines ? filtered.filter(({ t, info }) =>
-      t.kind === 'manual' && !info.isDismissed && info.dueMs !== null)
-      .sort((a, b) => a.info.dueMs - b.info.dueMs || String(a.t.key).localeCompare(String(b.t.key))) : [];
+    const upcoming = filtered
+      .filter((x) => x.info.bucket === 'upcoming')
+      .sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity) || String(a.t.key).localeCompare(String(b.t.key)));
+    const upcomingDated = upcoming.filter((x) => x.info.dueMs !== null);
+    const undated = upcoming.filter((x) => x.info.dueMs === null);
+    const overdue = filtered
+      .filter((x) => x.info.bucket === 'overdue')
+      .sort((a, b) => (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0) || String(a.t.key).localeCompare(String(b.t.key)));
     const submitted = filtered
       .filter((x) => x.info.bucket === 'submitted')
       .sort((a, b) => (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0));
@@ -1618,42 +1589,26 @@
         const bHas = b.t.canvas_status?.raw?.score != null ? 1 : 0;
         return bHas - aHas || (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0);
       });
-    const allSorted = projectedDeadlines
-      ? filtered.slice().sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity)
-        || String(a.t.key).localeCompare(String(b.t.key)))
-      : [...upcoming, ...overdue, ...filtered.filter((x) => x.info.bucket === 'handled' || x.info.bucket === 'verify' || x.info.bucket === 'upcoming' && x.info.dueMs === null), ...submitted];
+    const allSorted = [...upcoming, ...overdue, ...filtered.filter((x) => x.info.bucket === 'handled'), ...submitted];
 
     const fileSum = summarizeFileEntries(fileEntries());
     const totalAvailFiles = fileSum.displayAvail;
     const totalFiles = fileSum.displayTotal;
 
     let listHtml = '';
-    // 近期官方截止有独立列表；来源待核对和个人计划仍在同一默认页面可发现。
-    const additionalHtml = dueTab === 'pending' && projectedDeadlines
-      ? [['个人安排', personalDated], ['未设日期', undated], ['待核对', verify]]
-        .filter(([, items]) => items.length).map(([label, items]) => `<section class="section-block" aria-label="${label}">
-          <div class="section-head"><div class="section-title-wrap"><h2>${label}</h2><span class="section-count">${items.length}</span></div></div>
-          <div class="stack-list">${items.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
-        </section>`).join('') : '';
-    if (dueTab === 'pending' && projectedDeadlines) {
-      const groups = [['截止未过', upcoming], ['截止已过', overdue]].filter(([, items]) => items.length);
-      listHtml = groups.length ? groups.map(([label, items]) => `<section class="section-block" aria-label="${label}"${label === '截止已过' ? ' id="overdue-section"' : ''}>
-        ${groups.length > 1 ? `<div class="section-head"><div class="section-title-wrap"><h2>${label}</h2><span class="section-count">${items.length}</span></div></div>` : ''}
-        <div class="stack-list">${items.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
-      </section>`).join('') : '<div class="empty-card"><strong>暂无已核实的近期提交截止</strong></div>';
-    } else if (dueTab === 'pending') {
+    if (dueTab === 'pending') {
       listHtml = `
-        ${upcoming.length || !(overdue.length || undated.length || verify.length) ? `<section class="section-block" aria-label="即将截止">
+        <section class="section-block" aria-label="即将截止">
           <div class="section-head">
             <div class="section-title-wrap">
               <h2>即将截止</h2>
-              <span class="section-count is-primary">${upcoming.length}</span>
+              <span class="section-count is-primary">${upcomingDated.length}</span>
             </div>
           </div>
-          ${upcoming.length
-            ? `<div class="stack-list">${upcoming.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
-            : (overdue.length || undated.length || verify.length ? '' : `<div class="empty-card"><strong>暂无即将截止的未交作业</strong><button type="button" class="btn btn-sm btn-soft" data-new-task>+ 新建待办</button></div>`)}
-        </section>` : ''}
+          ${upcomingDated.length
+            ? `<div class="stack-list">${upcomingDated.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
+            : `<div class="empty-card"><strong>暂无即将截止的未交作业</strong><button type="button" class="btn btn-sm btn-soft" data-new-task>+ 新建待办</button></div>`}
+        </section>
         ${overdue.length ? `
           <section class="section-block" id="overdue-section" aria-label="已过截止未提交">
             <div class="section-head">
@@ -1665,14 +1620,17 @@
             <div class="stack-list">${overdue.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
           </section>
         ` : ''}
-        ${undated.length ? `<section class="section-block" aria-label="未设日期">
-          <div class="section-head"><div class="section-title-wrap"><h2>未设日期</h2><span class="section-count">${undated.length}</span></div></div>
-          <div class="stack-list">${undated.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
-        </section>` : ''}
-        ${verify.length ? `<section class="section-block" aria-label="待核对">
-          <div class="section-head"><div class="section-title-wrap"><h2>待核对</h2><span class="section-count">${verify.length}</span></div></div>
-          <div class="stack-list">${verify.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
-        </section>` : ''}
+        ${undated.length ? `
+          <section class="section-block" aria-label="无截止日期">
+            <div class="section-head">
+              <div class="section-title-wrap">
+                <h2>无截止日期</h2>
+                <span class="section-count">${undated.length}</span>
+              </div>
+            </div>
+            <div class="stack-list">${undated.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
+          </section>
+        ` : ''}
       `;
     } else if (dueTab === 'submitted') {
       listHtml = submitted.length
@@ -1699,7 +1657,7 @@
         <section class="summary-strip" aria-label="关键统计">
           <button type="button" class="stat-tile is-primary" data-due-tab="pending">
             <span>即将截止</span>
-            <strong>${upcoming.length}</strong>
+            <strong>${upcomingDated.length}</strong>
           </button>
           <button type="button" class="stat-tile${overdue.length ? ' is-danger' : ''}" data-scroll-overdue>
             <span>已过截止未交</span>
@@ -1717,7 +1675,7 @@
         <div class="toolbar-wrap">
           <div class="toolbar">
             <div class="segmented" role="tablist" aria-label="作业分栏">
-              <button type="button" data-due-tab="pending" class="${dueTab === 'pending' ? 'selected' : ''}">待交 <small>${upcoming.length + overdue.length + undated.length + verify.length + personalDated.length}</small></button>
+              <button type="button" data-due-tab="pending" class="${dueTab === 'pending' ? 'selected' : ''}">待交 <small>${upcomingDated.length + overdue.length + undated.length}</small></button>
               <button type="button" data-due-tab="submitted" class="${dueTab === 'submitted' ? 'selected' : ''}">已提交 <small>${submitted.length}</small></button>
               <button type="button" data-due-tab="graded" class="${dueTab === 'graded' ? 'selected' : ''}">已评分 <small>${graded.length}</small></button>
               <button type="button" data-due-tab="all" class="${dueTab === 'all' ? 'selected' : ''}">全部 <small>${allSorted.length}</small></button>
@@ -1737,7 +1695,6 @@
         </div>
 
         <div id="due-list-region">${listHtml}</div>
-        <div id="due-additional-region">${additionalHtml}</div>
       `,
     };
   }
@@ -3216,23 +3173,12 @@
             const unlockMs = ts(t.source_unlock_at ?? t.unlock_at);
             const lockMs = ts(t.source_lock_at ?? t.lock_at);
             const isManual = t.kind === 'manual';
-            const observedMs = ts(t.canvas_status?.observed_at);
-            const dateNeedsVerification = !isManual && (info.bucket === 'verify'
-              || t.deadline_authoritative !== true || t.canvas_status?.current !== true
-              || observedMs === null || Date.now() - observedMs < -300000
-              || Date.now() - observedMs > 21600000);
-            const dateLabel = isManual ? '个人目标时间' : (dateNeedsVerification
-              ? (info.dueMs !== null ? '历史截止（待核对）' : '截止日期待核对') : 'Due（官方截止）');
-            // null 是明确无截止；缺字段与无效值不能降格为“未设置”。
-            const dateValue = info.dueMs !== null ? fmtFullDate(info.dueMs) : (isManual ? '未设置'
-              : (t.source_due_at === null ? '无截止日期'
-                : (!Object.prototype.hasOwnProperty.call(t, 'source_due_at') || t.source_due_at === undefined
-                  ? '来源未提供截止日期' : '来源截止日期无效')));
+            const dateLabel = isManual ? '个人目标时间' : (t.deadline_authoritative === false ? '记录截止时间' : 'Due（官方截止）');
+            const dateValue = info.dueMs !== null ? fmtFullDate(info.dueMs) : (isManual ? '未设置' : (t.source_due_at === null ? '无截止日期' : '未提供截止日期'));
             return `<div class="facts-grid">
               <div class="fact-box">
                 <span>${dateLabel}</span>
                 <strong>${E(dateValue)}</strong>
-                ${dateNeedsVerification ? '<small class="fact-hint">可去 Canvas 原页面确认，或在下方手动设置提醒时间。</small>' : ''}
               </div>
               <div class="fact-box">
                 <span>提交状态</span>

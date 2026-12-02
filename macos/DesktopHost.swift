@@ -50,9 +50,8 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private func showStatus(_ message: String, canRetry: Bool) {
         statusLabel.stringValue = message
         retryButton.isHidden = !canRetry
-        // 发生可重试连接错误时必须显式展示原生错误层，防止已加载页面脚本/DOM 故障时用户看不到重试入口
-        // 页面和服务是两个独立状态；任何未验证的过渡状态都必须留在遮罩下。
-        statusCover.isHidden = false
+        // 页面已加载后绝不因常规激活或后台刷新弹出全屏灰幕；仅首屏加载中或发生真实可重试断连错误时展示遮罩。
+        statusCover.isHidden = canRetry ? false : hasLoadedPage
         if hasLoadedPage && canRetry {
             web.evaluateJavaScript("if(typeof serviceRecovery==='function' && document.getElementById('banner')) document.getElementById('banner').innerHTML=serviceRecovery(true)")
         }
@@ -131,7 +130,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             connectionDeadline = deadline
             DispatchQueue.main.asyncAfter(deadline: .now() + (DesktopProfile.offlineRC ? 65 : 45), execute: deadline)
         }
-        showStatus("正在验证本地页面恢复… / Verifying page recovery…", canRetry:false)
+        // 已加载页面的后台刷新与唤醒复核必须静默无感进行，绝不弹出全屏灰幕遮挡用户视线；仅在失败时才展示重试错误层。
         // 不重载当前文档，保留 hash、表单节点、未保存输入和输入法状态。
         // callAsyncJavaScript 会等待 async refresh 的 Promise；脚本无异常不等于页面已就绪。
         let script = """
@@ -553,18 +552,17 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     self.web.evaluateJavaScript("location.hash=" + json + "[0]")
                 }
             }
-            // 首次就绪只证明当前文档可用，不能消费等待期间新增或此前尚未完成的唤醒。
-            // 路由先照常交付；保持遮罩，待补恢复自己的页面回执成功后再清除意图。
-            if self.serviceNeedsRefresh || self.serviceRefreshRevision != refreshRevision {
-                self.serviceNeedsRefresh=true
-                self.recheckService()
-                return
-            }
             self.statusCover.isHidden=true
             self.window.contentView?.layoutSubtreeIfNeeded()
             self.web.needsDisplay=true
             self.pagePresented=true
             self.recordPresentation("page_presented")
+            // 首次就绪立即展示页面；等待期间新增的唤醒仍需后台补恢复，不能消费其意图或重新遮挡页面。
+            if self.serviceNeedsRefresh || self.serviceRefreshRevision != refreshRevision {
+                self.serviceNeedsRefresh=true
+                self.recheckService()
+                return
+            }
         }
     }
     func webView(_ webView:WKWebView,decidePolicyFor response:WKNavigationResponse,decisionHandler:@escaping(WKNavigationResponsePolicy)->Void) {
