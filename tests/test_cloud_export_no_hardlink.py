@@ -97,27 +97,31 @@ class CloudExportNoHardlink(unittest.TestCase):
 
     def _assert_historical_hardlink_healed(self, filename):
         db_path = self.root / 'history.sqlite3'
-        with sqlite3.connect(db_path) as db:
-            db.executescript('''
-                CREATE TABLE objects(scope TEXT,kind TEXT,id TEXT,body TEXT,hash TEXT,last_seen TEXT,state TEXT,first_missing TEXT,reason TEXT);
-                CREATE TABLE downloads(scope TEXT,id TEXT,version TEXT,path TEXT,hash TEXT);
-                CREATE TABLE endpoints(scope TEXT,name TEXT,status TEXT,checked TEXT,last_success TEXT);
-                CREATE TABLE changes(run TEXT,scope TEXT,kind TEXT,id TEXT,event TEXT,before TEXT,after TEXT);
-            ''')
-            body = {'id': 1, 'filename': 'slide.pdf', 'display_name': 'slide.pdf',
-                    'size': len(b'%PDF original course slide'), 'updated_at': '2030-01-01T00:00:00Z'}
-            revision = version(body)
-            course_file = self.root / 'courses/course_42/files/1' / revision / 'slide.pdf'
-            course_file.parent.mkdir(parents=True)
-            original = b'%PDF original course slide'
-            course_file.write_bytes(original)
-            raw_body = json.dumps(body, ensure_ascii=False, sort_keys=True)
-            db.execute('INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?)',
-                       ('course_42', 'files', '1', raw_body,
-                        hashlib.sha256(raw_body.encode()).hexdigest(),
-                        '2030-01-01T00:00:00Z', 'visible', None, 'fixture'))
-            db.execute('INSERT INTO downloads VALUES(?,?,?,?,?)',
-                       ('course_42', '1', revision, str(course_file), hashlib.sha256(original).hexdigest()))
+        db = sqlite3.connect(db_path)
+        try:
+            with db:
+                db.executescript('''
+                    CREATE TABLE objects(scope TEXT,kind TEXT,id TEXT,body TEXT,hash TEXT,last_seen TEXT,state TEXT,first_missing TEXT,reason TEXT);
+                    CREATE TABLE downloads(scope TEXT,id TEXT,version TEXT,path TEXT,hash TEXT);
+                    CREATE TABLE endpoints(scope TEXT,name TEXT,status TEXT,checked TEXT,last_success TEXT);
+                    CREATE TABLE changes(run TEXT,scope TEXT,kind TEXT,id TEXT,event TEXT,before TEXT,after TEXT);
+                ''')
+                body = {'id': 1, 'filename': 'slide.pdf', 'display_name': 'slide.pdf',
+                        'size': len(b'%PDF original course slide'), 'updated_at': '2030-01-01T00:00:00Z'}
+                revision = version(body)
+                course_file = self.root / 'courses/course_42/files/1' / revision / 'slide.pdf'
+                course_file.parent.mkdir(parents=True)
+                original = b'%PDF original course slide'
+                course_file.write_bytes(original)
+                raw_body = json.dumps(body, ensure_ascii=False, sort_keys=True)
+                db.execute('INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?)',
+                           ('course_42', 'files', '1', raw_body,
+                            hashlib.sha256(raw_body.encode()).hexdigest(),
+                            '2030-01-01T00:00:00Z', 'visible', None, 'fixture'))
+                db.execute('INSERT INTO downloads VALUES(?,?,?,?,?)',
+                           ('course_42', '1', revision, str(course_file), hashlib.sha256(original).hexdigest()))
+        finally:
+            db.close()
 
         export_file = self.root / 'cloud_export_v2/CampusKeep/我的课程/CS' / filename
         export_file.parent.mkdir(parents=True)
