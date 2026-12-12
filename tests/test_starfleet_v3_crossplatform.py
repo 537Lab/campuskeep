@@ -146,6 +146,23 @@ class RuntimeFixture(unittest.TestCase):
 
 
 class CloudSyncBehavior(RuntimeFixture):
+    def test_cloud_evidence_follows_destination_and_transport(self):
+        from sync import FolderAdapter
+        receipt = self.root / 'CLOUD_RESULT.json'
+        self.assertEqual(self.cloud()['health'], 'idle')
+        FolderAdapter({'folder': str(self.private / 'mirror')}).publish(self.root)
+        self.assertEqual(self.cloud()['health'], 'local')
+        self.wb.store.set_setting('cloud_sync_config', {'type': 'folder', 'folder': str(self.private / 'other')})
+        self.assertEqual(self.cloud()['health'], 'idle')
+        self.set_cloud('rclone')
+        for remote, expected in [('other:CampusKeep', 'idle'), ('fixture:CampusKeep', 'ok')]:
+            receipt.write_text(json.dumps({'status': 'remote_check_passed', 'remote': remote}))
+            self.assertEqual(self.cloud()['health'], expected)
+        self.set_cloud('folder')
+        self.assertEqual(self.cloud()['health'], 'idle')
+        receipt.write_text('[]')
+        self.assertEqual(self.cloud()['health'], 'idle')
+
     def test_unexpected_outcomes_are_errors_and_retry_is_unlocked(self):
         for kind, bad in (('folder', None), ('folder', 'remote_check_passed'),
                           ('rclone', 'local_mirror_written_remote_unverified'),

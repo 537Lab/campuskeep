@@ -2500,10 +2500,15 @@
       const cloudProgText = (cs.status === 'running' && pStats && pStats.totalTransfers > 0)
         ? `上传中 ${pStats.transfers || 0}/${pStats.totalTransfers} (${Math.min(99, Math.round((Number(pStats.transfers || 0) / Number(pStats.totalTransfers)) * 100))}%)`
         : (cs.status === 'running' ? '正在按课名整理课件并增量上传到云盘…' : '');
-      const cloudHealth = cs.health || (cloudEnabled ? (cs.last_result?.status === 'remote_check_passed' || cCfg.type === 'folder' ? 'ok' : 'warning') : 'idle');
-      const isCloudWarn = cloudEnabled && (cloudHealth === 'warning' || cloudHealth === 'error');
-      const statusPillClass = !cloudEnabled ? '' : (isCloudWarn ? 'is-warn' : 'is-good');
-      const statusPillText = !cloudEnabled ? '仅本地' : (cs.status === 'running' ? '同步中' : (isCloudWarn ? '需续传' : '已同步并校验'));
+      const isCloudWarn = cloudEnabled && ['warning', 'error'].includes(cs.health);
+      const verified = cCfg.type === 'rclone' && cs.health === 'ok';
+      const mirrored = cCfg.type === 'folder' && cs.health === 'local';
+      const statusPillClass = isCloudWarn ? 'is-warn' : (verified ? 'is-good' : '');
+      const statusPillText = !cloudEnabled ? '仅本地' : cloudProgText ? '同步中' : isCloudWarn ? '需处理'
+        : verified ? '上次远端校验通过' : mirrored ? '已写入本地目录' : '待同步';
+      const cloudDetail = verified ? '上次上传已通过远端校验'
+        : mirrored ? '本地目录已更新，上传进度请查看云盘客户端'
+        : '当前目标暂无完成记录，点击「立即同步」开始';
       if (!S?.demo_semester && cloudDetectedFolders === null && !cloudDetectBusy) {
         setTimeout(() => { loadDetectedCloudFolders(false); }, 0);
       }
@@ -2536,8 +2541,8 @@
                     <strong>${E(cs.warning_message || '上次云盘同步尚未完成，点击「立即续传」即可增量补齐。')}</strong>
                     <span class="meta">云盘目录：<code>${E(folderHint)}</code>${cs.last_result?.at ? ' · 上次记录 ' + fmtDate(cs.last_result.at) : ''}</span>
                   ` : `
-                    <strong>${cloudProgText ? E(cloudProgText) : `已同步到云盘：${E(folderHint)}`}</strong>
-                    <span class="meta">${cs.status === 'running' ? `目标目录：${E(folderHint)}` : `在云盘里直接打开「${E(folderHint)}」即可按课名找到全部讲义${cs.last_result?.at ? ' · 最近校验 ' + fmtDate(cs.last_result.at) : ''}`}</span>
+                    <strong>${E(cloudProgText || cloudDetail)}</strong>
+                    <span class="meta">目标目录：<code>${E(folderHint)}</code>${(verified || mirrored) && cs.last_result?.at ? ' · ' + fmtDate(cs.last_result.at) : ''}</span>
                   `}
                 </div>
                 <div class="row-actions">

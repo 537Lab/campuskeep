@@ -1,4 +1,5 @@
 """Fail-closed, offline desktop profile; reuse the existing Store and Workbench."""
+import hashlib
 import json
 import os
 import re
@@ -815,6 +816,8 @@ def configure(wb):
             'box': 'https://app.box.com/folder/0',
         }
         provider_web_url = web_urls.get(active_prov or '', '')
+        if not isinstance(last_result, dict):
+            last_result = {}
         lr_status = str(last_result.get('status') or '')
         lr_reason = str(last_result.get('reason') or '')
         health = 'idle'
@@ -822,7 +825,7 @@ def configure(wb):
         if cloud_runtime.get('status') == 'running':
             health = 'running'
         elif ctype == 'rclone':
-            if cloud_runtime.get('status') == 'failed' or lr_status.endswith('_failed') or 'timeout' in lr_status:
+            if cloud_runtime.get('status') == 'failed' or lr_status == 'unsafe_existing_cloud_mirror' or lr_status.endswith('_failed') or 'timeout' in lr_status:
                 health = 'error'
                 if lr_reason == 'google_project_rate_limit':
                     warning_message = '上次上传触发了 Google 接口短时限流，等 1 分钟后点「立即续传」即可继续（已传文件不会重传）。'
@@ -833,17 +836,16 @@ def configure(wb):
             elif lr_status in ('local_folder_exported_remote_unverified', 'uploading'):
                 health = 'warning'
                 warning_message = '上次同步在上传云端前被中断（仅整理到本地，尚未传到云端），点击「立即续传」即可完成上传。'
-            elif lr_status == 'remote_check_passed':
+            elif lr_status == 'remote_check_passed' and cfg.get('remote') and last_result.get('remote') == cfg['remote']:
                 health = 'ok'
-            elif not lr_status:
-                health = 'warning'
-                warning_message = '云盘已连接但尚未完成首次上传，点击「立即同步」把整理好的课程课件传到云端。'
         elif ctype == 'folder':
             if cloud_runtime.get('status') == 'failed' or lr_status == 'unsafe_existing_cloud_mirror':
                 health = 'error'
                 warning_message = '上次写入本地云盘目录失败，请确认云盘客户端已运行且文件夹可写。'
-            elif lr_status:
-                health = 'ok'
+            elif lr_status == 'local_folder_exported_remote_unverified' and cfg.get('folder'):
+                folder_id = hashlib.sha256(os.fsencode(Path(cfg['folder']).expanduser())).hexdigest()
+                if last_result.get('folder_id') == folder_id:
+                    health = 'local'
         return dict(
             cloud_runtime,
             config=safe_cfg,

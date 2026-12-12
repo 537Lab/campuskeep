@@ -1186,7 +1186,7 @@ class FolderAdapter:
         if self.cfg.get('flatten_assets'):
             atomic(mirror/'FILE_LAYOUT.txt','Authoritative image and NumPy copies: assets/course_ID/FILEID_VERSIONHASH_ORIGINALNAME.\nAll other course files retain courses/course_ID/files/FILEID/VERSIONHASH/ORIGINALNAME.\nFull IDs and version hashes are preserved. Older nested image/array copies may remain in Drive; use assets for these formats. Local originals and history are permanent.\nRead STATUS and assistant_shared course pages for visibility and latest observation times.\n')
         atomic(mirror/'BRIDGE_STATUS.txt','本地镜像已更新 UTC: '+now()+'\n这仅表示本地导出完成；远端传输验证请查看 CLOUD_RESULT.json。\n')
-        atomic(root/'CLOUD_RESULT.json',packed({'at':now(),'status':'local_folder_exported_remote_unverified'}))
+        atomic(root/'CLOUD_RESULT.json',packed({'at':now(),'status':'local_folder_exported_remote_unverified','folder_id':digest(os.fsencode(dest))}))
         return 'local_mirror_written_remote_unverified'
 
 class RcloneAdapter:
