@@ -43,6 +43,7 @@
   let aiSaveBusy = false;
   let aiAuthTab = ''; // '' (auto) | 'oauth' | 'apikey'
   let ttWeekOffset = 0; // 0 = 本周
+  let ttImportBusy = false;
   let seenNotifIds = new Set();
   let autoDlBackfillAttempted = false;
   let fileSearchTimer = null;
@@ -183,6 +184,8 @@
     timetable_invalid_time_range: '下课时间须晚于上课时间',
     timetable_ics_invalid: '课表文件无效或体积过大',
     timetable_ics_empty: '未在 .ics 文件中找到有效课程日程',
+    timetable_limit_reached: '周课表最多容纳 150 节。请减少课程数量后重试，原课表未变',
+    timetable_replace_empty: '新课表与手动课程完全重复，已保留原课表',
     internal_service_error: '本机服务处理请求时发生异常，请重试或重新打开 CampusKeep',
   };
 
@@ -3537,10 +3540,12 @@
   }
 
   function openTimetableImportModal() {
+    if (ttImportBusy) { toast('课表正在导入，请稍候'); return; }
     showModalHtml('导入 .ics 课表', `
       <form id="tt-import-form" class="settings-stack">
+        <p>默认合并同名、同星期且起止时间相同的课程。含手动课程共可保存 150 节。</p>
         <div class="field-group">
-          <label for="tt-ics-file">选择学校教务导出的 .ics 文件</label>
+          <label for="tt-ics-file">选择学校教务导出的 .ics 文件（最多 1 MiB）</label>
           <input id="tt-ics-file" type="file" accept=".ics,text/calendar" class="field-input">
         </div>
         <div class="field-group">
@@ -3548,7 +3553,7 @@
           <textarea id="tt-ics-text" name="ics_text" class="field-textarea" rows="5" placeholder="BEGIN:VCALENDAR&#10;..."></textarea>
         </div>
         <label class="filter-chip">
-          <input type="checkbox" name="replace_ics" value="1"> 覆盖此前导入的 .ics 课表
+          <input type="checkbox" name="replace_ics" value="1"> 替换所有旧导入课程，保留手动课程
         </label>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary">导入课表</button>
@@ -5878,6 +5883,13 @@
 
   document.addEventListener('input', (e) => {
     const t = e.target;
+    if (t.id === 'tt-ics-text') {
+      const f = t.form;
+      f.pendingFile = null;
+      $('#tt-ics-file').value = '';
+      f.querySelector('button[type="submit"]').disabled = ttImportBusy;
+      return;
+    }
     if (t.id === 'course-search') { renderSidebar(); return; }
     if (t.id === 'due-search') {
       dueSearch = t.value;
@@ -5965,12 +5977,27 @@
       }
       return;
     }
-    if (t.id === 'tt-ics-file' && t.files?.[0]) {
+    if (t.id === 'tt-ics-file') {
+      const f = t.form;
+      const area = f.elements.ics_text;
+      const button = f.querySelector('button[type="submit"]');
+      area.value = '';
+      const file = t.files?.[0];
+      f.pendingFile = file;
+      button.disabled = Boolean(file) || ttImportBusy;
+      if (!file) return;
       try {
-        const txt = await t.files[0].text();
-        const area = $('#tt-ics-text');
-        if (area) area.value = txt;
-      } catch { toast('读取 .ics 文件失败'); }
+        if (file.size > 1048576) { toast('课表文件不能超过 1 MiB'); return; }
+        const txt = await file.text();
+        if (f === $('#tt-import-form') && f.pendingFile === file) area.value = txt;
+      } catch {
+        if (f === $('#tt-import-form') && f.pendingFile === file) toast('读取 .ics 文件失败');
+      } finally {
+        if (f === $('#tt-import-form') && f.pendingFile === file) {
+          f.pendingFile = null;
+          button.disabled = ttImportBusy;
+        }
+      }
       return;
     }
     if (t.dataset.customCourseTone) {
@@ -6317,19 +6344,29 @@
 
     if (f.getAttribute('id') === 'tt-import-form') {
       e.preventDefault();
+      if (ttImportBusy) return;
+      if (f.pendingFile) { toast('正在读取 .ics 文件，请稍候'); return; }
       const text = (f.elements.ics_text?.value || '').trim();
       if (!text) { toast('请先选择或粘贴 .ics 课表内容'); return; }
+      if (new Blob([text]).size > 1048576) { toast('课表内容不能超过 1 MiB'); return; }
+      ttImportBusy = true;
+      const button = f.querySelector('button[type="submit"]');
+      button.disabled = true;
       try {
         const res = await api({
           action: 'timetable_import_ics',
           ics_text: text,
           replace_ics: Boolean(f.elements.replace_ics?.checked),
         });
-        closeModal();
+        if (f.isConnected) closeModal();
         await confirmLocalMutation();
         await refresh();
-        toast(`已导入 ${res?.imported ?? 0} 节课程安排`);
-      } catch (err) { toast(humanError(err)); }
+        const skipped = res.parsed - res.imported;
+        toast(`已导入 ${res.imported} 节${skipped ? `，跳过 ${skipped} 节已有课程` : ''}。课表共 ${res.total} 节`);
+      } catch (err) { toast(humanError(err)); } finally {
+        ttImportBusy = false;
+        button.disabled = Boolean(f.pendingFile);
+      }
       return;
     }
 

@@ -9,6 +9,7 @@ import datetime as dt
 import re
 import uuid
 
+MAX_ENTRIES = 150
 TIMETABLE_KEY = "rc610_timetable"
 BYDAY_MAP = {"MO": 1, "TU": 2, "WE": 3, "TH": 4, "FR": 5, "SA": 6, "SU": 7}
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -194,10 +195,8 @@ def parse_ics_timetable(ics_text, courses=None):
                 "note": desc if desc and desc != title else "",
                 "source": "ics",
             })
-            if len(dedup) >= 120:
-                break
-        if len(dedup) >= 120:
-            break
+            if len(dedup) > MAX_ENTRIES:
+                raise ValueError("timetable_limit_reached")
 
     return sorted(dedup.values(), key=lambda r: (r["weekday"], r["start_time"], r["title"]))
 
@@ -217,7 +216,7 @@ def save_entry(wb, body):
             elif isinstance(r, dict):
                 next_rows.append(r)
         if not updated:
-            if len(next_rows) >= 150:
+            if len(next_rows) >= MAX_ENTRIES:
                 raise ValueError("timetable_limit_reached")
             next_rows.append(entry)
         next_rows.sort(key=lambda r: (int(r.get("weekday", 1)), str(r.get("start_time", "00:00"))))
@@ -254,12 +253,18 @@ def import_ics(wb, ics_text, courses=None, replace_ics=False):
         added = 0
         for item in parsed:
             k = (item["weekday"], item["start_time"], item["end_time"], item["title"].lower())
-            if k not in existing_keys and len(base) < 150:
+            if k not in existing_keys:
                 base.append(item)
                 existing_keys.add(k)
                 added += 1
-        base.sort(key=lambda r: (int(r.get("weekday", 1)), str(r.get("start_time", "00:00"))))
-        wb.store.set_setting(TIMETABLE_KEY, base)
+        if len(base) > MAX_ENTRIES:
+            raise ValueError("timetable_limit_reached")
+        removed_ics = replace_ics and any(isinstance(r, dict) and r.get("source") == "ics" for r in rows)
+        if not added and removed_ics:
+            raise ValueError("timetable_replace_empty")
+        if added:
+            base.sort(key=lambda r: (int(r.get("weekday", 1)), str(r.get("start_time", "00:00"))))
+            wb.store.set_setting(TIMETABLE_KEY, base)
     return {"ok": True, "imported": added, "parsed": len(parsed), "total": len(base)}
 
 

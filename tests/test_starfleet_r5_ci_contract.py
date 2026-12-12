@@ -23,7 +23,7 @@ NEW_GATES = (
     "test_starfleet_r8_startup_vm.py",
 )
 UNIT_MODULES = (
-    "test_windows_compat test_calendar_export test_semester_archive test_demo_semester "
+    "test_windows_compat test_calendar_export test_timetable_import test_semester_archive test_demo_semester "
     "test_astra_state test_astra_store test_astra_requirements test_backup "
     "test_batch_download_and_import test_macos_release_packaging test_new_user_e2e_flow "
     "test_app_updater test_v68_upgrades test_state_perf_cache test_app_updater_rollback_ready test_cloud_export_no_hardlink"
