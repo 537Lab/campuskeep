@@ -223,22 +223,23 @@ def validate(result, item):
             if (not isinstance(row, dict) or set(row) - {'text', 'quote', 'source', 'evidence_label'}
                     or not isinstance(row.get('text'), str) or not 1 <= len(row['text'].strip()) <= 600):
                 continue
-            quote = str(row.get('quote') or '').strip()[:1200]
+            quote = row.get('quote')
+            if not isinstance(quote, str) or not 1 <= len(quote.strip()) <= 1200:
+                raise ValueError('ai_unsupported_evidence')
+            quote = quote.strip()
             matched_ev = None
             norm_q = _norm_ws(quote)
-            if quote:
-                for ev in evidences:
-                    if (quote in ev['text'] or (norm_q and norm_q in _norm_ws(ev['text']))) and (not row.get('source') or row['source'] == ev['id']):
-                        matched_ev = ev
-                        break
-            item_row = {'text': row['text'].strip(), 'quote': quote or row['text'].strip()[:200]}
-            if matched_ev:
-                item_row['source'] = matched_ev['id']
-                item_row['evidence_label'] = matched_ev.get('label', matched_ev['id'])
-            else:
-                item_row['source'] = row.get('source') or 'canvas'
-                item_row['evidence_label'] = '模型提炼（请核对原文）'
-            cleaned_rows.append(item_row)
+            for ev in evidences:
+                if row.get('source') and row['source'] != ev['id']:
+                    continue
+                if quote in ev['text'] or (norm_q and norm_q in _norm_ws(ev['text'])):
+                    matched_ev = ev
+                    break
+            value = row['text'].strip()
+            if not matched_ev or (field == 'dates' and value not in quote):
+                raise ValueError('ai_unsupported_evidence')
+            cleaned_rows.append({'text': value, 'quote': quote, 'source': matched_ev['id'],
+                                 'evidence_label': matched_ev.get('label', matched_ev['id'])})
         normalized[field] = cleaned_rows
     if not isinstance(normalized['uncertain'], list):
         normalized['uncertain'] = []
@@ -276,7 +277,10 @@ def offline_result(item):
             quote = goal[0] if goal else e['text'][:300]
             result['summary'] = [{'text': quote, 'quote': quote, 'source': e['id']}]
     result['uncertain'] = ['离线模拟：未调用外部模型；仅演示原文摘录。 / Offline simulation; no external model call.']
-    return validate(result, item)
+    validated = validate(result, item)
+    # The extractive simulator produces no translation.
+    del validated['translation']
+    return validated
 
 
 def request_json(config, path, secret, payload=None):
