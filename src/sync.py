@@ -1000,12 +1000,10 @@ def _build_readable_courses(root, mirror):
     hist_db = root / 'history.sqlite3'
     if hist_db.is_file():
         try:
-            from local_files import Catalog
-            from urllib.parse import quote as _url_quote
+            from local_files import Catalog, history_snapshot
             import sqlite3 as _sq
-            # 读取每门课完整 code + name（Windows 下显式 close 连接避免锁住 history.sqlite3）
-            conn = _sq.connect('file:' + _url_quote(str(hist_db)) + '?mode=ro', uri=True)
-            try:
+            # 通过只读字节快照读取每门课完整 code + name，避免直连 WAL 库反复创建/删除 -shm 撞上并发 Catalog 快照校验
+            with history_snapshot(root) as conn:
                 for raw_id, raw_body in conn.execute("select id, body from objects where kind='known_courses' and scope='account'"):
                     try:
                         b = json.loads(raw_body)
@@ -1013,8 +1011,6 @@ def _build_readable_courses(root, mirror):
                         continue
                     cid = str(b.get('id') or raw_id)
                     course_labels[f'course_{cid}'] = _human_course_folder_name(cid, b.get('course_code'), b.get('name'))
-            finally:
-                conn.close()
             cat = Catalog(root, 'https://canvas.example.invalid')
             if cat.status != 'READY':
                 raise Failure('local_files_unavailable')

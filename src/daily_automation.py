@@ -201,7 +201,10 @@ def project_changes(root, seen):
     if not path.exists():
         return []
     result, previous, previous_times, legacy_bound = [], {}, {}, set()
-    with sqlite3.connect('file:' + str(path) + '?mode=ro', uri=True) as db:
+    if root.is_symlink():
+        return []
+    from history_snapshot import history_snapshot
+    with history_snapshot(root.resolve()) as db:
         tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
         if not {'observations', 'observation_times'} <= tables:
             return []

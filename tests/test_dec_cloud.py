@@ -390,6 +390,36 @@ class CloudScopeEvidence(unittest.TestCase):
             self.assertEqual((destination / MIRROR_NAME / source.relative_to(root)).stat().st_size,
                              8 * 1024 * 1024)
 
+    def test_concurrent_readonly_readers_do_not_break_readable_course_snapshot(self):
+        import threading
+        import daily_automation
+        import student_state
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / 'data'
+            self.catalog_fixture(root)
+            mirror = root.parent / 'mirror'
+            stop = threading.Event()
+            errors = []
+
+            def reader():
+                try:
+                    while not stop.is_set():
+                        daily_automation.project_changes(root, set())
+                        student_state.observations(root, 'https://canvas.invalid')
+                except Exception as err:
+                    errors.append(err)
+
+            worker = threading.Thread(target=reader, daemon=True)
+            worker.start()
+            try:
+                for _ in range(25):
+                    sync._build_readable_courses(root, mirror)
+            finally:
+                stop.set()
+                worker.join(timeout=5)
+            self.assertEqual(errors, [])
+            self.assertTrue(list((mirror / sync.READABLE_COURSES_DIR).rglob('*.pdf')))
+
 
 if __name__ == '__main__':
     unittest.main()

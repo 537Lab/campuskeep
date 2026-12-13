@@ -215,13 +215,16 @@ def verify(root, db, row, generation, expected_origin):
 def at_read(root, item, generation, expected_origin):
     result = {'status': 'UNKNOWN', 'reason': 'missing_request_receipt', 'due_at_state': item.get('due_at_state', 'UNKNOWN')}
     try:
-        with closing(sqlite3.connect('file:' + str(Path(root)/'history.sqlite3') + '?mode=ro', uri=True)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute('BEGIN')
-            row = db.execute('SELECT * FROM objects WHERE scope=? AND kind="assignments" AND id=?', (item.get('scope'), item.get('key', '').split('/')[-1])).fetchone()
-            if not row:
+        from history_snapshot import history_snapshot
+        snap_root = Path(root)
+        if snap_root.is_symlink():
+            raise ValueError('local_history_unsafe')
+        with history_snapshot(snap_root.resolve()) as db:
+            cur = db.execute('SELECT * FROM objects WHERE scope=? AND kind="assignments" AND id=?', (item.get('scope'), item.get('key', '').split('/')[-1]))
+            raw_row = cur.fetchone()
+            if not raw_row:
                 return result
-            row = dict(row); row['body'] = json.loads(row['body'])
+            row = dict(zip([col[0] for col in cur.description], raw_row)); row['body'] = json.loads(row['body'])
             if not isinstance(row['body'], dict):
                 return dict(result, status='DEGRADED', reason='unreadable_or_invalid_evidence')
             result = verify(root, db, row, generation, expected_origin)

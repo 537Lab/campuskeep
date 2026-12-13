@@ -52,8 +52,11 @@ def observations(root, origin):
     """
     records = {}
     try:
-        with closing(sqlite3.connect('file:'+str(Path(root)/'history.sqlite3')+'?mode=ro', uri=True)) as db:
-            db.execute('BEGIN')
+        from history_snapshot import history_snapshot
+        snap_root = Path(root)
+        if snap_root.is_symlink():
+            raise ValueError('local_history_unsafe')
+        with history_snapshot(snap_root.resolve()) as db:
             rows = db.execute("select scope,id,body,hash,last_seen,state from objects where kind='assignments'").fetchall()
             has_desktop_evidence = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rc2_source_evidence'").fetchone() is not None
             proofs = {}
