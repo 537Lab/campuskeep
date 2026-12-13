@@ -192,6 +192,10 @@ class DesktopDownload:
                 if not isinstance(req_keys, list) or not req_keys or any(not isinstance(k, str) for k in req_keys):
                     raise ValueError('download_file_unavailable')
                 want = set(req_keys)
+                selected = [e for e in catalog.entries if e['key'] in want and e['scope'] in allowed_scopes]
+                if ({e['key'] for e in selected} != want
+                        or any(e['status'] in ('AMBIGUOUS', 'UNSAFE_PATH') for e in selected)):
+                    raise ValueError('download_file_unavailable')
                 candidates = [e for e in candidates if e['key'] in want]
             else:
                 scope = body.get('scope')
@@ -257,13 +261,15 @@ class DesktopDownload:
             revision = version(meta)
             if entry.get('version') is not None and entry['version'] != revision:
                 raise ValueError('download_version_changed')
-            from platform_compat import atomic_replace_with_retry, fit_path_for_windows
+            from platform_compat import fit_path_for_windows, verify_safe_tree_windows
             parent_dir = self.wb.root / 'courses' / entry['scope'] / 'files' / entry['file_id'] / revision
             target = fit_path_for_windows(parent_dir, safe(meta.get('display_name') or meta.get('filename') or 'file'), reserve_suffix_units=44)
+            verify_safe_tree_windows(parent_dir)
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
             except OSError:
                 raise ValueError('download_disk_write_failed') from None
+            verify_safe_tree_windows(parent_dir)
             tmp = target.with_name(target.name + '.part-' + uuid.uuid4().hex)
             url, host = checked_url(meta.get('url'))
             same_origin_first_hop = urlsplit(url).netloc.lower() == urlsplit(client.origin).netloc.lower()
@@ -340,9 +346,15 @@ class DesktopDownload:
                 if client.get('/api/v1/users/self/profile')['data'].get('id') != principal:
                     raise ValueError('account_changed')
             with self.wb.lock:
-                if target.exists():
-                    target = self._recovered_target(target, fit_path_for_windows, time.time_ns())
-                atomic_replace_with_retry(tmp, target); tmp = None
+                verify_safe_tree_windows(parent_dir)
+                original_target = target
+                while True:
+                    try:
+                        os.link(tmp, target)
+                        break
+                    except FileExistsError:
+                        target = self._recovered_target(original_target, fit_path_for_windows, uuid.uuid4().hex)
+                tmp.unlink(); tmp = None
                 created_target = target
                 store = Store(self.wb.root)
                 try:
@@ -359,10 +371,13 @@ class DesktopDownload:
                     raise
                 finally:
                     store.db.close()
-                # 批量场景直接核验已落盘目标文件存在与长度匹配，避免每下 1 个文件全量重建两遍 Catalog 拖慢磁盘与阻塞 UI
-                if not target.is_file() or target.stat().st_size != count:
-                    raise ValueError('local_file_not_found')
-                file_key = entry['key']
+                catalog = Catalog(self.wb.root, client.origin)
+                if catalog.status != 'READY':
+                    raise ValueError('local_files_unavailable')
+                from local_files import opaque
+                file_key = opaque(entry['scope'], entry['file_id'], revision)
+                with catalog.open_verified(file_key, verify_fresh=False):
+                    pass
             return file_key, count
         finally:
             if tmp is not None:
@@ -554,13 +569,15 @@ class DesktopDownload:
             revision = version(meta)
             if entry.get('version') is not None and entry['version'] != revision:
                 raise ValueError('download_version_changed')
-            from platform_compat import atomic_replace_with_retry, fit_path_for_windows
+            from platform_compat import fit_path_for_windows, verify_safe_tree_windows
             parent_dir = self.wb.root / 'courses' / entry['scope'] / 'files' / entry['file_id'] / revision
             target = fit_path_for_windows(parent_dir, safe(meta.get('display_name') or meta.get('filename') or 'file'), reserve_suffix_units=44)
+            verify_safe_tree_windows(parent_dir)
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
             except OSError:
                 raise ValueError('download_disk_write_failed') from None
+            verify_safe_tree_windows(parent_dir)
             tmp = target.with_name(target.name + '.part-' + uuid.uuid4().hex)
             # Start with the fresh exact-file URL from Canvas. Redirects carry
             # no Canvas credentials, even when they return to the same origin.
@@ -622,9 +639,15 @@ class DesktopDownload:
             if client.get('/api/v1/users/self/profile')['data'].get('id') != principal: raise ValueError('account_changed')
             with self.wb.lock:
                 # Preserve local edits, following the existing sync downloader.
-                if target.exists():
-                    target = self._recovered_target(target, fit_path_for_windows, time.time_ns())
-                atomic_replace_with_retry(tmp, target); tmp = None
+                verify_safe_tree_windows(parent_dir)
+                original_target = target
+                while True:
+                    try:
+                        os.link(tmp, target)
+                        break
+                    except FileExistsError:
+                        target = self._recovered_target(original_target, fit_path_for_windows, uuid.uuid4().hex)
+                tmp.unlink(); tmp = None
                 created_target = target
                 store = Store(self.wb.root)
                 try:

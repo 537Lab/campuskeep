@@ -16,12 +16,25 @@ def republish(cfg,root):
         # Preserve the original Canvas completion/observation times and errors.
         result['status']=result['status'].split(';')[0]
         if readiness.get('status')=='attention_required':result['status']+='; reading_failure'
+        previous_refresh=result.get('last_cloud_refresh_at')
+        result.pop('final_status_publication',None)
         result['last_cloud_refresh_at']=now()
         result['cloud']={k:cfg['cloud_adapter'].get(k) for k in ['type','remote']}
         result['cloud_state_file']='CLOUD_RESULT.json'
         result['readability']={k:readiness.get(k) for k in ['status','generated_at','deck_count','indexed_count','derived_pdf_count']}
         atomic(root/'RUN_RESULT.json',packed(result));atomic(root/'LAST_COMPLETED_RUN.json',packed(result))
-        adapter.finalize(root)
+        try:adapter.finalize(root)
+        except Exception as error:
+            deferred=isinstance(error,Deferred)
+            result['status']+='; cloud_deferred' if deferred else '; cloud_failure'
+            result['final_status_publication']='deferred' if deferred else 'failed'
+            if previous_refresh is None:result.pop('last_cloud_refresh_at',None)
+            else:result['last_cloud_refresh_at']=previous_refresh
+            atomic(root/'RUN_RESULT.json',packed(result));atomic(root/'LAST_COMPLETED_RUN.json',packed(result))
+            if not deferred:
+                cloud_status=str(error) if isinstance(error,Failure) and str(error) in ('unsafe_existing_cloud_mirror','cloud_remote_safety_check_failed') else 'final_status_publication_failed'
+                atomic(root/'CLOUD_RESULT.json',packed({'at':now(),'status':cloud_status}))
+            raise
         atomic(root/'CLOUD_REFRESH_RESULT.json',packed({'at':now(),'status':'verified' if state=='remote_check_passed' else state,'canvas_source_started_at':result.get('started_at'),'canvas_source_finished_at':result.get('at'),'readability':result['readability']}))
         notify_readability(root,notify);build(root)
         schedule_state(root,'idle')
@@ -35,5 +48,6 @@ def republish(cfg,root):
     except Exception as error:
         reason=str(error) if isinstance(error,Failure) else type(error).__name__
         atomic(root/'CLOUD_REFRESH_RESULT.json',packed({'at':now(),'status':'failed','reason':reason}))
+        schedule_state(root,'retry_scheduled',reason)
         notify('GPT 资料重新发布失败，原始 Canvas 副本保留。查看 CLOUD_REFRESH_RESULT.json。',root)
         print('cloud_refresh_failed: '+reason);return 1

@@ -67,18 +67,21 @@ class DailyDriver:
         with self.wb.lock:
             current={t['key']:t for t in self.wb.store.tasks()}
             if not set(keys)<=current.keys(): raise ValueError('task_not_found')
-            prior=self.wb.store.task_states();undo={}
+            undo={}
             with self.wb.store.db() as db:
                 db.execute('BEGIN IMMEDIATE')
                 for key in keys:
-                    undo[key]=prior.get(key)
-                    value=dict(prior.get(key,{}),status=status,ui_updated_at=time.time(),pending_native=True)
+                    row=db.execute('select body from task_state where key=?',(key,)).fetchone()
+                    undo[key]=json.loads(row[0]) if row else None
+                    value=dict(undo[key] or {},status=status,ui_updated_at=time.time(),pending_native=True)
                     db.execute('insert or replace into task_state values(?,?,?)',(key,json.dumps(value,ensure_ascii=False),time.time()))
                     db.execute('insert into events values(?,?,?,?)',(time.time(),'rc5_bulk',key,json.dumps(value)))
                 receipt={'id':uuid.uuid4().hex,'before':undo,'status':status,'at':time.time()}
                 db.execute('insert or replace into settings values(?,?)',('rc5_undo',json.dumps(receipt)))
-            self.wb.store.export_tasks()
-        return {'ok':True,'undo_id':receipt['id'],'count':len(keys)}
+            result={'ok':True,'undo_id':receipt['id'],'count':len(keys)}
+            try:self.wb.store.export_tasks()
+            except (OSError, ValueError, sqlite3.Error):result['warning']='task_export_pending'
+        return result
 
     def edit(self, body):
         """Save one personal edit with its atomic, recoverable operation receipt."""

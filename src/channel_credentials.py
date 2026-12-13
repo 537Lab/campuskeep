@@ -28,6 +28,7 @@ def setup(wb, desktop, body):
                 or url.path not in ('','/') or url.query or url.fragment or url.port not in (None,443)):
             raise ValueError('canvas_origin_invalid')
         norm_host = url.hostname.lower().rstrip('.')
+        if ':' in norm_host: norm_host = f'[{norm_host}]'
         origin = f'https://{norm_host}'
     except ValueError:
         raise ValueError('canvas_origin_invalid') from None
@@ -41,13 +42,23 @@ def setup(wb, desktop, body):
             try:
                 cu = urlsplit(cur_url)
                 if cu.scheme == 'https' and cu.hostname:
-                    cur_norm = f'https://{cu.hostname.lower().rstrip(".")}'
+                    host = cu.hostname.lower().rstrip('.')
+                    cur_norm = f'https://[{host}]' if ':' in host else f'https://{host}'
+                    if cu.port not in (None,443):cur_norm += f':{cu.port}'
             except ValueError:
                 cur_norm = cur_url
         has_principal = bool(wb.store.setting('desktop_principal'))
-        if cur_norm not in ('', 'https://canvas.example.invalid', origin):
+        changing_origin = cur_norm not in ('', 'https://canvas.example.invalid', origin)
+        if changing_origin:
             if has_principal or (current.get('rc2_desktop') is True and not allow_edit):
                 raise ValueError('canvas_existing_workspace_origin_locked')
+        updated = dict(current, canvas_url=origin, rc2_desktop=True)
+        atomic(path, packed(updated))
+        from platform_compat import safe_chmod
+        safe_chmod(path, 0o600)
+        desktop.config = updated
+        desktop.configured = True
+        if changing_origin:
             wb.store.set_setting('desktop_discovery', {})
             # 跨源改校时清除旧连接记录与内存授权缓存，防止误把 A 校 Token 发给 B 校
             wb.store.set_setting(SETTING, {})
@@ -57,12 +68,6 @@ def setup(wb, desktop, body):
                 forget_canvas(TOKEN_SERVICE)
             except Exception:
                 pass
-        updated = dict(current, canvas_url=origin, rc2_desktop=True)
-        atomic(path, packed(updated))
-        from platform_compat import safe_chmod
-        safe_chmod(path, 0o600)
-        desktop.config = updated
-        desktop.configured = True
     return {'ok':True, 'network_requests':0, 'origin':origin}
 
 
@@ -80,7 +85,9 @@ def connection_ready(value, config):
 
 def read_service(wb, config):
     value=wb.store.setting(SETTING,{})
-    if connection_ready(value,config) and value.get('source_service') == TOKEN_SERVICE:
+    if not connection_ready(value,config):
+        raise ValueError('credential_missing')
+    if value.get('source_service') == TOKEN_SERVICE:
         return TOKEN_SERVICE
     return canvas_token_service()
 
@@ -137,7 +144,7 @@ def snapshot(wb, config):
     return {'status': 'saved' if saved else 'not_configured',
             'source':'existing_campuskeep' if saved and value.get('source_service') == TOKEN_SERVICE else 'channel',
             'authentication': 'unverified', 'keychain_checked_on_startup': False,
-            'access': canvas_access_status(read_service(wb, config))}
+            'access': canvas_access_status(read_service(wb, config)) if saved else 'not_checked'}
 
 
 def save(wb, config, body):

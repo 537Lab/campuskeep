@@ -16,7 +16,8 @@ FUTURE = re.compile(r'\b(?:will|upcoming|next|by|until|deadline|register|submit)
 
 def _published(row, now, tz):
     # Neither ingestion nor a content-change timestamp establishes publication.
-    for field in ('source_published_at', 'published_at'):
+    fields = ('source_published_at',) if 'source_published_at' in row else ('published_at',)
+    for field in fields:
         try:
             value = dt.datetime.fromisoformat(row[field].replace('Z', '+00:00'))
             if value.tzinfo and value.timestamp() <= now + 86400:

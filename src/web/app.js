@@ -33,9 +33,7 @@
   let drawerTrigger = null;
   let draftState = null;
   let aiBusyKey = '';
-  let aiPreviewCache = new Map(); // key -> { id, documents, selection }
-  let aiSelectedPdfs = new Map(); // key -> Set(file_key)
-  let aiPdfTouched = new Set(); // 已手动勾选/取消过 PDF 附读的 key
+  const aiSelectedPdfs = new Map(); // key -> Set(file_key)
   let aiOnceOverrides = new Map(); // key -> { content_mode?, model?, reasoning_effort?, service_tier? }
   let aiOnceOpenKey = '';
   let aiSettingsDraft = null; // 未保存的 AI 设置草稿，防止后台轮询 refresh() 冲掉刚选的模型/参数
@@ -81,6 +79,8 @@
   let refreshPromise = null;
   let stateRequestSequence = 0;
   let stateObservationWatermark = 0;
+  let liveObservationWatermark = 0;
+  const liveStateKeys = ['desktop_sync', 'file_sync', 'file_download', 'cloud_sync', 'app_update', 'auto_sync', 'notifications', 'ai_settings', 'storage'];
   let startupRenderFailed = false;
   let toastTimer = null;
   let localThemeOverride = null;
@@ -99,7 +99,8 @@
   let syncPollTimer = null;
 
   // 同步串联队列状态（作业/动态 -> 官方文件夹目录 -> 可选自动下载缺失课件）
-  let syncChainNext = null; // null | 'files' | 'download'
+  let syncChainStage = null; // 等待完成的阶段：desktop | files | download
+  let syncChainStarting = false;
 
   const ERROR_LABELS = {
     sync_mode_invalid: '请先在同步中心选择课程',
@@ -166,6 +167,18 @@
     ai_timeout: 'AI 响应超时，请重试',
     ai_model_unavailable: '所选模型不在该服务可用列表中',
     ai_unsupported_evidence: '模型输出未严格引用原文，请重试',
+    ai_generation_failed: '整理失败，请检查模型设置后重试',
+    ai_preview_expired: '预览已过期，请重新预览',
+    ai_preview_changed: '原文或模型设置已变化，请重新预览',
+    ai_pdf_selection_invalid: '请重新选择同一门课的 PDF，最多 4 份',
+    ai_pdf_not_downloaded: '请先下载所选 PDF 的当前版本',
+    ai_pdf_too_large: '单份 PDF 不能超过 25 MB',
+    ai_pdf_page_limit: '附读最多 60 页，请减少所选文件',
+    ai_pdf_text_limit: '正文和附件文字过多，请减少所选文件',
+    ai_pdf_changed: '文件已变化，请重新选择 PDF',
+    ai_pdf_encrypted: '无法读取加密的 PDF',
+    ai_pdf_ocr_required: '所选 PDF 未提取到文字，请先进行文字识别',
+    ai_pdf_extract_failed: 'PDF 文字提取失败，请检查原件',
     ai_oauth_not_connected: '请先登录或导入对应的 AI 账号',
     ai_oauth_failed: 'AI 账号授权未完成，请重试或检查网络代理',
     ai_oauth_timeout: '等待浏览器授权超时，请重试',
@@ -375,8 +388,13 @@
   }
 
   // ==================== 作业分类：提交状态与个人处理状态 ====================
+  function personalDueOf(t) {
+    // 新建个人待办只含 due_epoch，明确清空的 personal_due 不能回退到旧时间。
+    return t.kind === 'manual' && t.personal_due === undefined ? t.due_epoch : t.personal_due;
+  }
+
   function rawDueOf(t) {
-    if (t.kind === 'manual') return t.personal_due ?? t.personal_due_override ?? t.due_epoch ?? null;
+    if (t.kind === 'manual') return personalDueOf(t);
     // 显式 null 表示来源无截止，不能被历史别名重新激活。
     if (Object.prototype.hasOwnProperty.call(t, 'source_due_at')) return t.source_due_at;
     return t.source_due_at || t.recorded_source_due_at || t.source_due || null;
@@ -435,6 +453,10 @@
         pillText: optional && isOverdue ? '可选 · 已截止' : (isNonCanvasSubmit && isOverdue ? '外部/线下提交' : (t.status === 'archived' ? '已归档' : '已处理')),
         pillCls: (optional || isNonCanvasSubmit) && isOverdue ? '' : 'is-good',
       };
+    }
+    if (!isManual && t.task_view?.needs_verification && !sourceObligation) {
+      return {bucket: 'upcoming', dueMs: null, isSubmitted: false, isOverdue: false,
+        isDismissed: false, pillText: '待核实 · 请查看 Canvas', pillCls: 'is-warn'};
     }
     if (isOverdue) {
       const isGroup = Boolean(c.group_assignment || t.work_entry?.submission?.group_category_id);
@@ -1076,7 +1098,7 @@
 
   async function localJSON(url, options = {}) {
     const { timeoutMs = 30000, ...rest } = options;
-    const seq = url.startsWith('/api/state') ? ++stateRequestSequence : 0;
+    const seq = url.startsWith('/api/state') || url.startsWith('/api/live-status') ? ++stateRequestSequence : 0;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -1084,9 +1106,9 @@
       const value = await response.json();
       if (seq && response.ok) {
         if (seq < stateObservationWatermark) throw Error('superseded_local_state');
-        stateObservationWatermark = seq;
+        if (url.startsWith('/api/state')) stateObservationWatermark = seq;
       }
-      return { response, value };
+      return { response, value, seq };
     } finally {
       clearTimeout(timer);
     }
@@ -1116,7 +1138,7 @@
     const plans = [];
     for (const t of tasks()) {
       if (t.status === 'done' || t.status === 'archived') continue;
-      const due = Number(t.personal_due ?? t.personal_due_override ?? 0);
+      const due = Number(personalDueOf(t));
       if (!Number.isFinite(due) || due <= nowSec + 5) continue;
       const code = courseCode(t);
       const label = code ? `${code} · ${t.title || '作业提醒'}` : (t.title || '学习提醒');
@@ -1150,10 +1172,15 @@
     if (refreshPromise) return refreshPromise;
     refreshPromise = (async () => {
       try {
-        const { response, value } = await localJSON('/api/state?view=compact');
+        const { response, value, seq } = await localJSON('/api/state?view=compact');
         if (!response.ok) throw Error(value?.error || 'state_failed');
         // 全量快照可能早于正在提交的任务操作；先叠加飞行中的个人补丁，
         // 再交给渲染与提醒投影，避免列表/抽屉/提醒看到不同的完成状态。
+        if (seq < liveObservationWatermark) {
+          for (const key of liveStateKeys) {
+            if (S[key] !== undefined) value[key] = S[key];
+          }
+        }
         S = overlayInFlightTaskState(value);
         startupRenderFailed = false;
         // 检查后台刚刚触发的到期个人提醒并同步弹出提示（禁用提醒时不重放历史通知，仅静默登记已见 ID）
@@ -1190,7 +1217,8 @@
         renderAll({ background: true });
         pageDidRender();
         // 若已开启自动下载且检测到少量新课件尚未缓存（排除近期刚尝试失败的受限文件），静默启动增量下载补齐
-        if (!autoDlBackfillAttempted && !S?.demo_semester && S?.workspace_preferences?.auto_download_files !== false
+        if (!autoDlBackfillAttempted && !syncChainStarting && !syncChainStage
+            && !S?.demo_semester && S?.workspace_preferences?.auto_download_files !== false
             && S?.desktop_sync?.status !== 'running' && S?.file_sync?.status !== 'running' && S?.file_download?.status !== 'running') {
           const prevFiles = S?.file_download?.files || {};
           const allEntries = fileEntries();
@@ -1229,9 +1257,10 @@
       const prevFdDone = Number(S.file_download?.batch?.done || 0);
       const prevAiBatch = S.ai_settings?.batch?.status;
       const prevAiAt = S.ai_settings?.batch?.finished_at;
-      const { response, value } = await localJSON('/api/live-status', { timeoutMs: 8000 });
+      const { response, value, seq } = await localJSON('/api/live-status', { timeoutMs: 8000 });
       if (!response.ok || !value || !S) return;
-      for (const k of ['desktop_sync', 'file_sync', 'file_download', 'cloud_sync', 'app_update', 'auto_sync', 'notifications', 'ai_settings', 'storage']) {
+      liveObservationWatermark = seq;
+      for (const k of liveStateKeys) {
         if (value[k] !== undefined) S[k] = value[k];
       }
       renderAll({ background: true });
@@ -1249,12 +1278,42 @@
         || (S.ai_settings?.batch?.finished_at && S.ai_settings.batch.finished_at !== prevAiAt)
       );
       if (needFullRefresh) {
+        // 完成信号出现前发出的快照尚不包含本轮任务与课件。
+        if (refreshPromise) await refreshPromise;
         await refresh();
       }
     } catch {
       // 轮询偶发抖动静默忽略，下轮自动重试
     } finally {
       livePollBusy = false;
+    }
+  }
+
+  async function startSyncChain(courses) {
+    if (syncChainStarting || syncChainStage) return;
+    await runSyncStage({ action: 'manual_sync', mode: 'live', consent: true, courses }, 'desktop');
+  }
+
+  async function runSyncStage(body, stage) {
+    syncChainStarting = true;
+    try {
+      const result = await api(body);
+      // 新目录的下载由同步流程统一负责，启动时的补下载不能再发一次。
+      if (stage === 'download' || result.status === 'already_started') autoDlBackfillAttempted = true;
+      syncChainStage = result.status === 'available' || result.status === 'already_started' ? null : stage;
+      // 启动已确认。若随后的完整快照读取失败，仍须轮询，不能拿上轮成功状态继续。
+      if (syncChainStage) {
+        const field = { desktop: 'desktop_sync', files: 'file_sync', download: 'file_download' }[syncChainStage];
+        S[field] = { ...S[field], status: 'running' };
+      }
+      await confirmLocalMutation();
+      await refresh();
+    } catch (err) {
+      syncChainStage = null;
+      throw err;
+    } finally {
+      syncChainStarting = false;
+      scheduleSyncPoll();
     }
   }
 
@@ -1287,33 +1346,29 @@
         syncPollTimer = null;
         if ($('#modal')?.open && $('#sync-modal-body')) renderSyncModalInner();
       }
-      if (!syncChainNext) return;
-      // 串联全量同步：作业同步完自动更新官方目录 -> 自动下载新增缺失课件 -> 若启用云盘自动上传则同步到云盘
-      const autoDlOn = S?.workspace_preferences?.auto_download_files !== false;
-      const cloudCfg = S?.cloud_sync?.config || { type: 'disabled' };
-      const autoCloudOn = cloudCfg.type !== 'disabled' && cloudCfg.auto_upload !== false;
-      const isDoneOk = (st) => st === 'success' || st === 'partial';
-      if (syncChainNext === 'files' && isDoneOk(S?.desktop_sync?.status)) {
-        syncChainNext = autoDlOn ? 'download' : (autoCloudOn ? 'cloud' : null);
-        const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
-        if (selected.length) {
-          api({ action: 'sync_files', consent: true, courses: selected }).then(() => refresh()).catch(() => { syncChainNext = null; });
-        }
-      } else if (syncChainNext === 'download' && isDoneOk(S?.file_sync?.status)) {
-        syncChainNext = autoCloudOn ? 'cloud' : null;
-        api({ action: 'download_course_files', consent: true }).then((res) => {
-          if (res?.status === 'available' && autoCloudOn) {
-            syncChainNext = null;
-            return api({ action: 'cloud_sync_run', consent: true }).then(() => refresh());
-          }
-          return refresh();
-        }).catch(() => { syncChainNext = null; });
-      } else if (syncChainNext === 'cloud' && (isDoneOk(S?.file_download?.status) || isDoneOk(S?.file_sync?.status))) {
-        syncChainNext = null;
-        api({ action: 'cloud_sync_run', consent: true }).then(() => refresh()).catch(() => {});
+      if (!syncChainStage || syncChainStarting) return;
+      // 以实际完成阶段和时间与后台轮询共同认领同一次同步。
+      const stage = syncChainStage;
+      syncChainStage = null;
+      const completed = { desktop: S.desktop_sync, files: S.file_sync, download: S.file_download }[stage];
+      if (!['success', 'partial'].includes(completed.status)) return;
+      const body = { consent: true };
+      if (completed.finished_at) Object.assign(body, { after_stage: stage, after_sync: completed.finished_at });
+      let next = null;
+      if (stage === 'desktop') {
+        const courses = (completed.course_scope || []).map(Number).filter(Boolean);
+        if (!courses.length) return;
+        Object.assign(body, { action: 'sync_files', courses });
+        next = 'files';
+      } else if (stage === 'files' && S.workspace_preferences?.auto_download_files !== false) {
+        body.action = 'download_course_files';
+        next = 'download';
       } else {
-        syncChainNext = null;
+        const config = S.cloud_sync?.config;
+        if (!config || config.type === 'disabled' || config.auto_upload === false) return;
+        body.action = 'cloud_sync_run';
       }
+      runSyncStage(body, next).catch(err => toast(humanError(err)));
     }
   }
 
@@ -2075,7 +2130,7 @@
         <div class="news-head-line">
           <span class="course-badge" data-tone="${tone}">${E(courseCode(n))}</span>
           <span class="pill ${info.tagCls}">${E(info.tag)}</span>
-          ${info.isAiDigest ? '<span class="pill is-plan">AI 摘要</span>' : ''}
+          ${info.isAiDigest ? `<span class="pill is-plan">${n.ai_summary.simulation || n.ai_summary.provider === 'mock' ? '本机模拟' : 'AI 摘要'}</span>` : ''}
           <span class="news-title">${E(n.title)}</span>
         </div>
         ${info.digest ? `<div class="news-digest${info.isAiDigest ? ' is-ai' : ''}">${E(info.digest)}</div>` : ''}
@@ -2512,8 +2567,6 @@
       if (!S?.demo_semester && cloudDetectedFolders === null && !cloudDetectBusy) {
         setTimeout(() => { loadDetectedCloudFolders(false); }, 0);
       }
-      const list = Array.isArray(cloudDetectedFolders) ? cloudDetectedFolders : [];
-      const curFolder = cCfg.type === 'folder' ? (cCfg.folder || '') : '';
       const cloudCards = [
         { id: 'google_drive', name: 'Google Drive', tags: '推荐 · 适配 NotebookLM / Gemini / ChatGPT / Claude（大陆需代理）' },
         { id: 'onedrive', name: 'OneDrive', tags: '学校 Microsoft 365 邮箱自带 · 内地通常可直连' },
@@ -2589,20 +2642,7 @@
               </div>
             ` : ''}
 
-            ${list.length ? `
-              <div class="settings-stack">
-                <div class="section-head">
-                  <span class="meta">或直接同步到本机已安装的云盘桌面客户端</span>
-                  <button type="button" class="btn btn-xs btn-ghost" id="cloud-rescan-btn" ${cloudDetectBusy ? 'disabled' : ''}>${cloudDetectBusy ? '扫描中…' : '重新扫描'}</button>
-                </div>
-                <div class="chip-strip">
-                  ${list.map((item) => {
-                    const active = curFolder && curFolder === item.folder;
-                    return `<button type="button" class="filter-chip${active ? ' selected' : ''}" data-quick-cloud-folder="${E(item.folder)}" data-quick-cloud-label="${E(item.label)}" ${cloudSaveBusy ? 'disabled' : ''}>${active ? '✓ ' : ''}${E(item.label)}</button>`;
-                  }).join('')}
-                </div>
-              </div>
-            ` : ''}
+            <div id="cloud-folders">${cloudFoldersHtml()}</div>
           ` : ''}
 
           <details class="settings-stack">
@@ -2964,6 +3004,67 @@
   }
 
   // ==================== AI 摘要卡片渲染与执行 ====================
+  function aiPDFCandidates(item) {
+    const all = new Map();
+    for (const [files, origin] of [[item.local_files?.entries || [], '作业正文'], [fileEntries(), '课程资料库']]) {
+      for (const file of files) {
+        if (!file.key || scopeOf(file) !== scopeOf(item) || ![file.name, file.filename].some(name => /\.pdf$/i.test(name))) continue;
+        const id = file.file_id && file.version ? JSON.stringify([String(file.file_id), file.version]) : file.key;
+        const previous = all.get(id);
+        if (previous) {
+          if (!previous.origins.includes(origin)) previous.origins.push(origin);
+        } else {
+          all.set(id, { ...file, linked: origin === '作业正文', origins: [origin] });
+        }
+      }
+    }
+    return [...all.values()];
+  }
+
+  function aiSources(item) {
+    const key = item.source_key || item.key;
+    const files = aiPDFCandidates(item);
+    const available = files.filter(f => f.status === 'AVAILABLE');
+    const picked = aiSelectedPdfs.get(key) || new Set();
+    if (!aiSelectedPdfs.has(key)) {
+      const text = String(item.work_entry?.original_text || item.text || '').trim();
+      const first = available.find(f => f.linked && (!f.size || Number(f.size) <= 10 * 1024 * 1024));
+      if (text.length < 120 && first) picked.add(first.key);
+      aiSelectedPdfs.set(key, picked);
+    }
+    for (const id of picked) {
+      if (!available.some(f => f.key === id)) picked.delete(id);
+    }
+    if (!files.length) return '';
+    const selected = available.filter(f => picked.has(f.key)).map(f => f.name || f.filename);
+    return `<details class="ai-pdfs" ${picked.size ? 'open' : ''}>
+      <summary>${picked.size ? '附读 ' + E(selected.join('、')) : '仅正文 · 选择同课 PDF'}</summary>
+      <p class="meta">最多选 4 份，合计 60 页。发送前可预览原文。</p>
+      <div class="ai-pdf-list">${files.map(f => {
+        const status = f.status === 'AVAILABLE' ? '' : f.status === 'MISSING_LOCAL' ? '缓存文件已丢失' : '当前不可读取';
+        const label = [f.course || f.scope, f.folder_path, f.file_id && '文件编号 ' + f.file_id,
+          '关联：' + f.origins.join('、'), status].filter(Boolean).join(' · ');
+        return `<label><input type="checkbox" data-ai-pdf="${E(key)}" value="${E(f.key)}"
+          ${picked.has(f.key) ? 'checked' : ''} ${status || aiBusyKey === key ? 'disabled' : ''}>
+          <span>${E(f.name || f.filename)}<small class="meta">${E(label)}</small></span></label>`;
+      }).join('')}</div>
+    </details>`;
+  }
+
+  function aiCopyText(item) {
+    const summary = item.ai_summary;
+    const title = summary.simulation || summary.provider === 'mock' ? 'Mock 演示 · 本机模拟' : 'AI 辅助整理 · 请核对原文';
+    if (summary.edited_text) return [title, '我的整理稿', summary.edited_text].join('\n\n');
+    const lines = [title];
+    for (const [field, rows] of Object.entries(summary.result)) {
+      for (const row of rows) {
+        if (field === 'uncertain') lines.push('待确认 · ' + row);
+        else lines.push(row.text + '\n' + (row.evidence_label || row.source || '原文') + ' · ' + row.quote);
+      }
+    }
+    return lines.join('\n\n');
+  }
+
   function renderAiPanelHtml(item, kind) {
     const sourceKey = item.source_key || item.key;
     const supported = /^course_[1-9][0-9]*\/(?:assignments|announcements)\/[1-9][0-9]*$/.test(String(sourceKey));
@@ -2972,17 +3073,6 @@
     const aiCfg = S?.ai_settings || {};
     const summary = item.ai_summary || {};
     const busy = aiBusyKey === sourceKey;
-    const availPdfs = attachmentsFor(item).filter((f) => f.status === 'AVAILABLE' && /\.pdf$/i.test(f.name || ''));
-    // 当作业正文极短（仅贴了 PDF 附件）且用户尚未手动修改勾选时，自动预选第一份 <=10MB 的配套 PDF 附读
-    if (kind === 'task' && availPdfs.length && !aiPdfTouched.has(sourceKey) && !aiSelectedPdfs.has(sourceKey)) {
-      const plainBody = String(item.work_entry?.original_text || item.text || '').replace(/\s+/g, ' ').trim();
-      const firstSmall = availPdfs.find((f) => !f.size || Number(f.size) <= 10 * 1024 * 1024);
-      if (plainBody.length < 120 && firstSmall) {
-        aiSelectedPdfs.set(sourceKey, new Set([firstSmall.key]));
-      }
-    }
-    const picked = aiSelectedPdfs.get(sourceKey) || new Set();
-
     const sectionLabels = kind === 'task'
       ? [['translation', '全文中文译文'], ['summary', '中文摘要'], ['deliverables', '需提交内容'], ['constraints', '限制与格式'], ['steps', '执行步骤'], ['submission', '提交方式']]
       : [['translation', '全文中文译文'], ['summary', '中文核心摘要'], ['actions', '需要做的事'], ['dates', '关键日期'], ['materials', '关联材料']];
@@ -3007,11 +3097,17 @@
         if (!rows.length) return '';
         return `<div class="ai-section">
           <h4>${lbl}</h4>
-          <ul>${rows.map((r) => `<li>${E(r.text)}<span class="ai-quote">原文：${E(String(r.quote || '').slice(0, 140))}</span></li>`).join('')}</ul>
+          <ul>${rows.map((r) => `<li>${E(r.text)}<span class="ai-quote">${E(r.evidence_label || r.source || '原文')} · ${E(r.quote)}</span></li>`).join('')}</ul>
         </div>`;
       }).join('');
       if (summary.result.uncertain?.length) {
         bodyHtml += `<div class="meta">${E(summary.result.uncertain.join(' · '))}</div>`;
+      }
+      if (summary.refresh_error) {
+        bodyHtml = `<p class="meta">重新生成失败，保留上次结果。 ${E(humanError(summary.refresh_error))}</p>` + bodyHtml;
+      }
+      if (summary.simulation || summary.provider === 'mock') {
+        bodyHtml = '<strong>Mock 演示 · 本机模拟</strong>' + bodyHtml;
       }
     } else if (summary.status === 'failed') {
       bodyHtml = `<div class="meta">上次整理未完成：${E(humanError(summary.error || 'ai_generation_failed'))}</div>`;
@@ -3021,17 +3117,7 @@
       </div>`;
     }
 
-    const pdfSelectorHtml = (kind === 'task' && availPdfs.length && aiRealOn && !S?.demo_semester)
-      ? `<div class="chip-strip">
-          ${availPdfs.slice(0, 4).map((f) => {
-            const on = picked.has(f.key);
-            return `<label class="filter-chip${on ? ' selected' : ''}">
-              <input type="checkbox" data-ai-pdf-key="${E(sourceKey)}" value="${E(f.key)}" ${on ? 'checked' : ''} hidden>
-              ${on ? '✓ ' : '+ '}附读 ${E(f.name)}
-            </label>`;
-          }).join('')}
-        </div>`
-      : '';
+    const pdfSelectorHtml = kind === 'task' && aiRealOn && !S?.demo_semester ? aiSources(item) : '';
 
     const oncePanelHtml = (optsOpen && aiRealOn && !S?.demo_semester) ? `
       <div class="ai-opts-panel" data-ai-once-panel="${E(sourceKey)}">
@@ -3065,7 +3151,8 @@
         </div>
         <div class="row-actions">
           ${aiRealOn && !S?.demo_semester ? `<button type="button" class="btn btn-xs ${optsOpen || hasCustomOnce ? 'btn-soft is-active' : 'btn-ghost'}" data-toggle-ai-opts="${E(sourceKey)}" title="本次调用参数">本次选项</button>` : ''}
-          ${aiRealOn && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-ai" data-run-ai="${E(sourceKey)}" data-ai-retry="${summary.status === 'ready' || hasCustomOnce ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>${busy ? '处理中…' : (summary.status === 'ready' && !hasCustomOnce ? '重新生成' : runBtnLabel)}</button>` : ''}
+          ${aiRealOn && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-ai" data-run-ai="${E(sourceKey)}" data-ai-retry="${summary.status === 'ready' || summary.status === 'failed' || hasCustomOnce ? 'true' : 'false'}" ${busy ? 'disabled' : ''}>${busy ? '处理中…' : (summary.status === 'ready' && !hasCustomOnce ? '重新生成' : runBtnLabel)}</button>` : ''}
+          ${summary.status === 'ready' && summary.result ? `<button type="button" class="btn btn-xs btn-soft" data-copy-text="${E(aiCopyText(item))}">${summary.edited_text ? '复制整理稿' : '复制含出处的结果'}</button>` : ''}
           ${summary.status === 'ready' && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-ghost" data-clear-ai="${E(sourceKey)}">清除</button>` : ''}
         </div>
       </div>
@@ -3077,10 +3164,11 @@
 
   async function runAiSummarize(sourceKey, retry = false) {
     if (aiBusyKey) return;
+    const requestingDrawer = drawer?.key;
     aiBusyKey = sourceKey;
     renderDrawer();
     try {
-      const pdfs = [...(aiSelectedPdfs.get(sourceKey) || [])];
+      const pdfs = Array.from(aiSelectedPdfs.get(sourceKey) || [], key => ({ key }));
       const once = aiOnceOverrides.get(sourceKey) || {};
       const override = {};
       if (once.model) override.model = once.model;
@@ -3094,10 +3182,33 @@
       const prev = await api({ action: 'ai_preview', key: sourceKey, pdfs, ...(hasOv ? { override } : {}) });
       const previewId = prev?.ai_preview?.id;
       if (!previewId) throw Error('ai_preview_expired');
+      if (pdfs.length) {
+        const preview = prev.ai_preview;
+        if (drawer?.key !== requestingDrawer || $('#modal').open) return;
+        const modal = showModalHtml('确认附读内容', `
+          <p>将正文与以下 PDF 提取文字发送给 ${E(preview.model)} · ${E(preview.base_url)}</p>
+          <details><summary>Canvas 正文</summary><p class="ai-source-text">${E(preview.canvas_body)}</p></details>
+          ${preview.documents.map(doc => `<details>
+            <summary>${E(doc.name)} · 第 ${doc.start}–${doc.end} 页，共 ${doc.total_pages} 页</summary>
+            ${doc.pages.map(page => `<p class="ai-source-text">第 ${page.page} 页\n${E(page.text || '未提取到文字')}</p>`).join('')}
+          </details>`).join('')}
+          <div class="row-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+            <button type="button" class="btn btn-primary" id="ai-confirm-pdfs">确认发送</button>
+          </div>`);
+        const confirmed = await new Promise(resolve => {
+          modal.addEventListener('close', () => resolve(false), { once: true });
+          $('#ai-confirm-pdfs').addEventListener('click', () => {
+            resolve(true);
+            closeModal();
+          }, { once: true });
+        });
+        if (!confirmed) return;
+      }
       const res = await api({ action: 'ai_summarize', key: sourceKey, consent: true, preview_id: previewId, pdfs, retry: Boolean(retry || hasOv), ...(hasOv ? { override } : {}) });
       await confirmLocalMutation();
       await refresh();
-      toast(res?.ok ? 'AI 中文总结已生成' : humanError(res?.ai_summary?.error || 'ai_generation_failed'));
+      toast(res?.ok ? 'AI 整理已完成' : humanError(res?.ai_summary?.refresh_error || res?.ai_summary?.error || 'ai_generation_failed'));
     } catch (err) {
       toast(humanError(err));
     } finally {
@@ -3262,7 +3373,7 @@
             <input type="hidden" name="status" value="${E(t.status || 'todo')}">
             <div class="field-group">
               <label for="personal-due-input">${t.kind === 'manual' ? '个人目标 / 提醒时间（可选）' : '个人提醒时间（可选）'}</label>
-              <input id="personal-due-input" class="field-input" type="datetime-local" name="personal_due" aria-describedby="personal-due-hint" value="${E(fmtDateInputValue(ts(t.personal_due ?? t.personal_due_override)))}">
+              <input id="personal-due-input" class="field-input" type="datetime-local" name="personal_due" aria-describedby="personal-due-hint" value="${E(fmtDateInputValue(ts(personalDueOf(t))))}">
               <small id="personal-due-hint" class="meta">${t.kind === 'manual' ? '与上方个人目标时间为同一设置；保存后用于本地提醒弹窗，需开启应用通知。' : '保存后用于本地提醒弹窗，需开启应用通知；不改变 Canvas 来源日期。'}</small>
             </div>
             <div class="field-group">
@@ -3597,14 +3708,15 @@
     if (!S) return;
     routeState = parseRoute();
     renderSidebar();
-    if (isComposing || (background && contentHasInputFocus())) {
+    const nextRouteKey = `${routeState.page}?${routeState.q.toString()}`;
+    const routeChanged = Boolean(lastRenderedRouteKey && lastRenderedRouteKey !== nextRouteKey);
+    const dirtySettings = $('#ai-settings-form[data-dirty="true"], #cloud-settings-form[data-dirty="true"]');
+    if (isComposing || (background && (contentHasInputFocus() || (!routeChanged && dirtySettings)))) {
       deferredContentRender = true;
       return;
     }
     deferredContentRender = false;
     const content = $('#content');
-    const nextRouteKey = `${routeState.page}?${routeState.q.toString()}`;
-    const routeChanged = Boolean(lastRenderedRouteKey && lastRenderedRouteKey !== nextRouteKey);
     const scrollContainer = mainScrollContainer(content);
     const scrollTop = routeChanged ? 0 : (scrollContainer.scrollTop || 0);
 
@@ -4169,10 +4281,31 @@
     }
   }
 
+  function cloudFoldersHtml() {
+    if (!cloudDetectedFolders?.length) return '';
+    const config = S.cloud_sync?.config;
+    const curFolder = config?.type === 'folder' ? config.folder : '';
+    return `
+      <div class="settings-stack">
+        <div class="section-head">
+          <span class="meta">或直接同步到本机已安装的云盘桌面客户端</span>
+          <button type="button" class="btn btn-xs btn-ghost" id="cloud-rescan-btn" ${cloudDetectBusy ? 'disabled' : ''}>${cloudDetectBusy ? '扫描中…' : '重新扫描'}</button>
+        </div>
+        <div class="chip-strip">
+          ${cloudDetectedFolders.map((item) => {
+            const active = curFolder && curFolder === item.folder;
+            return `<button type="button" class="filter-chip${active ? ' selected' : ''}" data-quick-cloud-folder="${E(item.folder)}" data-quick-cloud-label="${E(item.label)}" ${cloudSaveBusy ? 'disabled' : ''}>${active ? '✓ ' : ''}${E(item.label)}</button>`;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
   async function loadDetectedCloudFolders(showToast) {
     if (cloudDetectBusy || S?.demo_semester) return;
     cloudDetectBusy = true;
-    renderAll();
+    const button = $('#cloud-rescan-btn');
+    if (button) { button.disabled = true; button.textContent = '扫描中…'; }
     try {
       const res = await api({ action: 'detect_cloud_folders' });
       cloudDetectedFolders = Array.isArray(res?.folders) ? res.folders : [];
@@ -4183,7 +4316,8 @@
       cloudDetectedFolders = [];
     } finally {
       cloudDetectBusy = false;
-      renderAll();
+      const folders = $('#cloud-folders');
+      if (folders) folders.innerHTML = cloudFoldersHtml();
     }
   }
 
@@ -4552,15 +4686,25 @@
     return next;
   }
 
-  async function saveTaskPatch(key, patch, retried = false, expectedSeq = null) {
+  async function saveTaskPatch(key, patch, retried = false, expectedSeq = null, form = null) {
     return enqueueTaskSave(key, async () => {
       if (expectedSeq !== null && taskOpSeq.get(key) !== expectedSeq) {
         return { ok: true, superseded: true };
       }
       const t = tasks().find((x) => x.key === key);
-      const body = { action: 'task', key, operation_id: genOperationId(), patch };
+      let body = { action: 'task', key, operation_id: genOperationId(), patch };
       if (typeof t?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(t.personal_revision)) {
         body.expected_revision = t.personal_revision;
+      }
+      if (form) {
+        const previous = form.pendingSave;
+        // 回执丢失后，后台刷新可能已经读到了本次修改。重放完整请求以复用原撤销记录。
+        if (previous && previous.patch.note === patch.note && previous.patch.personal_due === patch.personal_due
+            && (previous.expected_revision === body.expected_revision
+              || (t?.note === patch.note && (personalDueOf(t) ?? null) === patch.personal_due))) {
+          body = previous;
+        }
+        form.pendingSave = body;
       }
       const inFlight = taskPatchRecovery.get(key) || [];
       const entry = { patch, confirmed: taskPatchBaseline(t, patch) };
@@ -4586,6 +4730,7 @@
           if (typeof t2?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(t2.personal_revision)) {
             retryBody.expected_revision = t2.personal_revision;
           }
+          if (form) form.pendingSave = retryBody;
           const res2 = await api(retryBody);
           stateObservationWatermark = ++stateRequestSequence;
           if (patch.status !== undefined && taskStatusRecovery.has(key)) taskStatusRecovery.get(key).confirmed = patch.status;
@@ -4599,6 +4744,7 @@
         throw err;
       } finally {
         const currentPatches = taskPatchRecovery.get(key);
+        if (saved && form) delete form.pendingSave;
         if (currentPatches) {
           const index = currentPatches.indexOf(entry);
           if (index >= 0) currentPatches.splice(index, 1);
@@ -5123,14 +5269,9 @@
       const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
       if (!selected.length) { toast('请先在管理课程中勾选至少一门课程'); return; }
       try {
-        syncChainNext = 'files';
-        await api({ action: 'manual_sync', mode: 'live', consent: true, courses: selected });
-        await refresh();
+        await startSyncChain(selected);
         toast('已启动全量同步：将依次更新提交状态与官方课件目录');
-      } catch (err) {
-        syncChainNext = null;
-        toast(humanError(err));
-      }
+      } catch (err) { toast(humanError(err)); }
       return;
     }
 
@@ -5228,6 +5369,7 @@
         form.elements.enabled.checked = true;
         form.elements.base_url.value = p.base_url;
         form.elements.model.value = p.model;
+        form.dispatchEvent(new Event('input', { bubbles: true }));
         toast(presetAiBtn.dataset.aiPreset === 'ollama' ? '已填入本地 Ollama 预设（无需 API Key），点击保存即可' : '已填入预设，填写 API Key 后点击保存');
       }
       return;
@@ -5320,6 +5462,7 @@
       if (form?.elements.content_mode) {
         const mode = aiContentBtn.dataset.aiContentMode;
         form.elements.content_mode.value = mode;
+        form.dispatchEvent(new Event('input', { bubbles: true }));
         form.querySelectorAll('[data-ai-content-mode]').forEach((b) => {
           const on = b.dataset.aiContentMode === mode;
           b.classList.toggle('selected', on);
@@ -5337,6 +5480,7 @@
       if (form?.elements.summary_mode) {
         const mode = aiSummaryModeBtn.dataset.aiSummaryMode;
         form.elements.summary_mode.value = mode;
+        form.dispatchEvent(new Event('input', { bubbles: true }));
         form.querySelectorAll('[data-ai-summary-mode]').forEach((b) => {
           const on = b.dataset.aiSummaryMode === mode;
           b.classList.toggle('selected', on);
@@ -5433,6 +5577,7 @@
       const inp = $('#ai-model');
       if (inp) inp.value = m;
       if (form) {
+        form.dispatchEvent(new Event('input', { bubbles: true }));
         form.querySelectorAll('[data-pick-ai-model]').forEach((b) => {
           b.classList.toggle('selected', b.dataset.pickAiModel === m);
         });
@@ -5447,6 +5592,7 @@
         const eff = aiEffortBtn.dataset.aiEffort;
         aiSettingsDraft = { ...(aiSettingsDraft || {}), reasoning_effort: eff };
         form.elements.reasoning_effort.value = eff;
+        form.dispatchEvent(new Event('input', { bubbles: true }));
         form.querySelectorAll('[data-ai-effort]').forEach((b) => {
           b.classList.toggle('selected', b.dataset.aiEffort === eff);
         });
@@ -5461,6 +5607,7 @@
         const tier = aiTierBtn.dataset.aiTier;
         aiSettingsDraft = { ...(aiSettingsDraft || {}), service_tier: tier };
         form.elements.service_tier.value = tier;
+        form.dispatchEvent(new Event('input', { bubbles: true }));
         form.querySelectorAll('[data-ai-tier]').forEach((b) => {
           const on = b.dataset.aiTier === tier;
           b.classList.toggle('selected', on);
@@ -5492,9 +5639,11 @@
     }
 
     if (el.closest('#ai-test-btn')) {
-      if (aiTestBusy) return;
+      if (aiTestBusy || aiSaveBusy) return;
       const testBtn = $('#ai-test-btn');
       const form = $('#ai-settings-form');
+      const editVersion = form?.dataset.editVersion;
+      let settingsSaved = false;
       aiTestBusy = true;
       if (testBtn) { testBtn.disabled = true; testBtn.textContent = '测试中…'; }
       try {
@@ -5525,20 +5674,26 @@
           if (enteredKey && prov === 'compatible') Object.assign(saveBody, { ['api' + '_key']: enteredKey });
           if (enabledVal) {
             await api(saveBody);
+            settingsSaved = true;
+            await confirmLocalMutation();
           }
           if (curModel) testBody.model = curModel;
           testBody.reasoning_effort = curEffort;
           testBody.service_tier = curTier;
         }
         const res = await api(testBody);
-        aiSettingsDraft = null;
+        if (settingsSaved && form.dataset.editVersion === editVersion) {
+          form.dataset.dirty = 'false';
+          aiSettingsDraft = null;
+        }
         await refresh();
         toast(res?.ok ? `连接成功（${res?.ai_settings?.model || ''}）` : humanError(res?.ai_settings?.connection?.message || 'ai_connection_failed'));
       } catch (err) {
         toast(humanError(err));
       } finally {
         aiTestBusy = false;
-        renderAll();
+        if (testBtn) { testBtn.disabled = false; testBtn.textContent = '测试连接'; }
+        renderAll({ background: true });
       }
       return;
     }
@@ -5833,8 +5988,7 @@
           await api({ action: 'configure_auto_sync', mode, courses: selected, interval: iv, consent: true, recovery_consent: true }).catch(() => {});
         }
         if (selected.length) {
-          syncChainNext = 'files';
-          await api({ action: 'manual_sync', mode: 'live', consent: true, courses: selected }).catch(() => { syncChainNext = null; });
+          await startSyncChain(selected).catch(() => {});
         }
         await refresh();
         if ($('#sync-modal-body')) renderSyncModalInner();
@@ -5885,6 +6039,15 @@
     flushDeferredRender();
   });
   document.addEventListener('focusout', flushDeferredRender);
+
+  for (const type of ['input', 'change']) {
+    document.addEventListener(type, (e) => {
+      const form = e.target.closest('#ai-settings-form, #cloud-settings-form');
+      if (!form) return;
+      form.dataset.dirty = 'true';
+      form.dataset.editVersion = String(Number(form.dataset.editVersion || 0) + 1);
+    });
+  }
 
   document.addEventListener('input', (e) => {
     const t = e.target;
@@ -6018,12 +6181,15 @@
       }
       return;
     }
-    if (t.dataset.aiPdfKey) {
-      const sk = t.dataset.aiPdfKey;
-      aiPdfTouched.add(sk);
-      const set = aiSelectedPdfs.get(sk) || new Set();
+    if (t.dataset.aiPdf) {
+      const sk = t.dataset.aiPdf;
+      const set = aiSelectedPdfs.get(sk);
+      if (t.checked && set.size >= 4) {
+        t.checked = false;
+        toast('最多选择 4 份 PDF');
+        return;
+      }
       if (t.checked) set.add(t.value); else set.delete(t.value);
-      aiSelectedPdfs.set(sk, set);
       renderDrawer();
     }
   });
@@ -6040,12 +6206,14 @@
       // 笔记表单只拥有笔记与提醒字段；隐藏 status 不是本次编辑，不能随旧响应写回。
       // 同任务请求仍走原串行队列和版本校验，完成操作独立拥有 status。
       const patch = { personal_due: dueSec, note: f.elements.note.value };
+      if (f.savingPatch?.note === patch.note && f.savingPatch.personal_due === patch.personal_due) return;
+      f.savingPatch = patch;
       // 提交前不乐观改写 canonical task 或重绘表单；失败时必须保留用户草稿。
       const submittedForm = f;
       const submittedValues = {personal_due: f.elements.personal_due.value, note: f.elements.note.value};
       const liveValues = () => ({personal_due: submittedForm.elements.personal_due.value, note: submittedForm.elements.note.value});
       try {
-        const result = await saveTaskPatch(key, patch);
+        const result = await saveTaskPatch(key, patch, false, null, submittedForm);
         const current = tasks().find((x) => x.key === key);
         if (current) Object.assign(current, patch);
         syncNativeReminders();
@@ -6071,27 +6239,36 @@
           if (badge) { badge.className = 'save-badge is-dirty'; badge.textContent = '未保存'; }
         }
         toast(humanError(err));
+      } finally {
+        if (f.savingPatch === patch) delete f.savingPatch;
       }
       return;
     }
 
     if (f.id === 'new-task-form') {
       e.preventDefault();
+      if (f.dataset.saving === 'true') return;
+      f.dataset.saving = 'true';
+      const button = f.querySelector('button[type="submit"]');
+      button.disabled = true;
       const dueStr = f.elements.personal_due.value;
       const parsedMs = dueStr ? Date.parse(dueStr) : null;
       try {
         await api({
           action: 'add_task',
           title: f.elements.title.value.trim(),
-          course: f.elements.course_scope.value || '',
-          due_epoch: parsedMs ? Math.floor(parsedMs / 1000) : null,
+          course_scope: f.elements.course_scope.value || '',
+          due_at: parsedMs ? Math.floor(parsedMs / 1000) : null,
           note: f.elements.note.value.trim(),
         });
-        closeModal();
+        if (f === $('#new-task-form')) closeModal();
         await confirmLocalMutation();
         await refresh();
         toast('已新建待办');
-      } catch (err) { toast(humanError(err)); }
+      } catch (err) { toast(humanError(err)); } finally {
+        f.dataset.saving = 'false';
+        button.disabled = false;
+      }
       return;
     }
 
@@ -6116,8 +6293,7 @@
           // 新用户首次选课：自动启用最合理的默认策略（打开 + 每 2 小时自动同步，并默认增量下载本地课件）
           await api({ action: 'configure_auto_sync', mode: 'periodic', courses: ids, interval: 120, consent: true, recovery_consent: true }).catch(() => {});
           await api({ action: 'workspace_preferences', auto_download_files: true, welcome_dismissed: true }).catch(() => {});
-          syncChainNext = 'files';
-          await api({ action: 'manual_sync', mode: 'live', consent: true, courses: ids }).catch(() => { syncChainNext = null; });
+          await startSyncChain(ids).catch(() => {});
         }
         closeModal();
         await confirmLocalMutation();
@@ -6196,8 +6372,7 @@
           await api({ action: 'configure_auto_sync', mode: 'manual', courses: [], interval: 120 }).catch(() => {});
         }
         await api({ action: 'workspace_preferences', auto_download_files: welcomeWizardAutoDl, welcome_dismissed: true }).catch(() => {});
-        syncChainNext = 'files';
-        await api({ action: 'manual_sync', mode: 'live', consent: true, courses: ids }).catch(() => { syncChainNext = null; });
+        await startSyncChain(ids).catch(() => {});
         await confirmLocalMutation();
         await refresh();
         welcomeWizardStep = 3;
@@ -6288,6 +6463,9 @@
 
     if (f.getAttribute('id') === 'ai-settings-form') {
       e.preventDefault();
+      if (aiSaveBusy || aiTestBusy) return;
+      f.dataset.dirty = 'true';
+      const editVersion = f.dataset.editVersion;
       // 先提取表单全部最新字段，再切换按钮禁用态，避免重绘覆盖用户输入
       const cm = f.elements.content_mode?.value || 'both';
       const prov = f.elements.provider?.value || 'compatible';
@@ -6313,7 +6491,10 @@
       if (subBtn) { subBtn.disabled = true; subBtn.textContent = '保存中…'; }
       try {
         await api(body);
-        aiSettingsDraft = null;
+        if (f.dataset.editVersion === editVersion) {
+          f.dataset.dirty = 'false';
+          aiSettingsDraft = null;
+        }
         await confirmLocalMutation();
         await refresh();
         toast('AI 设置已保存');
@@ -6321,7 +6502,8 @@
         toast(humanError(err));
       } finally {
         aiSaveBusy = false;
-        renderAll();
+        if (subBtn) { subBtn.disabled = false; subBtn.textContent = '保存设置'; }
+        renderAll({ background: true });
       }
       return;
     }
@@ -6377,8 +6559,12 @@
 
     if (f.id === 'cloud-settings-form') {
       e.preventDefault();
+      if (cloudSaveBusy) return;
+      f.dataset.dirty = 'true';
+      const editVersion = f.dataset.editVersion;
       cloudSaveBusy = true;
-      renderAll();
+      const button = f.querySelector('button[type="submit"]');
+      button.disabled = true;
       try {
         await api({
           action: 'cloud_sync_settings',
@@ -6388,6 +6574,7 @@
           rclone_bin: f.elements.rclone_bin.value.trim(),
           auto_upload: Boolean(f.elements.auto_upload?.checked),
         });
+        if (f.dataset.editVersion === editVersion) f.dataset.dirty = 'false';
         await confirmLocalMutation();
         await refresh();
         toast('云盘同步设置已保存');
@@ -6395,7 +6582,8 @@
         toast(humanError(err));
       } finally {
         cloudSaveBusy = false;
-        renderAll();
+        button.disabled = false;
+        renderAll({ background: true });
       }
       return;
     }

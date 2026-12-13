@@ -14,6 +14,7 @@ def run(root,recordings,sid):
         except (BlockingIOError,OSError):raise Deferred('another_transcription_running')
         ensure_awake(force=True)
         source=Path(row['source']);before=engine.digest(source);course=source.parent.parent
+        if before!=row['source_sha256']:raise RuntimeError('source_changed')
         if row['status']=='transcribed' and row.get('source_sha256')==before:return {'status':'already_transcribed'}
         settings=load(course/'词表/配置.json',{'language':None,'prompt_file':'Initial_Prompt.txt'})
         prompt_path=course/'词表'/settings.get('prompt_file','Initial_Prompt.txt')

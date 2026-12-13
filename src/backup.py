@@ -10,6 +10,7 @@ from pathlib import Path
 
 from settings import config_path, data_root, load_config
 from platform_compat import safe_chmod
+from data_lifecycle import _clean
 
 
 def _sqlite_ro_uri(path):
@@ -68,6 +69,8 @@ def create(destination, include_files=False, include_recordings=False):
         checks = {}
         for name in ("history.sqlite3", "workbench.sqlite3"):
             source = root / name
+            if source.is_symlink():
+                raise ValueError("backup_symlink_file")
             if source.is_file():
                 checks[name] = database_check(source)
                 if checks[name] != "ok":
@@ -75,9 +78,14 @@ def create(destination, include_files=False, include_recordings=False):
                 snapshot_database(source, staging / name)
         config = config_path()
         if config.is_file():
-            shutil.copy2(config, staging / "config.json")
+            (staging / "config.json").write_text(
+                json.dumps(_clean(json.loads(config.read_text(encoding="utf-8"))),
+                           ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            safe_chmod(staging / "config.json", 0o600)
         for name in ("STATUS.txt", "LAST_COMPLETED_RUN.json", "SOURCE_GENERATION.json"):
             source = root / name
+            if source.is_symlink():
+                raise ValueError("backup_symlink_file")
             if source.is_file():
                 shutil.copy2(source, staging / name)
         copied = []
@@ -85,9 +93,13 @@ def create(destination, include_files=False, include_recordings=False):
             for name in ("raw", "courses", "assistant_shared", "classroom_packets", "school_mail"):
                 source = root / name
                 if source.is_dir():
+                    if source.is_symlink() or any(p.is_symlink() for p in source.rglob("*")):
+                        raise ValueError("backup_symlink_file")
                     shutil.copytree(source, staging / name, symlinks=False)
                     copied.append(name)
         if include_recordings and recordings.is_dir():
+            if any(p.is_symlink() for p in recordings.rglob("*")):
+                raise ValueError("backup_symlink_file")
             shutil.copytree(recordings, staging / "recordings", symlinks=False)
             copied.append("recordings")
         manifest = {"created_at": dt.datetime.now(dt.timezone.utc).isoformat(),

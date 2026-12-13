@@ -2,6 +2,7 @@
  * Studio Frost (浅色) & Midnight Obsidian (深色) · 严守零内联样式 CSP */
 
 :root {
+  color-scheme: light;
   --ck-shell-bg: #F3F3F1;
   --ck-sidebar-bg: rgba(250, 250, 249, 0.90);
   --ck-canvas-bg: #FFFFFF;
@@ -54,6 +55,7 @@
 }
 
 html[data-theme="dark"] {
+  color-scheme: dark;
   --ck-shell-bg: #0B0B0D;
   --ck-sidebar-bg: rgba(20, 20, 22, 0.92);
   --ck-canvas-bg: #121214;
@@ -496,7 +498,8 @@ html[data-theme="dark"] .brand-logo {
   border: 1px solid var(--ck-line);
   background: var(--ck-subtle-bg);
 }
-.search-box input { width: 100%; border: none; background: transparent; outline: none; font-size: 13.5px; }
+.search-box input { width: 100%; min-width: 0; border: none; background: transparent; font-size: 13.5px; }
+#file-only-avail[hidden] { display: inline-block !important; }
 
 .toolbar-wrap { display: flex; flex-direction: column; gap: 10px; }
 .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -1099,6 +1102,12 @@ html[data-theme="dark"] .stat-tile.is-primary strong { color: #93C5FD; }
 .ai-section h4 { margin: 0; font-size: 12px; font-weight: 700; color: var(--ck-muted); }
 .ai-section ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 13.5px; line-height: 1.55; }
 .ai-quote { display: block; font-size: 11.5px; color: var(--ck-muted); margin-top: 2px; }
+.ai-pdfs { font-size: 13px; overflow-wrap: anywhere; }
+.ai-pdfs summary { cursor: pointer; }
+.ai-pdf-list { max-height: 210px; overflow: auto; }
+.ai-pdf-list label { display: flex; align-items: flex-start; gap: 8px; padding: 6px 0; }
+.ai-pdf-list small { display: block; }
+.ai-source-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* ==================== Banners & Empty ==================== */
 .notice-banner, .undo-bar {
@@ -1325,15 +1334,17 @@ dialog::backdrop { background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(4px
 .sync-message-bar { font-size: 12.5px; color: var(--ck-primary); font-weight: 600; padding-top: 4px; border-top: 1px solid var(--ck-line); }
 
 dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow: hidden; }
+.cmdk-box { display: flex; flex-direction: column; max-height: calc(100vh - 42px); }
 .cmdk-search-row {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 10px;
   padding: 13px 16px;
   border-bottom: 1px solid var(--ck-line);
 }
-.cmdk-search-row input { flex: 1; border: none; background: transparent; outline: none; font-size: 14.5px; }
-.cmdk-list { max-height: 380px; overflow-y: auto; padding: 8px; }
+.cmdk-search-row input { flex: 1; min-width: 0; border: none; background: transparent; font-size: 14.5px; }
+.cmdk-list { min-height: 0; max-height: 380px; overflow-y: auto; padding: 8px; }
 .cmdk-group-title { padding: 6px 10px 3px; font-size: 11px; font-weight: 700; color: var(--ck-faint); }
 .cmdk-item {
   width: 100%;
@@ -1355,6 +1366,7 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
 .cmdk-empty { padding: 24px; text-align: center; color: var(--ck-muted); }
 .cmdk-foot {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 14px;
   padding: 8px 16px;
@@ -1709,7 +1721,7 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   .main-nav .nav-pill { margin-left: 0; }
   .sidebar-group { display: none; }
   .files-layout { grid-template-columns: 1fr; }
-  .folder-pane { display: none; }
+  .folder-pane { max-height: 240px; }
   .folder-grid, .course-folder-grid { grid-template-columns: 1fr; }
   .summary-strip { grid-template-columns: 1fr; }
   .archive-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1740,7 +1752,7 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   padding: 12px 14px;
   border-radius: 12px;
   background: var(--ck-surface-2, rgba(255, 255, 255, 0.03));
-  border: 1px solid var(--ck-border);
+  border: 1px solid var(--ck-line);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1760,9 +1772,9 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   height: 30px;
   padding: 0 10px;
   border-radius: 8px;
-  border: 1px solid var(--ck-border);
-  background: var(--ck-surface);
-  color: var(--ck-text);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-card-bg);
+  color: var(--ck-ink);
   font-size: 12.5px;
   max-width: 210px;
 }
@@ -1787,14 +1799,14 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
 .tt-week-label {
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--ck-text);
+  color: var(--ck-ink);
   min-width: 148px;
   text-align: center;
 }
 .tt-board {
-  border: 1px solid var(--ck-border);
+  border: 1px solid var(--ck-line);
   border-radius: 14px;
-  background: var(--ck-surface);
+  background: var(--ck-card-bg);
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
@@ -1808,7 +1820,7 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   display: grid;
   min-width: 0;
   grid-template-columns: 44px repeat(7, minmax(0, 1fr));
-  border-bottom: 1px solid var(--ck-border);
+  border-bottom: 1px solid var(--ck-line);
   background: var(--ck-surface-2, rgba(255, 255, 255, 0.02));
 }
 .tt-head-cell {
@@ -1816,7 +1828,7 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   text-align: center;
   font-size: 12.5px;
   color: var(--ck-muted);
-  border-left: 1px solid var(--ck-border);
+  border-left: 1px solid var(--ck-line);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1824,7 +1836,7 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
 .tt-head-cell:first-child { border-left: none; }
 .tt-head-cell strong {
   font-size: 13px;
-  color: var(--ck-text);
+  color: var(--ck-ink);
 }
 .tt-head-cell.is-today {
   background: color-mix(in srgb, var(--ck-primary) 10%, transparent);
@@ -1842,13 +1854,13 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   display: grid;
   min-width: 0;
   grid-template-columns: 44px repeat(7, minmax(0, 1fr));
-  border-bottom: 1px solid var(--ck-border);
+  border-bottom: 1px solid var(--ck-line);
   background: var(--ck-surface-2, rgba(15, 23, 42, 0.025));
 }
 .tt-allday-cell {
   min-width: 0;
   padding: 5px 4px;
-  border-left: 1px solid var(--border, var(--ck-border));
+  border-left: 1px solid var(--border, var(--ck-line));
   color: var(--ck-muted);
   font-size: 11px;
 }
@@ -1861,8 +1873,8 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   padding: 4px 6px;
   border: 1px solid color-mix(in srgb, var(--tone-color, var(--ck-primary)) 20%, transparent);
   border-radius: 6px;
-  background: color-mix(in srgb, var(--tone-color, var(--ck-primary)) 10%, var(--ck-surface));
-  color: var(--ck-text);
+  background: color-mix(in srgb, var(--tone-color, var(--ck-primary)) 10%, var(--ck-card-bg));
+  color: var(--ck-ink);
   font-size: 11px;
   line-height: 1.3;
   text-align: left;
@@ -1874,7 +1886,7 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
 }
 .tt-allday-chip + .tt-allday-chip { margin-top: 3px; }
 .tt-allday-chip:hover {
-  background: color-mix(in srgb, var(--tone-color, var(--ck-primary)) 18%, var(--ck-surface));
+  background: color-mix(in srgb, var(--tone-color, var(--ck-primary)) 18%, var(--ck-card-bg));
   border-color: var(--tone-color, var(--ck-primary));
 }
 .tt-axis {
@@ -1896,7 +1908,7 @@ dialog.cmdk-dialog { padding: 0; width: min(580px, calc(100vw - 24px)); overflow
   position: relative;
   min-width: 0;
   height: 728px;
-  border-left: 1px solid var(--border, var(--ck-border));
+  border-left: 1px solid var(--border, var(--ck-line));
   background-image: repeating-linear-gradient(
     to bottom,
     transparent 0,
@@ -1918,8 +1930,8 @@ html[data-theme="dark"] .tt-day-col {
   border-radius: 9px;
   padding: 6px 8px;
   border: 1px solid color-mix(in srgb, var(--tone-color, var(--ck-primary)) 40%, transparent);
-  background: color-mix(in srgb, var(--tone-color, var(--ck-primary)) 15%, var(--ck-surface));
-  color: var(--ck-text);
+  background: color-mix(in srgb, var(--tone-color, var(--ck-primary)) 15%, var(--ck-card-bg));
+  color: var(--ck-ink);
   text-align: left;
   cursor: pointer;
   overflow: hidden;
@@ -1957,7 +1969,7 @@ html[data-theme="dark"] .tt-day-col {
   gap: 12px;
   padding: 14px 16px;
   border-radius: 12px;
-  border: 1px dashed var(--ck-border);
+  border: 1px dashed var(--ck-line);
   color: var(--ck-muted);
   font-size: 13px;
 }

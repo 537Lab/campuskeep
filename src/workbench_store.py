@@ -1,5 +1,5 @@
 """Local task state independent of immutable Canvas snapshots. No model calls."""
-import contextlib, datetime as dt, hashlib, json, sqlite3, time, uuid, math
+import contextlib, copy, datetime as dt, hashlib, json, sqlite3, time, uuid, math
 from pathlib import Path
 from settings import timezone, canvas_url
 from assignment_provenance import at_read as assignment_provenance_at_read
@@ -35,11 +35,12 @@ def source_index(path):
     p = Path(path)
     sig = None
     try:
-        st = p.stat()
-        sig = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+        st = p.lstat()
+        sig = (str(p.absolute()), st.st_dev, st.st_ino, st.st_mode, st.st_nlink,
+               st.st_mtime_ns, st.st_ctime_ns, st.st_size, p.parent.is_symlink())
         cached = _SOURCE_INDEX_CACHE.get(sig)
         if cached is not None:
-            return cached[0], cached[1]
+            return copy.deepcopy(cached)
     except OSError:
         sig = None
     data=read_object(path);invalid=not isinstance(data.get('items'),list)
@@ -70,7 +71,7 @@ def source_index(path):
     if sig is not None and not invalid:
         if len(_SOURCE_INDEX_CACHE) > 8:
             _SOURCE_INDEX_CACHE.clear()
-        _SOURCE_INDEX_CACHE[sig] = (result, status)
+        _SOURCE_INDEX_CACHE[sig] = copy.deepcopy((result, status))
     return result, status
 def short_course(code):
     import re

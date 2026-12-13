@@ -40,7 +40,7 @@ def task_view(task, category, current, source_resolved, source_obligation):
     redo = sub.get('needs_resubmission') is True
     received = sub.get('received') is True or state == 'submitted'
     verify = not manual and (state in ('unknown', 'external') or
-                             not current and (state not in ('submitted', 'graded', 'excused') or redo))
+                             not current and not source_resolved)
     personal_remaining = status not in ('done', 'archived') and bool(
         manual or state == 'no_online' or task.get('personal_due') is not None or
         status in ('doing', 'waiting') or task.get('personal_progress_explicit'))
@@ -120,7 +120,8 @@ def project(task, clock, state=None):
     active_intent = manual or status in ('doing', 'waiting') or active_target is not None
     history_date = due if due is not None else lock if source_proven else None
     old = history_date is not None and clock - history_date > HISTORY_SECONDS
-    source_obligation = bool(not manual and current and (sub.get('state') == 'unsubmitted' or needs_redo))
+    source_obligation = bool(not manual and current and not submitted and
+                             (sub.get('state') == 'unsubmitted' or sub.get('missing') is True or needs_redo))
     history = old and not active_intent and sub.get('missing') is not True and not needs_redo and not source_obligation
     reasons = []
     next_action = '查看作业要求，安排下一步'

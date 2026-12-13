@@ -358,7 +358,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard Thread.isMainThread else {
             DispatchQueue.main.async { self.show(destination) }; return
         }
-        let allowed = ["overview", "course", "tasks", "news", "changes", "classroom", "health", "files", "settings"]
+        let allowed = ["overview", "due", "course", "tasks", "news", "changes", "classroom", "health", "files", "settings", "timetable"]
         route = allowed.contains(destination.components(separatedBy: "?")[0]) ? destination : "overview"
         // An inflight navigation may already carry an earlier fragment. Retain
         // the latest cold destination until the existing data-ready transition.
@@ -710,9 +710,9 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func webViewWebContentProcessDidTerminate(_ webView:WKWebView) {
         // The document may have navigated since the last native menu action.
         if let fragment=webView.url?.fragment {route=fragment}
-        guard !windowClosed else { return }
         connectionGeneration += 1; finishConnection()
         hasLoadedPage=false;navigationFinished=false;activeNavigation=nil
+        guard !windowClosed else { return }
         contentProcessRecoveryInFlight=true
         scheduleContentProcessRecovery()
     }

@@ -67,6 +67,10 @@ def build(output_dir: Path):
     subprocess.run(cmd, check=True)
 
     bundle_dir = dist_dir / 'CampusKeep'
+    if not (bundle_dir / 'CampusKeep.exe').is_file():
+        raise RuntimeError('update_missing_windows_exe')
+    if not (bundle_dir / '_internal').is_dir():
+        raise RuntimeError('update_incomplete_windows_bundle')
     zip_path = output_dir / 'CampusKeep-Windows-x64.zip'
     with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(bundle_dir.rglob('*')):

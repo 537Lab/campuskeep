@@ -7,6 +7,7 @@
 """
 import argparse
 import ctypes
+import hashlib
 import http.server
 import json
 import os
@@ -117,6 +118,11 @@ def find_edge_executable():
     return shutil.which('msedge')
 
 
+class _NoProbeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _probe_existing_instance(private: Path):
     """检查是否已有正在运行的本机 CampusKeep 实例，若有则返回可直达的回环 URL。"""
     rt_path = private / 'logs' / 'runtime.json'
@@ -127,9 +133,18 @@ def _probe_existing_instance(private: Path):
         port = int(info.get('port') or 0)
         if not (1 <= port <= 65535):
             return None
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f'http://127.0.0.1:{port}/api/ping', timeout=1.2) as resp:
-            if resp.status == 200:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoProbeRedirect())
+        identity_url = f'http://127.0.0.1:{port}/api/identity'
+        with opener.open(identity_url, timeout=1.2) as resp:
+            if resp.status != 200 or resp.geturl() != identity_url:
+                return None
+            identity = json.load(resp)
+            root_identity = hashlib.sha256(str((private / 'data').resolve()).encode()).hexdigest()
+            config_identity = hashlib.sha256(str((private / 'config.json').resolve()).encode()).hexdigest()
+            if (identity.get('application') == 'CampusKeep' and identity.get('protocol') == 1
+                    and identity.get('root_identity') == root_identity
+                    and identity.get('config_identity') == config_identity
+                    and identity.get('no_background') is True):
                 return f'http://127.0.0.1:{port}/#due'
     except Exception:
         return None
@@ -178,6 +193,13 @@ def ensure_workspace(base_dir: Path, demo: bool = False):
         except Exception:
             pass
     os.environ['CAMPUSKEEP_CONFIG'] = str(cfg_path)
+    from settings import load_config
+    config = load_config()
+    # DesktopSync binds config.json to data's parent; do not silently open a
+    # second, empty database when an existing config points elsewhere.
+    if Path(config['data_root']).resolve() != data.resolve():
+        raise ValueError('data_root must be <base-dir>/data; select the matching workspace with --base-dir')
+    recordings = Path(config['recordings_root'])
     if demo and not (data / 'history.sqlite3').is_file():
         from tools.build_demo import seed
         seed(data)
@@ -517,6 +539,9 @@ def main(argv=None):
 
         # 直接绑定 ('127.0.0.1', 0) 让内核原子分配可用端口，彻底消除先探测再释放重绑定的竞态
         server = http.server.ThreadingHTTPServer(('127.0.0.1', args.port or 0), ActivityTrackingHandler)
+        # server_close must drain accepted saves before the writer lease is
+        # released or the windowed process exits.
+        server.daemon_threads = False
         port = server.server_port
         server.wb = wb
         server.no_background = True

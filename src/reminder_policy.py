@@ -20,6 +20,7 @@ REASONS = {
     'date_unknown': 'Canvas 日期适用性未核实；预览不启用日期权威 / Canvas date applicability unverified; preview does not activate date authority',
     'inactive': '当前来源未确认可行动 / Source not confirmed actionable',
     'disabled': '此事项已单独停用提醒 / Reminders disabled for this item',
+    'archived': '此事项已归档 / Task archived',
     'no_target': '没有可靠个人目标或提醒时间 / No reliable personal target or reminder time',
     'policy_unknown': '策略未能安全读取 / Policy unavailable',
 }
@@ -85,6 +86,7 @@ def preview(rows, policy, *, now):
                     reasons.append('source_unknown')
                 if row.get('eligible') is not True or row.get('actionable') is not True: reasons.append('inactive')
             if row.get('native_enabled') is not True: reasons.append('disabled')
+            if row.get('status') == 'archived': reasons.append('archived')
             if not finite(row.get('due_epoch')) and not (finite(row.get('snooze_until')) and row['snooze_until'] > now):
                 reasons.append('no_target')
         output.append({'key': str(row.get('key', ''))[:200], 'title': str(row.get('title', ''))[:250],

@@ -1,4 +1,5 @@
 """Offline RC5.5 scheduler, immutable source history and reminder lifecycle."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sys
@@ -441,8 +442,11 @@ class Automation(unittest.TestCase):
         self.clock.advance(10)
         statements = []
         original = self.wb.store.db
+        @contextmanager
         def observed_db():
-            connection = original(); connection.set_trace_callback(statements.append); return connection
+            with original() as connection:
+                connection.set_trace_callback(statements.append)
+                yield connection
         with patch.object(self.wb.store, 'db', observed_db):
             self.reconcile(lifecycle)
         after = self.wb.store.setting('rc55_reminders:beta')

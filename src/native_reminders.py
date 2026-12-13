@@ -12,7 +12,7 @@ from settings import URL_SCHEME
 
 
 def local_detail_url(key): return URL_SCHEME + '://tasks?key=' + str(key)
-def same_due(a, b): return a is None and b is None or a is not None and b is not None and abs(a - b) < 60
+same_due = export.same_due
 
 
 class Bridge:

@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -39,12 +40,25 @@ DEFAULT_UPDATE_POLICY = "auto_check"
 
 
 def parse_semver(value):
-    """解析语义化版本号为三元组整数，例如 'v6.7.0' -> (6, 7, 0)。"""
+    """返回 SemVer 优先级键，保留预发布顺序，忽略构建元数据。"""
     text = str(value or "").strip()
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    match = re.fullmatch(
+        r"[vV]?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+        r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+        r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", text)
     if not match:
-        return (0, 0, 0)
-    return tuple(int(part) for part in match.groups())
+        raise ValueError("update_invalid_version")
+    prerelease = match.group(4)
+    identifiers = []
+    for part in prerelease.split(".") if prerelease else ():
+        if part.isdigit():
+            if len(part) > 1 and part.startswith("0"):
+                raise ValueError("update_invalid_version")
+            identifiers.append((0, int(part)))
+        else:
+            identifiers.append((1, part))
+    return tuple(int(part) for part in match.groups()[:3]) + (
+        0 if prerelease else 1, tuple(identifiers))
 
 
 def is_newer_version(latest, current):
@@ -188,7 +202,7 @@ def validate_staged_macos_app(stage_dir, expected_version, run_codesign=None):
         app / "Contents" / "Resources" / "service" / "workbench_server.py",
     ]
     for req in required:
-        if not req.exists():
+        if not req.is_file():
             raise RuntimeError(f"update_incomplete_bundle:{req.name}")
     build_info = json.loads((app / "Contents" / "Resources" / "BuildInfo.json").read_text(encoding="utf-8"))
     staged_ver = str(build_info.get("version") or "").strip()
@@ -347,6 +361,7 @@ fi
 if ! /usr/bin/ditto "$STAGED" "$NEW_STAGE"; then
   write_log "staged application copy failed"
   rm -rf "$NEW_STAGE"
+  /usr/bin/open -n "$TARGET" >/dev/null 2>&1 || true
   exit 1
 fi
 /usr/bin/xattr -dr com.apple.quarantine "$NEW_STAGE" 2>/dev/null || true
@@ -354,6 +369,7 @@ fi
 if ! mv "$TARGET" "$BACKUP"; then
   write_log "could not move current application to backup"
   rm -rf "$NEW_STAGE"
+  /usr/bin/open -n "$TARGET" >/dev/null 2>&1 || true
   exit 1
 fi
 if mv "$NEW_STAGE" "$TARGET"; then
@@ -802,8 +818,11 @@ class AppUpdater:
                 with copener.open(creq, timeout=15) as cresp:
                     sums = parse_sha256sums(cresp.read().decode("utf-8", errors="replace"))
                 expected_sha = sums.get(asset_wanted)
-            except Exception:
-                expected_sha = None
+                if not expected_sha:
+                    raise RuntimeError("update_checksum_missing")
+            except urllib.error.HTTPError as err:
+                if err.code != 404:
+                    raise
         return {
             "latest_version": latest_ver,
             "release_url": final_url,
@@ -848,15 +867,14 @@ class AppUpdater:
                 checksum_url = url
         expected_sha = None
         if checksum_url and asset_wanted:
-            try:
-                _validate_download_url(checksum_url)
-                creq = urllib.request.Request(checksum_url, headers={"User-Agent": f"CampusKeep/{settings.VERSION}"})
-                copener = urllib.request.build_opener(safe_proxy_handler(checksum_url))
-                with copener.open(creq, timeout=15) as cresp:
-                    sums = parse_sha256sums(cresp.read().decode("utf-8", errors="replace"))
-                expected_sha = sums.get(asset_wanted)
-            except Exception:
-                expected_sha = None
+            _validate_download_url(checksum_url)
+            creq = urllib.request.Request(checksum_url, headers={"User-Agent": f"CampusKeep/{settings.VERSION}"})
+            copener = urllib.request.build_opener(safe_proxy_handler(checksum_url))
+            with copener.open(creq, timeout=15) as cresp:
+                sums = parse_sha256sums(cresp.read().decode("utf-8", errors="replace"))
+            expected_sha = sums.get(asset_wanted)
+            if not expected_sha:
+                raise RuntimeError("update_checksum_missing")
         return {
             "latest_version": latest_ver,
             "release_url": release_url,
@@ -949,10 +967,12 @@ class AppUpdater:
             return self.apply_staged()
 
         def worker():
-            stage_root = self.private_dir / "tmp" / f"update-stage-{target_ver}-{int(time.time())}"
-            zip_path = stage_root / (expected_asset_name() or "update.zip")
+            stage_root = None
             try:
-                stage_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                stage_parent = self.private_dir / "tmp"
+                stage_parent.mkdir(parents=True, exist_ok=True)
+                stage_root = Path(tempfile.mkdtemp(prefix="update-stage-", dir=stage_parent))
+                zip_path = stage_root / (expected_asset_name() or "update.zip")
                 digest = hashlib.sha256()
                 with self.allow_network_ctx():
                     from platform_compat import safe_proxy_handler
@@ -982,6 +1002,9 @@ class AppUpdater:
                                 )
                                 self._update(progress_bytes=downloaded, total_bytes=total, progress_percent=pct, message=msg)
 
+                if any(size > 0 and downloaded != size
+                       for size in (total, int(st.get("total_bytes") or 0))):
+                    raise RuntimeError("update_download_size_mismatch")
                 self._update(status="verifying", progress_percent=100, message="正在校验安装包完整性与签名…")
                 actual_sha = digest.hexdigest().lower()
                 if expected_sha and actual_sha != expected_sha.lower():
@@ -1026,7 +1049,11 @@ class AppUpdater:
                 if auto_apply:
                     self.apply_staged()
             except Exception as err:
-                shutil.rmtree(stage_root, ignore_errors=True)
+                # 已就绪安装包在助手启动失败后仍可重试；只清理未完成的下载。
+                with self._lock:
+                    staged_ready = self._staged and self._staged["cleanup_dir"] == str(stage_root)
+                if stage_root is not None and not staged_ready:
+                    shutil.rmtree(stage_root, ignore_errors=True)
                 self._update(
                     status="failed",
                     message=str(err) or "update_download_failed",

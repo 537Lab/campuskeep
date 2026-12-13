@@ -163,7 +163,7 @@ class DesktopSync:
         with self.guard:
             if self.thread and self.thread.is_alive():
                 raise ValueError('sync_already_running')
-            state = {**self.state(), 'automatic_stop': None, 'retryable': False, 'failure_code': None, 'status': 'running', 'mode': mode, 'started_at': now(),
+            state = {**self.state(), 'automatic_stop': None, 'retryable': False, 'failure_code': None, 'status': 'running', 'operation': 'sync', 'mode': mode, 'started_at': now(),
                      'last_success_at': self.state().get('last_success_at'),
                      'selected_courses': list(courses), 'requests': 0,
                      'pagination_complete': False,
@@ -251,7 +251,7 @@ class DesktopSync:
                             raise ValueError('source_observation_superseded')
                     for batch in batches:
                         groups = batch.get('assignment_groups')
-                        if isinstance(groups, list) and groups:
+                        if isinstance(groups, list):
                             scope = 'course_' + str(batch['course']['id'])
                             store.ingest(scope, 'assignment_groups', groups, run_id, complete=True, observed_at=now(), commit=False)
                     if provenance is not None:
@@ -384,31 +384,32 @@ class DesktopSync:
                     try:
                         batch['assignment_groups'] = client.list(f'/api/v1/courses/{cid}/assignment_groups?per_page=50')
                     except Exception:
-                        batch['assignment_groups'] = []
+                        batch['assignment_groups'] = None
                     result['status'] = 'collected'
                     batches.append(batch)
                 except Exception as error:
-                    transient = str(error) == 'canvas_network_failed' or (
+                    transient = str(error) in ('canvas_network_failed', 'canvas_timeout') or (
                         str(error) == 'canvas_read_failed' and not getattr(client, 'terminal', True)
                         and 500 <= getattr(client, 'last_http_status', 0) < 600)
                     result.update(status='failed', retryable=transient, failure_code=str(error) if transient else None,
                                   message=self.failure(error) + ' 上次数据和个人进度已保留。')
                     publish(result['code'] + ' · ' + result['message'])
-                    recoverable = ('canvas_permission_failed', 'canvas_read_failed', 'canvas_network_failed',
+                    recoverable = ('canvas_permission_failed', 'canvas_read_failed', 'canvas_network_failed', 'canvas_timeout',
                                    'pagination_limit', 'course_not_in_discovery')
                     if getattr(client, 'terminal', True) or str(error) not in recoverable:
                         raise
             client.progress = None
             # 顺带拉取已选课程的 Canvas 官方日历事件（如上课/实验/考试安排），合计仅 1 次只读请求，失败不影响主流程
-            calendar_events = []
+            calendar_events = None
             if batches:
                 try:
                     ctx_qs = '&'.join('context_codes[]=course_' + str(b['course']['id']) for b in batches)
                     cal_raw = client.list(f'/api/v1/calendar_events?type=event&all_events=1&{ctx_qs}&per_page=100')
                     if isinstance(cal_raw, list):
                         calendar_events = [ev for ev in cal_raw if isinstance(ev, dict) and ev.get('id') is not None]
+                        calendar_observed_at = client.last_pages[-1]['observed_at']
                 except Exception:
-                    calendar_events = []
+                    calendar_events = None
             publish('正在确认账户并保存已完整读取的课程…')
             post = client.get('/api/v1/users/self/profile')['data']
             if type(post) is not dict or post.get('id') != profile['id']:
@@ -437,12 +438,14 @@ class DesktopSync:
                                   message='这门课程暂时未能保存，上次数据和个人进度已保留。')
                 publish(result['code'] + ' · ' + result['message'])
             # 落盘 Canvas 官方日历事件（如有），供课表页展示
-            if calendar_events:
+            if calendar_events is not None:
                 try:
                     with self.wb.lock:
                         cal_store = Store(self.wb.root)
                         try:
-                            cal_store.ingest('account', 'calendar_events', calendar_events, run_id, complete=True, observed_at=now(), commit=True)
+                            cal_store.ingest('account', 'calendar_events', calendar_events, run_id, complete=True,
+                                            observed_at=calendar_observed_at, commit=True,
+                                            complete_contexts={'course_' + str(b['course']['id']) for b in batches})
                         finally:
                             cal_store.db.close()
                 except Exception:
@@ -468,7 +471,7 @@ class DesktopSync:
             if len(success) == len(courses):
                 state.update(last_success_at=finished, last_live_success_at=finished)
         except Exception as error:
-            state['retryable'] = str(error) == 'canvas_network_failed' or (
+            state['retryable'] = str(error) in ('canvas_network_failed', 'canvas_timeout') or (
                 str(error) == 'canvas_read_failed' and not getattr(client, 'terminal', True)
                 and 500 <= getattr(client, 'last_http_status', 0) < 600)
             state['failure_code'] = str(error) if state['retryable'] else None

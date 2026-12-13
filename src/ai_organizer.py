@@ -24,7 +24,7 @@ from content_organizer import source_text, simulate
 from study_briefs import NoRedirect, parse_model_json
 from ai_oauth import OAUTH_PROVIDERS, OAuthManager
 
-PROMPT_VERSION = 'beta59-pdf-evidence-2'
+PROMPT_VERSION = 'beta59-pdf-evidence-3'
 SCOPE_KEY = 'rc531_ai_scopes'
 SETTINGS_KEY = 'rc53_ai_settings'
 CACHE_KEY = 'rc53_ai_cache'
@@ -165,7 +165,8 @@ def source(root, key):
 
 def cache_id(item, config):
     bound = {k: item[k] for k in ('key', 'kind', 'source_hash')}
-    bound.update({k: config.get(k) for k in ('provider', 'base_url', 'model', 'enable_summary', 'enable_translate')})
+    bound.update({k: config.get(k) for k in ('provider', 'base_url', 'model', 'enable_summary', 'enable_translate',
+                                          'reasoning_effort', 'service_tier')})
     bound['prompt_version'] = PROMPT_VERSION
     return hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
 
@@ -627,7 +628,7 @@ class Organizer:
             source_title=item['source_title'], canvas_body=item['source']['body'],
             documents=item['documents'], selection=item['selection'],
             character_count=sum(len(e['text']) for e in item['evidence']),
-            cached=self.cached(item['key'], config, item['selection']))}
+            cached=self.cached(item['key'], config, item['selection'], item=item))}
 
     def clear(self, body):
         if set(body) != {'action', 'key'}:
@@ -657,13 +658,14 @@ class Organizer:
                 self.wb.store.set_setting(CACHE_KEY, cache)
         return {'ok': True}
 
-    def cached(self, key, config=None, pdfs=None):
+    def cached(self, key, config=None, pdfs=None, *, item=None):
         config = config or self.snapshot()
         try:
-            if pdfs is None:
-                with self.wb.lock:
-                    pdfs = self.wb.store.setting(SCOPE_KEY, {}).get(key, [])
-            item = self.prepare(key, pdfs)
+            if item is None:
+                if pdfs is None:
+                    with self.wb.lock:
+                        pdfs = self.wb.store.setting(SCOPE_KEY, {}).get(key, [])
+                item = self.prepare(key, pdfs)
             with self.wb.lock:
                 value = self.wb.store.setting(CACHE_KEY, {}).get(cache_id(item, config))
             if value:
@@ -696,9 +698,10 @@ class Organizer:
                 raise ValueError('ai_preview_expired')
             if preview['identity'] != identity:
                 raise ValueError('ai_preview_changed')
-            cached = self.cached(item['key'], config, item['selection'])
+            cached = self.cached(item['key'], config, item['selection'], item=item)
             if cached['status'] in ('ready', 'failed') and not body.get('retry'):
-                return {'ok': cached['status'] == 'ready', 'ai_summary': cached, 'ai_settings': config, 'cache_hit': True}
+                return {'ok': cached['status'] == 'ready' and not cached.get('refresh_error'),
+                        'ai_summary': cached, 'ai_settings': config, 'cache_hit': True}
             result = {k: item[k] for k in ('source_hash', 'source_title', 'source_url', 'source_observed_at')}
             result.update(key=item['key'], selection=item['selection'],
                           documents=[{k:v for k,v in d.items() if k != 'pages'} for d in item['documents']],
@@ -751,16 +754,11 @@ class Organizer:
                             payload['reasoning_effort'] = effort
                         if config.get('service_tier') == 'fast':
                             payload['service_tier'] = 'priority'
-                        try:
-                            raw = request_json(config, '/chat/completions', self.secret(config), payload)
-                        except ValueError as req_err:
-                            if str(req_err) == 'ai_invalid_request' and ('reasoning_effort' in payload or 'service_tier' in payload):
-                                payload.pop('reasoning_effort', None)
-                                payload.pop('service_tier', None)
-                                raw = request_json(config, '/chat/completions', self.secret(config), payload)
-                            else:
-                                raise
+                        raw = request_json(config, '/chat/completions', self.secret(config), payload)
                         organized = validate(parse_completion(raw), item)
+                for field in SECTIONS[item['kind']]:
+                    if not config['enable_translate' if field == 'translation' else 'enable_summary']:
+                        organized[field] = []
                 result.update(status='ready', result=organized)
                 if 'edited_text' in cached:
                     result['edited_text'] = cached['edited_text']
@@ -800,6 +798,9 @@ class Organizer:
             try:
                 kinds = ('announcements',) if scope == 'announcements' else ('announcements', 'assignments')
                 keys = []
+                cached_failures = 0
+                with self.wb.lock:
+                    selected_pdfs = self.wb.store.setting(SCOPE_KEY, {})
                 with closing(sqlite3.connect('file:' + str(Path(self.wb.root) / 'history.sqlite3') + '?mode=ro', uri=True)) as db:
                     placeholders = ','.join('?' for _ in kinds)
                     rows = db.execute(
@@ -808,23 +809,33 @@ class Organizer:
                     ).fetchall()
                 for sc, kd, oid in rows:
                     key = f'{sc}/{kd}/{oid}'
-                    if self.cached(key, config).get('status') in ('idle', 'stale'):
+                    # Batch consent covers course text only. Never replay a prior PDF selection.
+                    if selected_pdfs.get(key):
+                        continue
+                    cached = self.cached(key, config)
+                    if cached.get('status') == 'failed' or cached.get('refresh_error'):
+                        cached_failures += 1
+                    elif cached.get('status') in ('idle', 'stale'):
                         keys.append(key)
                     if len(keys) >= limit:
                         break
                 if not keys:
                     with self.batch_lock:
-                        self.batch_state = {'status': 'success', 'done': 0, 'total': 0, 'succeeded': 0, 'failed': 0, 'message': '所有近期通知均已有最新 AI 总结。'}
+                        self.batch_state = {'status': 'failed' if cached_failures else 'success',
+                            'done': 0, 'total': 0, 'succeeded': 0, 'failed': cached_failures,
+                            'message': (f'有 {cached_failures} 条总结失败，请在单条详情中重试。' if cached_failures else
+                                        '没有待批量处理的正文。含已选 PDF 的项目请单独确认。')}
                     return
                 with self.batch_lock:
                     self.batch_state.update(total=len(keys), message=f'正在批量总结（0/{len(keys)}）…')
                 succeeded = 0
-                failed = 0
+                failed = cached_failures
                 for idx, key in enumerate(keys, 1):
                     try:
-                        prev = self.preview({'action': 'ai_preview', 'key': key, 'pdfs': []})
+                        pdfs = []
+                        prev = self.preview({'action': 'ai_preview', 'key': key, 'pdfs': pdfs})
                         pid = prev['ai_preview']['id']
-                        res = self.summarize({'action': 'ai_summarize', 'key': key, 'consent': True, 'retry': False, 'pdfs': [], 'preview_id': pid})
+                        res = self.summarize({'action': 'ai_summarize', 'key': key, 'consent': True, 'retry': False, 'pdfs': pdfs, 'preview_id': pid})
                         if res.get('ok'):
                             succeeded += 1
                         else:
@@ -849,25 +860,23 @@ class Organizer:
         config = self.snapshot()
         view['ai_settings'] = dict(config, batch=self.batch_snapshot(), oauth=self.oauth.status())
         saved = self.wb.store.setting(CACHE_KEY, {})
-        # /api/state 热路径直接基于已落盘缓存投影，绝不重复实例化 Catalog 与 pypdf 拆解 PDF（预览/生成时仍完整核验）
-        latest_by_key = {}
+        saved_keys = set()
         for value in saved.values():
             if not isinstance(value, dict):
                 continue
             k = value.get('key')
             if not k or value.get('status') not in ('ready', 'failed'):
                 continue
-            prev = latest_by_key.get(k)
-            if prev is None or (value.get('status') == 'ready' and prev.get('status') != 'ready') or (
-                value.get('status') == prev.get('status') and str(value.get('at') or '') > str(prev.get('at') or '')
-            ):
-                latest_by_key[k] = value
+            saved_keys.add(k)
+        projected = {}
         for family in ('tasks', 'activities', 'announcements', 'news', 'news_timeline'):
             for row in view.get(family, []):
                 key = row.get('source_key') or row.get('key')
                 supported = bool(re.fullmatch(r'course_[1-9][0-9]*/(?:assignments|announcements)/[1-9][0-9]*', str(key)))
-                if not supported or key not in latest_by_key:
+                if not supported or key not in saved_keys:
                     row['ai_summary'] = {'status': 'idle' if config['enabled'] and supported else 'disabled'}
                     continue
-                row['ai_summary'] = latest_by_key[key]
+                if key not in projected:
+                    projected[key] = self.cached(key, config)
+                row['ai_summary'] = projected[key]
         return view

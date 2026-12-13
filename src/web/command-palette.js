@@ -119,7 +119,7 @@
 
     // 2. 课件（优先匹配本地已就绪的 PDF / 讲义，直接回车秒开）
     const seenFiles = new Set();
-    let fileCount = 0;
+    const fileHits = [];
     for (const f of (state.local_files?.entries || [])) {
       if (!f.key || seenFiles.has(f.key)) continue;
       seenFiles.add(f.key);
@@ -129,7 +129,7 @@
       if (!match(hay)) continue;
       const avail = f.status === 'AVAILABLE';
       const isDoc = /\.(pdf|pptx?|docx?|md|txt|ipynb)$/i.test(name);
-      hits.push({
+      fileHits.push({
         id: 'file:' + f.key,
         group: '课件',
         title: name,
@@ -138,8 +138,9 @@
         score: (avail ? 70 : 40) + (isDoc ? 12 : 0),
         run: () => window.CK.openFile(f.key),
       });
-      if (++fileCount >= 14) break;
     }
+    fileHits.sort((a, b) => b.score - a.score);
+    hits.push(...fileHits.slice(0, 14));
 
     // 3. 作业（待交排在已提交前面，提交状态 100% 准确）
     const taskHits = [];
@@ -166,7 +167,7 @@
     let newsCount = 0;
     for (const n of (state.activities || state.news || [])) {
       const code = cleanCode(n.course || '');
-      const hay = `${n.title || ''} ${code} ${String(n.text || '').slice(0, 300)}`.toLowerCase();
+      const hay = `${n.title || ''} ${code} ${String(n.text || '')}`.toLowerCase();
       if (!match(hay)) continue;
       hits.push({
         id: 'news:' + n.key,
@@ -196,8 +197,9 @@
     currentItems = collectCommands(inputEl?.value || '');
     if (activeIndex >= currentItems.length) activeIndex = Math.max(0, currentItems.length - 1);
 
+    inputEl.removeAttribute('aria-activedescendant');
     if (!currentItems.length) {
-      listEl.innerHTML = '<div class="cmdk-empty">没有匹配结果</div>';
+      listEl.innerHTML = '<div class="cmdk-empty" role="status">没有匹配结果</div>';
       return;
     }
 
@@ -208,7 +210,7 @@
         lastGroup = item.group;
         html += `<div class="cmdk-group-title">${esc(lastGroup)}</div>`;
       }
-      html += `<button type="button" class="cmdk-item${idx === activeIndex ? ' active' : ''}" data-cmdk-idx="${idx}" role="option" aria-selected="${idx === activeIndex}">
+      html += `<button type="button" class="cmdk-item${idx === activeIndex ? ' active' : ''}" id="cmdk-option-${idx}" data-cmdk-idx="${idx}" role="option" aria-selected="${idx === activeIndex}">
         <span class="cmdk-item-main">
           <strong>${esc(item.title)}</strong>
           ${item.meta ? `<small>${esc(item.meta)}</small>` : ''}
@@ -217,6 +219,7 @@
       </button>`;
     });
     listEl.innerHTML = html;
+    inputEl.setAttribute('aria-activedescendant', 'cmdk-option-' + activeIndex);
   }
 
   function closePalette() {
@@ -239,10 +242,10 @@
       <div class="cmdk-box">
         <div class="cmdk-search-row">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          <input id="cmdk-input" type="search" placeholder="直达课件 PDF、作业、公告或课程…" autocomplete="off" spellcheck="false">
-          <kbd class="cmdk-esc">ESC</kbd>
+          <input id="cmdk-input" type="search" placeholder="直达课件 PDF、作业、公告或课程…" autocomplete="off" spellcheck="false" role="combobox" aria-label="搜索课件、作业、公告或课程" aria-autocomplete="list" aria-controls="cmdk-list" aria-expanded="true">
+          <button type="button" class="modal-close-btn" data-cmdk-close aria-label="关闭搜索" title="关闭搜索（Esc）">×</button>
         </div>
-        <div id="cmdk-list" class="cmdk-list" role="listbox"></div>
+        <div id="cmdk-list" class="cmdk-list" role="listbox" aria-label="搜索结果"></div>
         <div class="cmdk-foot">
           <span>↑↓ 选择</span>
           <span>Enter 打开</span>
@@ -267,6 +270,10 @@
       openPalette();
       return;
     }
+    if (e.target.closest('[data-cmdk-close]')) {
+      closePalette();
+      return;
+    }
     const itemBtn = e.target.closest('[data-cmdk-idx]');
     if (itemBtn) {
       executeIndex(Number(itemBtn.dataset.cmdkIdx));
@@ -279,6 +286,7 @@
   });
 
   document.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     const dialog = document.getElementById('cmdk-dialog');
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -292,6 +300,7 @@
       closePalette();
       return;
     }
+    if (e.target !== dialog.querySelector('#cmdk-input')) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (currentItems.length) {

@@ -4,6 +4,7 @@ import json
 import re
 import time
 from announcement_time import temporal
+from student_state import epoch
 
 
 def library_entries(entries):
@@ -42,6 +43,7 @@ def library_entries(entries):
 
 def signature(row):
     fields={k:row.get(k) for k in ('title','text','change_ids','date_after')}
+    if row.get('event_ids'):fields['event_ids']=sorted(set(row['event_ids']))
     return hashlib.sha256(json.dumps(fields,sort_keys=True).encode()).hexdigest()
 
 
@@ -77,7 +79,6 @@ def priority(row, correction=None, now=None, timezone=None):
     timing=temporal(row,now,timezone)
     changed=any(label in labels for label in ('截止日期变化','作业要求修改','开放时间变化'))
     recent=timing['publication_age_days'] is not None and 0 <= timing['publication_age_days'] <= 14
-    from student_state import epoch
     change_at=epoch(row.get('changed_at'))
     fresh_change=changed and change_at is not None and 0 <= now-change_at <= 14*86400
     # A topic word supplies a category, not an enduring obligation. Explicit
@@ -109,6 +110,9 @@ def project(wb,view):
     for row in list(view.get('announcements',[]))+[r for r in view.get('news_timeline',[]) if r.get('kind')=='announcements']:
         key=row.get('key')
         if key: by_key[key]={**by_key.get(key,{}),**row}
+    for row in by_key.values():
+        if 'source_published_at' in row:
+            row['published_at']=row['source_published_at']
     taskmap={t['key']:t for t in view.get('tasks',[])}
     for change in view.get('recent_changes',[]):
         key=change['key']
@@ -125,12 +129,13 @@ def project(wb,view):
         row.setdefault('source_changes',[]).append(dict(change))
         row['change_labels']=list(dict.fromkeys(row.get('change_labels',[])+change['labels']))
         if change.get('event') != 'new':
-            row['changed_at']=max(row.get('changed_at') or '',change['at'])
+            if epoch(row.get('changed_at')) is None or (epoch(change['at']) is not None and epoch(change['at'])>epoch(row['changed_at'])):
+                row['changed_at']=change['at']
         row['read']=row.get('read') is True and change.get('read') is True
     reads=wb.store.setting('rc52_activity_reads',{})
     corrections=wb.store.setting('rc52_activity_priorities',{})
     for key,row in by_key.items():
-        row['source_changes']=sorted(row.get('source_changes',[]),key=lambda c:c.get('at') or '',reverse=True)
+        row['source_changes']=sorted(row.get('source_changes',[]),key=lambda c:(epoch(c.get('at')) is not None,epoch(c.get('at')) or 0),reverse=True)
         due_change=next((c for c in row['source_changes'] if 'due_at' in c.get('changed_fields',[])),None)
         row['date_before']=due_change.get('date_before') if due_change else None
         row['date_after']=due_change.get('date_after') if due_change else None
@@ -143,7 +148,6 @@ def project(wb,view):
         row['urgent']=False
         # Only an actual assignment deadline can establish time-based urgency.
         if row.get('kind')=='assignment_change' and row['priority']['important']:
-            from student_state import epoch
             due=epoch(row.get('date_after'))
             task=taskmap.get(key,{})
             row['urgent']=bool(due and task.get('deadline_authoritative') is True
@@ -151,7 +155,7 @@ def project(wb,view):
                                and (task.get('canvas_status') or {}).get('current') is True
                                and due==epoch(task.get('source_due_at'))
                                and 0<=due-time.time()<=3*86400)
-    view['activities']=sorted(by_key.values(),key=lambda r:r.get('activity_time') or '',reverse=True)
+    view['activities']=sorted(by_key.values(),key=lambda r:(epoch(r.get('activity_time')) is not None,epoch(r.get('activity_time')) or 0),reverse=True)
     recent=wb.store.setting('rc52_recent_files',{})
     favorites=wb.store.setting('rc52_favorite_files',[])
     catalog=view.get('local_files',{})

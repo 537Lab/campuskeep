@@ -35,6 +35,10 @@ def unsafe_secret(value):
 def directory(path):
     # Freeze the server-selected path; never accept filenames from HTTP payloads.
     path = Path(path).absolute()
+    if sys.platform=='win32':
+        path=verify_safe_tree_windows(path)
+        yield path.parent, path.name
+        return
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
         for part in path.parent.parts[1:]:
@@ -53,6 +57,16 @@ def checked(info):
 
 
 def read_at(fd, name, missing=False):
+    if sys.platform=='win32':
+        path=verify_safe_tree_windows(fd/name)
+        try:raw=path.read_bytes()
+        except FileNotFoundError:
+            if missing:return {}, 'missing'
+            raise ValueError('integration_unavailable') from None
+        if len(raw)>MAX_BYTES:raise ValueError('integration_unavailable')
+        value=json.loads(raw)
+        if not isinstance(value,dict) or unsafe_secret(value):raise ValueError('integration_legacy_secret_requires_manual_migration')
+        return value, hashlib.sha256(raw).hexdigest()
     try: handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except FileNotFoundError:
         if missing: return {}, 'missing'
@@ -64,6 +78,26 @@ def read_at(fd, name, missing=False):
         if not isinstance(value,dict) or unsafe_secret(value): raise ValueError('integration_legacy_secret_requires_manual_migration')
         return value, hashlib.sha256(raw).hexdigest()
     finally: os.close(handle)
+
+
+@contextlib.contextmanager
+def lease(fd, name):
+    if sys.platform=='win32':
+        path=verify_safe_tree_windows(fd/(name+'.settings.lock'))
+        with path.open('a+b') as stream:
+            if not stream.tell():stream.write(b'\x00');stream.flush()
+            try:lock_file(stream, exclusive=True, nonblocking=True)
+            except BlockingIOError:raise ValueError('integration_busy') from None
+            try:yield
+            finally:unlock_file(stream)
+        return
+    lock=os.open(name+'.settings.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600,dir_fd=fd)
+    try:
+        checked(os.fstat(lock))
+        try:lock_file(lock, exclusive=True, nonblocking=True)
+        except BlockingIOError:raise ValueError('integration_busy') from None
+        yield
+    finally:os.close(lock)
 
 
 def ai_values(config):
@@ -134,39 +168,44 @@ class Settings:
             for k,low,high in [('max_items_per_day',1,1000),('max_calls_per_day',1,1000),('max_total_tokens_per_day',1000,10000000),('max_output_tokens_per_call',100,14000)]:
                 if type(values[k]) is not int or not low<=values[k]<=high:raise ValueError('integration_invalid')
         path=self.config if kind=='canvas' else self.translation
-        with LOCK, directory(path) as (fd,name):
-            lock=os.open(name+'.settings.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600,dir_fd=fd)
-            try:
-                checked(os.fstat(lock))
-                try:lock_file(lock, exclusive=True, nonblocking=True)
-                except BlockingIOError:raise ValueError('integration_busy') from None
-                current,revision=read_at(fd,name,kind=='openai')
-                if revision!=payload['revision']:raise ValueError('integration_conflict')
-                updated=copy.deepcopy(current)
-                if kind=='canvas':updated.update(values)
-                else:
-                    _,other=ai_values(current)
-                    if other and (values['enabled'] or values['enabled']!=bool(current.get('enabled'))):raise ValueError('integration_other_active_provider_requires_manual_review')
-                    providers=updated.setdefault('providers',[])
-                    provider=next((p for p in providers if p.get('id')==AI_ID),None)
-                    if provider is None:provider={'id':AI_ID};providers.append(provider)
-                    provider.update(values);provider.update(base_url=AI_BASE,keychain_service=AI_SERVICE)
-                    updated['enabled']=values['enabled']
-                raw=(json.dumps(updated,sort_keys=True,ensure_ascii=False)+'\n').encode()
-                if len(raw)>MAX_BYTES:raise ValueError('integration_invalid')
-                temporary='.'+name+'.'+uuid.uuid4().hex
+        with LOCK, directory(path) as (fd,name), lease(fd,name):
+            current,revision=read_at(fd,name,kind=='openai')
+            if revision!=payload['revision']:raise ValueError('integration_conflict')
+            updated=copy.deepcopy(current)
+            if kind=='canvas':updated.update(values)
+            else:
+                _,other=ai_values(current)
+                if other and (values['enabled'] or values['enabled']!=bool(current.get('enabled'))):raise ValueError('integration_other_active_provider_requires_manual_review')
+                providers=updated.setdefault('providers',[])
+                provider=next((p for p in providers if p.get('id')==AI_ID),None)
+                if provider is None:provider={'id':AI_ID};providers.append(provider)
+                provider.update(values);provider.update(base_url=AI_BASE,keychain_service=AI_SERVICE)
+                updated['enabled']=values['enabled']
+            raw=(json.dumps(updated,sort_keys=True,ensure_ascii=False)+'\n').encode()
+            if len(raw)>MAX_BYTES:raise ValueError('integration_invalid')
+            if sys.platform=='win32':
+                from platform_compat import atomic_replace_with_retry
+                temporary=fd/('.'+name+'.'+uuid.uuid4().hex)
                 try:
-                    out=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
-                    with os.fdopen(out,'wb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
+                    with temporary.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
                     if read_at(fd,name,kind=='openai')[1]!=revision:raise ValueError('integration_conflict')
-                    os.replace(temporary,name,src_dir_fd=fd,dst_dir_fd=fd)
-                    # Replacement is the commit point; directory flush cannot imply rollback.
-                    try:os.fsync(fd);durability='FLUSHED'
-                    except OSError:durability='UNKNOWN'
+                    atomic_replace_with_retry(temporary,fd/name)
                 finally:
-                    try:os.unlink(temporary,dir_fd=fd)
+                    try:temporary.unlink()
                     except FileNotFoundError:pass
-            finally:os.close(lock)
+                return {'saved':True,'scope':'configuration_only','durability':'UNKNOWN','settings':self.snapshot()}
+            temporary='.'+name+'.'+uuid.uuid4().hex
+            try:
+                out=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+                with os.fdopen(out,'wb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
+                if read_at(fd,name,kind=='openai')[1]!=revision:raise ValueError('integration_conflict')
+                os.replace(temporary,name,src_dir_fd=fd,dst_dir_fd=fd)
+                # Replacement is the commit point; directory flush cannot imply rollback.
+                try:os.fsync(fd);durability='FLUSHED'
+                except OSError:durability='UNKNOWN'
+            finally:
+                try:os.unlink(temporary,dir_fd=fd)
+                except FileNotFoundError:pass
         return {'saved':True,'scope':'configuration_only','durability':durability,'settings':self.snapshot()}
 
     def credential(self,payload):
@@ -181,28 +220,23 @@ class Settings:
         if not isinstance(payload['revision'],str):raise ValueError('credential_invalid')
         # Same lease as config save. It coordinates cooperating GUI writers only;
         # external CLI edits and Canvas instance migration require their own boundary.
-        with LOCK, directory(path) as (fd,name):
-            lock=os.open(name+'.settings.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600,dir_fd=fd)
-            try:
-                checked(os.fstat(lock))
-                try:lock_file(lock, exclusive=True, nonblocking=True)
-                except BlockingIOError:raise ValueError('integration_busy') from None
-                record,revision=read_at(fd,name,kind=='openai')
-                if payload['revision']!=revision:raise ValueError('integration_conflict')
-                if kind=='openai':ai_values(record)
-                else:
-                    from urllib.parse import urlsplit
-                    origin=record.get('canvas_url');parsed=urlsplit(origin) if isinstance(origin,str) else None
-                    if not parsed or parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ('','/') or parsed.query or parsed.fragment:
-                        raise ValueError('credential_configuration_unavailable')
-                from keychain_setup import inspect_credential, save
-                from settings import canvas_token_service
-                service=canvas_token_service() if kind=='canvas' else AI_SERVICE
-                if operation=='metadata':
-                    try:status=inspect_credential(service).get('status','unavailable')
-                    except Exception:status='unavailable'
-                    return {'status':status if status in ('present','missing','unavailable') else 'unavailable','connection_status':'UNVERIFIED'}
-                try:save(secret,service)
-                except Exception:raise ValueError('credential_save_failed') from None
-                return {'status':'saved','scope':'keychain_only','connection_status':'UNVERIFIED'}
-            finally:os.close(lock)
+        with LOCK, directory(path) as (fd,name), lease(fd,name):
+            record,revision=read_at(fd,name,kind=='openai')
+            if payload['revision']!=revision:raise ValueError('integration_conflict')
+            if kind=='openai':ai_values(record)
+            else:
+                from urllib.parse import urlsplit
+                origin=record.get('canvas_url');parsed=urlsplit(origin) if isinstance(origin,str) else None
+                if not parsed or parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ('','/') or parsed.query or parsed.fragment:
+                    raise ValueError('credential_configuration_unavailable')
+            from keychain_setup import inspect_credential, save, forget_canvas
+            from settings import canvas_token_service
+            service=canvas_token_service() if kind=='canvas' else AI_SERVICE
+            if operation=='metadata':
+                try:status=inspect_credential(service).get('status','unavailable')
+                except Exception:status='unavailable'
+                return {'status':status if status in ('present','missing','unavailable') else 'unavailable','connection_status':'UNVERIFIED'}
+            try:save(secret,service)
+            except Exception:raise ValueError('credential_save_failed') from None
+            if kind=='canvas':forget_canvas(service)
+            return {'status':'saved','scope':'keychain_only','connection_status':'UNVERIFIED'}

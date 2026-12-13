@@ -198,7 +198,8 @@ def native_date_permitted(task, root=None):
         record=observations(root,canvas_url()).get(task.get('key'),{})
         observed=epoch(record.get('observed_at'))
         due=epoch(record.get('raw',{}).get('due_at'))
-        return bool(record.get('verified') and not record.get('refresh_incomplete') and observed is not None and -300<=time.time()-observed<=21600
+        return bool(record.get('verified') and record.get('state') not in ('missing','deleted')
+                    and not record.get('refresh_incomplete') and observed is not None and -300<=time.time()-observed<=21600
                     and task.get('deadline_authoritative') is True and due is not None
                     and due==task.get('due_epoch'))
     from source_runtime import read_object, completed_generation

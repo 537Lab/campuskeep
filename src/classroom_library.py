@@ -31,7 +31,8 @@ class Library:
             for source in sorted(raw.iterdir()):
                 if source.suffix.lower() not in AUDIO or not source.is_file():continue
                 legacy_sid=hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:20]
-                stamp=(str(source.resolve()),source.stat().st_size,source.stat().st_mtime_ns)
+                info=source.stat()
+                stamp=(str(source.resolve()),info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
                 if stamp not in self.hash_cache:self.hash_cache[stamp]=sha(source)
                 original_hash=self.hash_cache[stamp]
                 sid=hashlib.sha256((course.name+':'+original_hash).encode()).hexdigest()[:20]
@@ -42,13 +43,17 @@ class Library:
                 expected=course/'02_转写'/(source.stem+'_'+original_hash[:8])
                 candidates=list((course/'02_转写').glob('*_'+original_hash[:8]))
                 outputs=([expected] if expected.exists() else [])+[p for p in candidates if p!=expected and load(p/'完成.json').get('source_sha256')==original_hash]
-                output=next((p for p in outputs if (p/'完成.json').exists()),outputs[0] if outputs else None)
-                done=load(output/'完成.json') if output else {}
+                output=None;done={};complete=False
+                for candidate in outputs:
+                    manifest=load(candidate/'完成.json')
+                    valid=bool(manifest.get('source_sha256')==original_hash and manifest.get('srt_files')
+                               and all((candidate/name).is_file() and (candidate/Path(name).with_suffix('.json')).is_file()
+                                       for name in manifest['srt_files']))
+                    if output is None or valid:output,done,complete=candidate,manifest,valid
+                    if valid:break
                 run=output/Path(done['srt_files'][0]).parent if done.get('srt_files') else (sorted(output.glob('run_*'))[-1] if output and list(output.glob('run_*')) else None)
                 progress=load(run/'进度.json') if run else {}
                 transcript_name=Path(done['srt_files'][0]).with_suffix('.json').name if done.get('srt_files') else source.stem+'.json'
-                merged=run/transcript_name if run else None
-                complete=bool(done and merged and merged.exists())
                 paused=bool(output and (output/'暂停.json').exists() and not complete)
                 if self.store.setting('lecture_alias:'+legacy_sid)!=sid:self.store.set_setting('lecture_alias:'+legacy_sid,sid)
                 row={'id':sid,'legacy_id':legacy_sid,'transcript_name':transcript_name,'course':course.name,'title':source.stem,'source':str(source),'source_size':source.stat().st_size,

@@ -91,19 +91,28 @@ def _unescape_ics(text):
     )
 
 
-def _parse_ics_dt(raw_val):
-    """解析 ICS DTSTART/DTEND 为本机时区 datetime（支持 UTC Z、本地浮点和简单日期）。"""
+def _parse_ics_dt(raw_val, tzid=None):
+    """解析 UTC、IANA 时区或本地浮点时间；无效日期返回 None。"""
     val = str(raw_val or "").strip()
-    if not val:
+    if not re.fullmatch(r"\d{8}T\d{6}Z?", val):
         return None
-    local_tz = dt.datetime.now().astimezone().tzinfo
-    if re.fullmatch(r"\d{8}T\d{6}Z", val):
-        parsed = dt.datetime.strptime(val, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
-        return parsed.astimezone(local_tz)
-    if re.fullmatch(r"\d{8}T\d{6}", val):
-        parsed = dt.datetime.strptime(val, "%Y%m%dT%H%M%S")
-        return parsed.replace(tzinfo=local_tz)
-    return None
+    source_tz = None
+    if tzid is not None:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        if val.endswith("Z"):
+            raise ValueError("timetable_ics_invalid")
+        try:
+            source_tz = ZoneInfo(tzid)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("timetable_ics_invalid") from None
+    elif val.endswith("Z"):
+        source_tz = dt.timezone.utc
+    try:
+        parsed = dt.datetime.strptime(val[:15], "%Y%m%dT%H%M%S")
+        return parsed.replace(tzinfo=source_tz).astimezone()
+    except (ValueError, OverflowError):
+        return None
 
 
 def _match_course_scope(text, courses):
@@ -134,31 +143,54 @@ def parse_ics_timetable(ics_text, courses=None):
     lines = _unfold_ics_lines(ics_text)
     events = []
     cur = None
+    nested_depth = 0
     for line in lines:
         up = line.upper()
-        if up == "BEGIN:VEVENT":
-            cur = {}
+        if up.startswith("BEGIN:"):
+            if up == "BEGIN:VEVENT" and cur is None:
+                cur = {}
+                nested_depth = 0
+            elif cur is not None:
+                nested_depth += 1
             continue
-        if up == "END:VEVENT":
+        if up.startswith("END:"):
             if cur is not None:
-                events.append(cur)
-            cur = None
+                if nested_depth:
+                    nested_depth -= 1
+                elif up == "END:VEVENT":
+                    events.append(cur)
+                    cur = None
             continue
-        if cur is None or ":" not in line:
+        if cur is None or nested_depth or ":" not in line:
             continue
         left, val = line.split(":", 1)
-        prop = left.split(";", 1)[0].strip().upper()
+        parts = left.split(";")
+        prop = parts[0].strip().upper()
         if prop in ("SUMMARY", "LOCATION", "DESCRIPTION", "DTSTART", "DTEND", "RRULE"):
             cur[prop] = val.strip()
+            if prop in ("DTSTART", "DTEND"):
+                cur[prop + "_TZID"] = None
+                for param in parts[1:]:
+                    key, sep, value = param.partition("=")
+                    if sep and key.upper() == "TZID":
+                        cur[prop + "_TZID"] = value.strip('"')
 
     dedup = {}
     for ev in events:
-        start_dt = _parse_ics_dt(ev.get("DTSTART"))
-        end_dt = _parse_ics_dt(ev.get("DTEND"))
+        start_dt = _parse_ics_dt(ev.get("DTSTART"), ev.get("DTSTART_TZID"))
         if not start_dt:
             continue
-        if not end_dt or end_dt <= start_dt:
-            end_dt = start_dt + dt.timedelta(minutes=50)
+        if "DTEND" in ev:
+            end_dt = _parse_ics_dt(ev["DTEND"], ev.get("DTEND_TZID"))
+            if not end_dt or end_dt <= start_dt:
+                continue
+        else:
+            try:
+                end_dt = start_dt + dt.timedelta(minutes=50)
+            except OverflowError:
+                continue
+        if end_dt.date() != start_dt.date():
+            continue
         start_str = start_dt.strftime("%H:%M")
         end_str = end_dt.strftime("%H:%M")
         if end_str <= start_str:
@@ -174,10 +206,13 @@ def parse_ics_timetable(ics_text, courses=None):
         rrule = str(ev.get("RRULE") or "").upper()
         m_byday = re.search(r"BYDAY=([A-Z,]+)", rrule)
         if m_byday:
+            raw_start = ev["DTSTART"]
+            source_date = dt.date(int(raw_start[:4]), int(raw_start[4:6]), int(raw_start[6:8]))
+            day_shift = (start_dt.date() - source_date).days
             for tok in m_byday.group(1).split(","):
                 code = tok[-2:]
                 if code in BYDAY_MAP:
-                    weekdays.append(BYDAY_MAP[code])
+                    weekdays.append((BYDAY_MAP[code] - 1 + day_shift) % 7 + 1)
         if not weekdays:
             weekdays = [start_dt.isoweekday()]
 

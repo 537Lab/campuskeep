@@ -92,7 +92,7 @@ def personal_state(root):
     if not isinstance(priorities, dict) or any(not isinstance(k, str) or not isinstance(v, dict) for k, v in states.items()):
         raise ValueError('local_state_invalid')
     for state in states.values():
-        if 'status' in state and state['status'] not in ('todo', 'doing', 'done'): raise ValueError('local_state_invalid')
+        if 'status' in state and state['status'] not in ('todo', 'doing', 'waiting', 'done', 'archived'): raise ValueError('local_state_invalid')
         if 'native_enabled' in state and type(state['native_enabled']) is not bool: raise ValueError('local_state_invalid')
         if 'native_completed' in state and type(state['native_completed']) is not bool: raise ValueError('local_state_invalid')
         if 'native_id' in state and (not isinstance(state['native_id'], str) or not state['native_id']): raise ValueError('local_state_invalid')

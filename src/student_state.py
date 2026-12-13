@@ -55,13 +55,21 @@ def observations(root, origin):
         with closing(sqlite3.connect('file:'+str(Path(root)/'history.sqlite3')+'?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
             rows = db.execute("select scope,id,body,hash,last_seen,state from objects where kind='assignments'").fetchall()
+            has_desktop_evidence = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rc2_source_evidence'").fetchone() is not None
             proofs = {}
             for scope, oid, body, digest, seen, state in rows:
-                raw = json.loads(body)
-                record = {'raw':raw, 'observed_at':seen, 'verified':False, 'reason':'requester_evidence_unavailable', 'state':state}
+                record = {'raw':{}, 'observed_at':seen, 'verified':False, 'reason':'requester_evidence_unavailable', 'state':state}
                 records[scope+'/assignments/'+oid] = record
+                try:
+                    raw = json.loads(body)
+                    if not isinstance(raw, dict):
+                        raise ValueError('invalid_assignment_object')
+                except (ValueError, TypeError):
+                    record['reason']='unreadable_assignment_object'; continue
+                record['raw'] = raw
                 if hashlib.sha256(body.encode()).hexdigest() != digest:
                     record['reason']='source_version_mismatch'; continue
+                if not has_desktop_evidence: continue
                 binding = db.execute('select run,snapshot_hash,raw_index from assignment_bindings where scope=? and kind=? and id=? and object_hash=? order by rowid desc limit 1', (scope,'assignments',oid,digest)).fetchone()
                 if not binding: continue
                 run, snapshot, index = binding
@@ -72,7 +80,11 @@ def observations(root, origin):
                     evidence = db.execute('select body from rc2_source_evidence where run=? and scope=?',(run,scope)).fetchone()
                     observation = db.execute('select t.observed_at,o.snapshot_hash,c.complete from observation_times t join observations o using(run,scope,kind) join observation_coverage c using(run,scope,kind) where t.run=? and t.scope=? and t.kind=?',(run,scope,'assignments')).fetchone()
                     if not evidence or not observation or observation[1]!=snapshot or observation[2]!=1: continue
-                    evidence=json.loads(evidence[0]); contract=evidence.get('assignment_contract',{})
+                    try:
+                        evidence=json.loads(evidence[0])
+                    except (ValueError, TypeError):
+                        record['reason']='unreadable_requester_evidence'; continue
+                    contract=evidence.get('assignment_contract',{})
                     principal=evidence.get('authenticated_profile_id')
                     if not (contract.get('version')=='rc52' and contract.get('submission_included') is True
                             and contract.get('override_assignment_dates') is True and contract.get('principal_stable') is True
@@ -91,9 +103,12 @@ def observations(root, origin):
                     at=epoch(observation[0]); pre=epoch(profiles[0].get('observed_at')); post=epoch(profiles[-1].get('observed_at'))
                     if at is None or pre is None or post is None or not pre<=at<=post: continue
                     path=Path(root)/'raw'/scope/'assignments'/(snapshot+'.json')
-                    snapshot_bytes=path.read_bytes()
+                    try:
+                        snapshot_bytes=path.read_bytes()
+                        payload=json.loads(snapshot_bytes)
+                    except (OSError, ValueError):
+                        record['reason']='unreadable_assignment_snapshot'; continue
                     if hashlib.sha256(snapshot_bytes).hexdigest()!=snapshot: continue
-                    payload=json.loads(snapshot_bytes)
                     if not isinstance(payload,list): continue
                     proof.update(valid=True, payload=payload, principal=principal, observed_at=observation[0], run=run)
                 proof=proofs[identity]
@@ -181,6 +196,7 @@ def classify(task, clock):
 def project_tasks(root, tasks, states, origin, clock=None):
     clock=time.time() if clock is None else clock
     records=observations(root,origin)
+    sort_dates={}
 
     for task in tasks:
         state=states.get(task['key'],{})
@@ -227,4 +243,12 @@ def project_tasks(root, tasks, states, origin, clock=None):
         task['inbox_group']=task['task_view']['legacy_group']
         task['task_lane']={'needs':'schedule','doing':'schedule','complete':'done','history':'archived'}[task['inbox_group']]
         task['bucket']=task['inbox_group']
-    return sorted(tasks,key=lambda t:({'needs':0,'doing':1,'complete':2,'history':3}[t['inbox_group']],t.get('due_epoch') if t.get('due_epoch') is not None else float('inf'),t['key']))
+        sort_due=epoch(task.get('personal_due')) if task.get('status') not in ('done','archived') else None
+        if sort_due is None:
+            if task.get('kind')!='canvas':
+                sort_due=epoch(task.get('due_epoch'))
+            elif task.get('deadline_actionable') and not task['personal_work_remaining']:
+                sort_due=task['source_due']
+        sort_dates[task['key']]=sort_due if sort_due is not None else float('inf')
+    return sorted(tasks,key=lambda t:({'needs':0,'doing':1,'complete':2,'history':3}[t['inbox_group']],
+        sort_dates[t['key']],t['key']))

@@ -929,9 +929,9 @@ def configure(wb):
     pipeline_guard = threading.Lock()
     _PIPELINE_DONE_STATES = ('success', 'partial')
     pipeline_seen = {
-        'desktop': desktop.state().get('finished_at') if desktop.state().get('status') in _PIPELINE_DONE_STATES else None,
-        'files': files.state().get('finished_at') if files.state().get('status') in _PIPELINE_DONE_STATES else None,
-        'download': download.state().get('finished_at') if download.state().get('status') in _PIPELINE_DONE_STATES else None,
+        'desktop': desktop.state().get('finished_at'),
+        'files': files.state().get('finished_at'),
+        'download': download.state().get('finished_at'),
     }
 
     def auto_download_enabled():
@@ -943,22 +943,40 @@ def configure(wb):
     def trigger_cloud_if_enabled():
         cfg = cloud_config()
         if cfg.get('type') in ('folder', 'rclone') and cfg.get('auto_upload', True) is True:
-            try:
-                start_cloud_sync({'consent': True})
-            except ValueError:
-                pass
+            return start_cloud_sync({'consent': True})
 
-    def advance_sync_pipeline():
+    def advance_sync_pipeline(request=None):
         if DEMO:
             return
         with pipeline_guard:
             ds = desktop.state()
             fs = files.state()
             fd = download.state()
-            if any(x.get('status') == 'running' for x in (ds, fs, fd)) or cloud_runtime.get('status') == 'running':
+            states = {'desktop': ds, 'files': fs, 'download': fd}
+            if any(x.get('status') == 'running' for x in states.values()) or cloud_runtime.get('status') == 'running':
                 return
-            ds_done = ds.get('finished_at') if ds.get('status') in _PIPELINE_DONE_STATES else None
-            if ds_done and ds_done != pipeline_seen['desktop']:
+            # UI 与后台只认领最新完成的一步，后续失败也会使旧的成功回执失效。
+            pending = {key: value['finished_at'] for key, value in states.items()
+                       if value.get('finished_at') and value['finished_at'] != pipeline_seen[key]}
+            if not pending:
+                return
+            stage = max(pending, key=pending.get)
+            state = states[stage]
+            done = state.get('finished_at')
+            if state.get('status') not in _PIPELINE_DONE_STATES or (stage == 'desktop' and ds.get('operation') == 'discover'):
+                pipeline_seen.update(pending)
+                return
+            should_download = stage == 'files' and auto_download_enabled()
+            if request:
+                expected = 'sync_files' if stage == 'desktop' else 'download_course_files' if should_download else 'cloud_sync_run'
+                if request['action'] != expected or request.get('after_stage') != stage or request.get('after_sync') != done:
+                    return
+            if stage == 'desktop':
+                scope_ids = [int(c) for c in (ds.get('course_scope') or []) if str(c).isdigit()]
+                if not scope_ids:
+                    return
+                result = files.start({'consent': True, 'courses': scope_ids})
+                pipeline_seen.update(pending)
                 # 若用户开启了「同步后自动总结新公告/全部」，后台按有界策略触发批量总结
                 try:
                     ai_cfg = wb.ai_organizer.snapshot()
@@ -967,33 +985,16 @@ def configure(wb):
                         wb.ai_organizer.summarize_batch(scope='announcements' if smode == 'auto_announcements' else 'all', consent=True)
                 except Exception:
                     pass
-                scope_ids = [int(c) for c in (ds.get('course_scope') or []) if str(c).isdigit()]
-                if scope_ids:
-                    try:
-                        files.start({'consent': True, 'courses': scope_ids})
-                        pipeline_seen['desktop'] = ds_done
-                        return
-                    except Exception:
-                        return
-                pipeline_seen['desktop'] = ds_done
-            fs_done = fs.get('finished_at') if fs.get('status') in _PIPELINE_DONE_STATES else None
-            if fs_done and fs_done != pipeline_seen['files']:
-                if auto_download_enabled():
-                    try:
-                        res = download.start_batch({'consent': True})
-                        pipeline_seen['files'] = fs_done
-                        if isinstance(res, dict) and res.get('status') == 'available':
-                            trigger_cloud_if_enabled()
-                        return
-                    except Exception:
-                        return
-                pipeline_seen['files'] = fs_done
-                trigger_cloud_if_enabled()
-                return
-            fd_done = fd.get('finished_at') if fd.get('status') in _PIPELINE_DONE_STATES else None
-            if fd_done and fd_done != pipeline_seen['download']:
-                pipeline_seen['download'] = fd_done
-                trigger_cloud_if_enabled()
+                return result
+            if should_download:
+                result = download.start_batch({'consent': True})
+                pipeline_seen.update(pending)
+                if result.get('status') == 'available':
+                    trigger_cloud_if_enabled()
+                return result
+            result = trigger_cloud_if_enabled()
+            pipeline_seen.update(pending)
+            return result
 
     original_pulse = daily.pulse
     def chained_pulse(launch=False):
@@ -1033,16 +1034,26 @@ def configure(wb):
             # 读取已同步的 Canvas 官方日历事件（如有），与本机周课表合并透出
             try:
                 import sqlite3 as _sq
+                from local_files import history_snapshot
                 hist_db = wb.root / 'history.sqlite3'
                 cal_rows = []
+                visible_courses = {c['scope'] for c in view.get('courses', [])}
+                seen_events = set()
                 if hist_db.is_file():
-                    with _sq.connect('file:' + _uri_quote(str(hist_db)) + '?mode=ro', uri=True) as _cdb:
-                        for (raw_body,) in _cdb.execute("select body from objects where kind='calendar_events' order by id limit 400"):
+                    with history_snapshot(wb.root) as _cdb:
+                        for (raw_body,) in _cdb.execute("select body from objects where kind='calendar_events' and state in ('visible','locked') order by id"):
                             obj = json.loads(raw_body)
                             if isinstance(obj, dict):
+                                context = obj.get('context_code') or ''
+                                if context.startswith('course_') and context not in visible_courses:
+                                    continue
+                                identity = (context, str(obj.get('id')))
+                                if identity in seen_events:
+                                    continue
+                                seen_events.add(identity)
                                 cal_rows.append(obj)
                 view['calendar_events'] = cal_rows
-            except Exception:
+            except (OSError, ValueError, _sq.Error):
                 view['calendar_events'] = []
             view['timetable'] = project_timetable(wb, view)
             view['notifications'] = {'enabled': notifier.enabled(), 'recent': notifier.recent_events()}
@@ -1081,6 +1092,13 @@ def configure(wb):
             'storage': storage_snapshot(wb),
         }
     wb.live_status = live_status
+
+    def state_response_fingerprint():
+        # Runtime progress can finish without changing source/index databases.
+        return (wb._overview_fingerprint(),
+                json.dumps(live_status(), sort_keys=True, ensure_ascii=False))
+    wb._state_response_fingerprint = state_response_fingerprint
+
     original_settings = wb.settings_overview
     def settings_overview():
         value = original_settings()
@@ -1103,6 +1121,10 @@ def configure(wb):
                                 'read_changes','semester_archive_preview','semester_archive_export','reveal_archive_export',
                                 'export_calendar_ics','timetable_save','timetable_delete','timetable_import_ics'}:
             raise ValueError('demo_external_capability_disabled')
+        if name in ('sync_files', 'download_course_files', 'cloud_sync_run') and ('after_stage' in body or 'after_sync' in body):
+            if body.get('consent') is not True:
+                raise ValueError('sync_consent_required')
+            return advance_sync_pipeline(body) or {'ok': True, 'status': 'already_started'}
         if name == 'timetable_save':
             from timetable import save_entry
             return save_entry(wb, body)

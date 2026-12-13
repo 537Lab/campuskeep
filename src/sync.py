@@ -113,7 +113,7 @@ class Failure(Exception): pass
 SAFE_FAILURE_REASONS={
     'canvas_keychain_credential_missing_or_locked','invalid_api_response',
     'invalid_json','network_error','network_unavailable_after_retries',
-    'pagination_cross_origin','pagination_loop','pagination_shape_changed',
+    'pagination_cross_origin','pagination_loop','pagination_shape_changed','pagination_link_invalid',
     'run_budget_exceeded_retry_scheduled','https_required','unsafe_redirect',
     'unsafe_metadata_storage','conflicting_source_identity',
 }
@@ -186,12 +186,19 @@ class API:
             self.check_budget()
             if not isinstance(data,(list,dict)) or isinstance(data,dict) and 'errors' in data:
                 raise Failure('invalid_api_response')
+            next_links=[]
+            for link in re.split(r',(?=\s*<)',links):
+                relations=re.findall(r';\s*rel\s*=\s*(?:"([^"]*)"|([^;,\s]+))',link,re.I)
+                if not any('next' in (quoted or token).split() for quoted,token in relations): continue
+                target=re.match(r'\s*<([^<>]+)>\s*;',link)
+                if target is None: raise Failure('pagination_link_invalid')
+                next_links.append(target.group(1))
+            if len(next_links)>1: raise Failure('pagination_link_invalid')
             if not isinstance(data,list):
-                if result: raise Failure('pagination_shape_changed')
+                if len(seen)>1 or next_links: raise Failure('pagination_shape_changed')
                 return data
             result.extend(data)
-            match=re.search(r'<([^>]+)>;\s*rel="next"',links)
-            url=urljoin(url,match.group(1)) if match else None
+            url=urljoin(url,next_links[0]) if next_links else None
         return result
 
 class Store:
@@ -222,7 +229,7 @@ class Store:
     def endpoint(self,scope,kind,status,stamp,commit=True):
         self.db.execute('INSERT INTO endpoints VALUES(?,?,?,?,?) ON CONFLICT(scope,name) DO UPDATE SET status=excluded.status,checked=excluded.checked,last_success=CASE WHEN excluded.status="ok" THEN excluded.checked ELSE endpoints.last_success END',(scope,kind,status,stamp,stamp if status=='ok' else None))
         if commit:self.db.commit()
-    def ingest(self,scope,kind,data,stamp,complete=True,observed_at=None,request_receipt=None,transaction_hook=None,commit=True):
+    def ingest(self,scope,kind,data,stamp,complete=True,observed_at=None,request_receipt=None,transaction_hook=None,commit=True,complete_contexts=None):
         # Optional local metadata must commit or roll back with this observation.
         # The hook receives the active connection and must not commit it.
         # commit=False joins a caller-owned family transaction via a savepoint.
@@ -281,6 +288,9 @@ class Store:
                     self.db.execute('INSERT OR REPLACE INTO assignment_bindings VALUES(?,?,?,?,?,?,?,?,?)',(stamp,scope,kind,oid,h,path.stem,receipt_hash,index,due_state(clean(item))))
             if complete:
                 for oid,body,state in self.db.execute('SELECT id,body,state FROM objects WHERE scope=? AND kind=?',(scope,kind)).fetchall():
+                    # A filtered calendar list only establishes absence in its requested contexts.
+                    if complete_contexts is not None and json.loads(body).get('context_code') not in complete_contexts:
+                        continue
                     if oid not in present and state!='missing':
                         self.db.execute('UPDATE objects SET first_missing=?,state="missing",reason="unknown" WHERE scope=? AND kind=? AND id=?',(observed_at,scope,kind,oid))
                         self.db.execute('INSERT INTO changes VALUES(?,?,?,?,?,?,?)',(stamp,scope,kind,oid,'first_missing_unknown',body,None))
@@ -289,7 +299,7 @@ class Store:
             # with objects and changes.
             self.db.execute('INSERT OR REPLACE INTO observations VALUES(?,?,?,?)',(stamp,scope,kind,path.stem))
             self.db.execute('INSERT OR REPLACE INTO observation_times VALUES(?,?,?,?)',(stamp,scope,kind,observed_at))
-            self.db.execute('INSERT OR REPLACE INTO observation_coverage VALUES(?,?,?,?)',(stamp,scope,kind,int(complete)))
+            self.db.execute('INSERT OR REPLACE INTO observation_coverage VALUES(?,?,?,?)',(stamp,scope,kind,int(complete and complete_contexts is None)))
             if transaction_hook is not None: transaction_hook(self.db)
             if commit:self.db.commit()
             else:self.db.execute('RELEASE store_ingest')
@@ -480,6 +490,7 @@ class Sync:
             self.s.endpoint(scope,'enrollments','ok',self.enrollments_seen)
         else:
             self.s.endpoint(scope,'enrollments','upstream_own_enrollments_failed',now())
+            self.errors.append((scope,'enrollments','upstream_own_enrollments_failed'))
         self.fetch(scope,'staff',prefix+'/users',{'enrollment_type[]':['teacher','ta'],'include[]':['enrollments']})
         self.fetch(scope,'sections',prefix+'/sections')
         self.fetch(scope,'tabs',prefix+'/tabs')
@@ -594,6 +605,12 @@ class Sync:
         return len(courses)
     def scope_work(self,scope,metadata,collect):
         self.check_budget()
+        # Course discovery metadata alone cannot bind account-specific responses.
+        metadata={'source':getattr(self.api,'base',self.cfg.get('canvas_url')),
+                  'principal':self.user_id,'metadata_only':self.metadata_only,'scope':metadata}
+        if scope.startswith('course_'):
+            metadata['enrollments']=(None if self.enrollments is None else
+                [e for e in self.enrollments if str(e.get('course_id'))==scope[7:]])
         reused=self.checkpoint.reuse(scope,metadata) if self.checkpoint else None
         if reused is not None:
             proofs=self.s.db.execute('SELECT path,hash FROM downloads WHERE scope=?',(scope,)).fetchall()
@@ -999,6 +1016,8 @@ def _build_readable_courses(root, mirror):
             finally:
                 conn.close()
             cat = Catalog(root, 'https://canvas.example.invalid')
+            if cat.status != 'READY':
+                raise Failure('local_files_unavailable')
             folders_by_key = {f['key']: f for f in cat.folders}
 
             def _resolve_folder_segments(fkey):
@@ -1018,7 +1037,7 @@ def _build_readable_courses(root, mirror):
                 return segs[:4]
 
             for entry in cat.entries:
-                if entry.get('status') != 'AVAILABLE':
+                if entry.get('status') != 'AVAILABLE' or entry.get('retained'):
                     continue
                 binding = cat.bindings.get(entry['key'])
                 if not binding:
@@ -1039,10 +1058,10 @@ def _build_readable_courses(root, mirror):
                 if not Path(fname).suffix and src_path.suffix:
                     fname += src_path.suffix
                 planned.append((scope, [course_dir, *sub_segs, fname], src_path))
-        except Exception:
-            planned = []
+        except (OSError, sqlite3.Error, ValueError) as error:
+            raise Failure('local_files_unavailable') from error
 
-    if not planned:
+    else:
         # 兜底：无 history.sqlite3 时直接从 root/courses/ 构建简洁可读视图
         courses_dir = root / 'courses'
         if courses_dir.is_dir():
@@ -1058,9 +1077,6 @@ def _build_readable_courses(root, mirror):
                 course_dir = course_labels.get(scope) or _safe_human_segment(scope, max_len=76)
                 fname = _safe_human_segment(p.name, fallback=p.name, max_len=110)
                 planned.append((scope, [course_dir, fname], p))
-
-    if not planned:
-        return 0
 
     # 统计每门课的数据集类图片/npy 数量：若单门课超过 30 份，避免把几千张数据集图淹没讲义目录
     asset_counts = {}
@@ -1100,19 +1116,30 @@ def _build_readable_courses(root, mirror):
         )
         written_paths.add(note_path.resolve())
 
-    # 清理本地暂存中已不再属于最新版本的旧文件，保持我的课程/干净整洁（远端 rclone copy 绝不删文件）
-    for existing in list(readable_root.rglob('*')):
-        if existing.is_file() and existing.resolve() not in written_paths:
-            try:
-                existing.unlink()
-            except OSError:
-                pass
+    # Only retire files written by the previous export. Keep personal additions
+    # and edited copies, including in a folder managed by a desktop sync client.
+    index = root / ('readable-' + digest(os.fsencode(mirror.absolute())) + '.json')
+    previous = json.loads(index.read_text(encoding='utf-8')) if index.exists() else {}
+    current = {}
+    for path in written_paths:
+        st = path.stat()
+        current[path.relative_to(readable_root.resolve()).as_posix()] = [st.st_ino, st.st_size, st.st_mtime_ns]
+    for path in readable_root.rglob('*'):
+        rel = path.relative_to(readable_root).as_posix()
+        if rel in current or rel not in previous or path.is_symlink() or not path.is_file():
+            continue
+        st = path.stat()
+        if previous[rel] == [st.st_ino, st.st_size, st.st_mtime_ns]:
+            archived = mirror / '历史课件' / str(time.time_ns()) / rel
+            archived.parent.mkdir(parents=True, exist_ok=True)
+            path.rename(archived)
+    atomic(index, packed(current))
 
     atomic(
         mirror / '点我先看-怎么用这些课件.txt',
         "欢迎使用 CampusKeep 云盘课件库！\n\n"
         "1. 找课件请直接打开「我的课程」文件夹：\n"
-        "   所有讲义 PDF、PPT、作业说明都已按课程名和章节目录整理好，且只保留最新版本。\n\n"
+        "   讲义按课程名和章节目录整理。云端可能保留旧文件，请以 Canvas 为准。\n\n"
         "2. 怎么让 AI 帮你通读整门课讲义？\n"
         "   - NotebookLM（免费推荐）：打开 notebooklm.google.com -> 新建笔记本 -> 点「Google 云端硬盘」-> 进入本文件夹下的「我的课程」勾选要复习的 PDF。\n"
         "   - ChatGPT / Gemini / Claude：在设置里连接 Google Drive 或 OneDrive 后，直接告诉 AI「请读取我云盘里 CampusKeep / 我的课程 中某某课的讲义」。\n\n"
@@ -1180,7 +1207,13 @@ class FolderAdapter:
                 omitted.append(str(p.relative_to(root))); continue
             q=mirror/relative; q.parent.mkdir(parents=True,exist_ok=True)
             if q.exists() and file_digest(q)==file_digest(p): continue
-            tmp=q.with_name(q.name+'.uploading'); shutil.copyfile(p,tmp); os.replace(tmp,q)
+            with tempfile.NamedTemporaryFile(dir=q.parent, suffix='.uploading', delete=False) as out:
+                tmp=Path(out.name)
+            try:
+                shutil.copyfile(p,tmp)
+                os.replace(tmp,q)
+            finally:
+                tmp.unlink(missing_ok=True)
         atomic(mirror/'UNSUPPORTED_FILES.txt','本地保留、未镜像的文件或转换失败：\n'+'\n'.join(omitted))
         _build_readable_courses(root, mirror)
         if self.cfg.get('flatten_assets'):

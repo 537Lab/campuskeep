@@ -21,7 +21,7 @@ SCHEMA_VERSIONS = {'history': 1, 'workbench': 1}
 CHANNELS = ('beta', 'stable')
 SKIP_DIRS = {'tmp', 'logs', 'code-staging', '__pycache__'}
 ROOT_FILES = {'config.json', 'ui_preferences.json', 'reminder_policy.json', 'translation_config.json'}
-SECRET_KEYS = {'api_key', 'apikey', 'token', 'access_token', 'refresh_token', 'password', 'secret', 'authorization', 'client_secret', 'credentials', 'key'}
+SECRET_KEYS = {'api_key', 'apikey', 'token', 'access_token', 'refresh_token', 'password', 'secret', 'authorization', 'client_secret', 'credential', 'credentials', 'cookie', 'cookies', 'key'}
 
 
 def _json(path, value):
@@ -119,6 +119,7 @@ def _excluded(path):
 
 
 def _files(root):
+    _root(root)
     result = []
     for path in sorted(root.rglob('*')):
         rel = path.relative_to(root)
@@ -133,7 +134,7 @@ def _files(root):
 
 
 def _signature(private):
-    """Include WAL metadata while never copying WAL/SHM bytes."""
+    """Include WAL metadata in source change detection."""
     result = {}
     for folder in (private / 'data', private / 'preferences', private / 'recordings'):
         if folder.exists():
@@ -276,16 +277,20 @@ def backup(source_private, destination, *, allow_running=False):
                     target = stage / relative
                     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                     if _database(source):
-                        # A cleanly closed WAL database may have no sidecars.
-                        # Ordinary read-only SQLite opens can create them (or
-                        # fail trying), violating the source-preserving backup.
-                        # Immutable reads are safe only while we own the writer
-                        # lease and no WAL/journal can contain uncheckpointed data.
-                        closed = lease == 'exclusive_existing_writer_lock' and not any(
-                            Path(str(source)+suffix).exists() for suffix in ('-wal','-shm','-journal'))
-                        with _ro(source, immutable=closed) as read, _write(target) as write:
-                            read.backup(write)
-                            write.execute('PRAGMA journal_mode=DELETE')
+                        # SQLite can create sidecars even for mode=ro. Open a
+                        # private copy, including committed WAL or recovery data;
+                        # the source signature below rejects concurrent changes.
+                        with tempfile.TemporaryDirectory(prefix='.database-', dir=temp) as scratch:
+                            copied = Path(scratch) / source.name
+                            shutil.copyfile(source, copied)
+                            for suffix in ('-wal', '-journal'):
+                                sidecar = Path(str(source) + suffix)
+                                if sidecar.exists():
+                                    _safe_file(sidecar)
+                                    shutil.copyfile(sidecar, Path(str(copied) + suffix))
+                            with _ro(copied) as read, _write(target) as write:
+                                read.backup(write)
+                                write.execute('PRAGMA journal_mode=DELETE')
                         for suffix in ('-wal', '-shm', '-journal'):
                             Path(str(target) + suffix).unlink(missing_ok=True)
                         databases[relative.as_posix()] = _counts(target)
@@ -324,11 +329,18 @@ def _verify_snapshot(snapshot):
         _safe_file(file)
         if file.resolve() != file or file.stat().st_size != row['bytes'] or _hash(file) != row['sha256']:
             raise ValueError('lifecycle_snapshot_hash_mismatch')
-    actual = {p.relative_to(snapshot).as_posix() for p in _files(snapshot)} - {'MANIFEST.json'}
+    files = _files(snapshot)
+    actual = {p.relative_to(snapshot).as_posix() for p in files} - {'MANIFEST.json'}
     if actual != expected:
         raise ValueError('lifecycle_snapshot_inventory_mismatch')
-    for relative in manifest['databases']:
-        _counts(snapshot / relative)
+    if set(manifest['databases']) - expected:
+        raise ValueError('lifecycle_snapshot_unsafe_manifest')
+    databases = {p.relative_to(snapshot).as_posix() for p in files if _database(p)}
+    if set(manifest['databases']) != databases:
+        raise ValueError('lifecycle_snapshot_database_inventory_mismatch')
+    for relative, info in manifest['databases'].items():
+        if _counts(snapshot / relative) != info:
+            raise ValueError('lifecycle_snapshot_database_mismatch')
     return snapshot, manifest
 
 
@@ -424,6 +436,8 @@ def restore(snapshot, new_private, channel, *, allow_test_root=False):
             dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             shutil.copyfile(snapshot / rel, dest)
             dest.chmod(0o600)
+            if dest.stat().st_size != row['bytes'] or _hash(dest) != row['sha256']:
+                raise ValueError('lifecycle_snapshot_hash_mismatch')
         for name in ('data', 'logs', 'tmp', 'preferences', 'recordings'):
             (stage / name).mkdir(exist_ok=True, mode=0o700)
         # Only the exact verified downloads row may receive a new path.
@@ -456,8 +470,9 @@ def restore(snapshot, new_private, channel, *, allow_test_root=False):
                    'settings_changes': settings, 'authority_switch': False, 'source_written': False,
                    'original_noncredential_config': manifest['config']}
         _json(stage / 'RESTORE.json', receipt)
+        databases = {str(p.relative_to(stage)): _counts(p) for p in _files(stage / 'data') if _database(p)}
         stage.rename(target)
-    return dict(receipt, target=str(target), databases={str(p.relative_to(target)): _counts(p) for p in _files(target / 'data') if _database(p)})
+    return dict(receipt, target=str(target), databases=databases)
 
 
 def migrate(source_private, new_private, channel, *, allow_running=False, allow_test_root=False):
@@ -547,11 +562,13 @@ def activate_restore(snapshot, channel='beta', *, apply=False):
     saved = target.parent / ('Beta-restore-backup-' + stamp)
     prepared = target.parent / ('.Beta-restored-' + stamp)
     with _channel_locks(target):
-        # The lock is ours; allow_running performs the same immutable-source check.
+        # The lock is ours; backup still checks the source signature for changes.
         backup(target, saved, allow_running=True)
         try:
             restore(snapshot, prepared, channel, allow_test_root=True)
             _rebase_prepared(prepared, target)
+            result = dict(plan, applied=True, previous_private=str(previous), pre_restore_backup=str(saved))
+            _json(prepared / 'ACTIVATION.json', result)
             with _channel_locks(prepared, create=True):
                 target.rename(previous)
                 try:
@@ -563,6 +580,4 @@ def activate_restore(snapshot, channel='beta', *, apply=False):
             if prepared.exists():
                 shutil.rmtree(prepared)
             raise
-        result = dict(plan, applied=True, previous_private=str(previous), pre_restore_backup=str(saved))
-        _json(target / 'ACTIVATION.json', result)
     return result

@@ -98,7 +98,8 @@ def _collect_dataset(wb, scopes=None):
             raise ValueError('invalid_archive_scopes')
         selected_scopes = {s for s in scopes if s}
         courses = [c for c in all_courses if _scope_of(c) in selected_scopes]
-        include_manual_unscoped = '' in selected_scopes or len(selected_scopes) == len(all_courses)
+        all_scopes = {_scope_of(c) for c in all_courses if _scope_of(c)}
+        include_manual_unscoped = '' in scopes or bool(all_scopes) and all_scopes <= selected_scopes
     else:
         courses = all_courses
         selected_scopes = {_scope_of(c) for c in courses if _scope_of(c)}
@@ -372,7 +373,7 @@ def _render_offline_html(dataset, copied_map, exported_at, archive_id, include_n
                 file_rows.append(
                     f'<tr class="searchable" data-course="{html.escape(sc)}" data-search="{html.escape((fname + " " + fpath + " " + c_code).lower())}">'
                     f'<td>{fname}</td><td>{fpath}</td><td>{_format_size(f.get("size"))}</td>'
-                    f'<td><span class="tag warn">{html.escape(str(f.get("status") or "未缓存"))}</span></td></tr>'
+                    f'<td><span class="tag warn">{html.escape(str("未打包" if f.get("status") == "AVAILABLE" else f.get("status") or "未缓存"))}</span></td></tr>'
                 )
 
         course_sections.append(
@@ -528,7 +529,10 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
         dir_name = f"CampusKeep-Archive-{archive_id}"
         final_dir = exports_root / dir_name
         staging_dir = exports_root / f".staging-{archive_id}"
-        if final_dir.exists() or staging_dir.exists():
+        zip_name = f'{dir_name}.zip' if create_zip else None
+        tmp_zip = exports_root / f'.{zip_name}.tmp' if create_zip else None
+        final_zip = exports_root / zip_name if create_zip else None
+        if any(path.exists() or path.is_symlink() for path in (final_dir, staging_dir, tmp_zip, final_zip) if path is not None):
             raise FileExistsError('archive_directory_collision')
         staging_dir.mkdir(mode=0o700)
         safe_chmod(staging_dir, 0o700)
@@ -536,8 +540,16 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
         copied_files = []
         copied_map = {}
         runtime_gaps = list(dataset['gaps'])
+        if not include_files:
+            runtime_gaps.extend({
+                'kind': 'file_excluded', 'scope': _scope_of(entry),
+                'file_key': entry.get('key'), 'title': entry.get('name') or entry.get('key'),
+                'detail': '本次导出未选择打包原件。',
+            } for entry in dataset['available_files'])
         total_bytes = 0
         manifest_files = []
+        directory_published = False
+        zip_published = False
 
         try:
             # 1. 复制已验证本地原件（按 scope / file_id / version[:12] 严格隔离，写临时文件验证后再发布）
@@ -562,6 +574,8 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
                                 shutil.copyfileobj(verified.stream, out_handle)
                                 out_handle.flush()
                                 os.fsync(out_handle.fileno())
+                            if not verified.unchanged():
+                                raise ValueError('archive_source_file_changed')
                         atomic_replace_with_retry(dest_tmp, dest)
                         dest_tmp = None
                         safe_chmod(dest, 0o600)
@@ -683,44 +697,44 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
             (staging_dir / 'MANIFEST.json').write_bytes(manifest_bytes)
             total_bytes += len(manifest_bytes)
 
+            # 6. 先完成 ZIP，再发布目录、ZIP 与历史记录；失败只撤回本次新建产物。
+            if create_zip:
+                allowed_rel_paths = sorted({m['path'] for m in manifest_files} | {'MANIFEST.json'})
+                with zipfile.ZipFile(tmp_zip, 'x', compression=zipfile.ZIP_DEFLATED) as zf:
+                    for rel_str in allowed_rel_paths:
+                        file_path = staging_dir / rel_str
+                        arcname = Path(dir_name) / rel_str
+                        zf.write(file_path, arcname.as_posix())
+                safe_chmod(tmp_zip, 0o600)
+
             staging_dir.rename(final_dir)
+            directory_published = True
+            if create_zip:
+                atomic_replace_with_retry(tmp_zip, final_zip)
+                zip_published = True
+
+            record = {
+                'archive_id': archive_id,
+                'exported_at': exported_at,
+                'directory_name': dir_name,
+                'zip_name': zip_name,
+                'summary': manifest['summary'],
+                'files_copied': len(copied_files),
+                'total_bytes': total_bytes,
+                'gaps_count': len(runtime_gaps),
+            }
+            history = [r for r in (wb.store.setting('semester_archives', []) or []) if isinstance(r, dict)]
+            history.insert(0, record)
+            wb.store.set_setting('semester_archives', history[:20])
         except Exception:
             shutil.rmtree(staging_dir, ignore_errors=True)
-            raise
-
-        # 6. 可选生成同级 ZIP 包（仅打包 MANIFEST 已核验清单文件 + MANIFEST.json，绝不打包未校验残片）
-        zip_name = None
-        if create_zip:
-            zip_name = f'{dir_name}.zip'
-            tmp_zip = exports_root / f'.{zip_name}.tmp'
-            final_zip = exports_root / zip_name
-            allowed_rel_paths = sorted({m['path'] for m in manifest_files} | {'MANIFEST.json'})
-            try:
-                with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-                    for rel_str in allowed_rel_paths:
-                        file_path = final_dir / rel_str
-                        if file_path.is_file():
-                            arcname = Path(dir_name) / rel_str
-                            zf.write(file_path, arcname.as_posix())
-                safe_chmod(tmp_zip, 0o600)
-                atomic_replace_with_retry(tmp_zip, final_zip)
-            except Exception:
+            if directory_published:
+                shutil.rmtree(final_dir)
+            if tmp_zip is not None:
                 tmp_zip.unlink(missing_ok=True)
-                raise
-
-        record = {
-            'archive_id': archive_id,
-            'exported_at': exported_at,
-            'directory_name': dir_name,
-            'zip_name': zip_name,
-            'summary': manifest['summary'],
-            'files_copied': len(copied_files),
-            'total_bytes': total_bytes,
-            'gaps_count': len(runtime_gaps),
-        }
-        history = [r for r in (wb.store.setting('semester_archives', []) or []) if isinstance(r, dict)]
-        history.insert(0, record)
-        wb.store.set_setting('semester_archives', history[:20])
+            if zip_published:
+                final_zip.unlink()
+            raise
 
         return {
             'ok': True,

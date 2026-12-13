@@ -11,7 +11,7 @@ class Plain(HTMLParser):
 def plain(value):
     parser=Plain();parser.feed(value);return ''.join(parser.parts).strip()
 from pathlib import Path
-from workbench_store import load,short_course
+from workbench_store import load,short_course,epoch
 FIELDS={
  'announcements':['title','message','posted_at','delayed_post_at','published','workflow_state'],
  'files':['display_name','filename','size','content-type','modified_at','updated_at','locked','hidden','locked_for_user','hidden_for_user'],
@@ -45,8 +45,19 @@ def project(scope,kind,oid,event,before,after,origin=None):
             'before':pa,'after':pb,'changed_fields':changed,
             'text':plain(item.get('message') or item.get('description') or ''),
             'source':item.get('html_url') or ((origin or canvas_url())+'/courses/'+scope[7:]+('/assignments/'+str(item.get('assignment_id')) if family=='submissions' else '/assignments' if family=='assignment_groups' else '/'+family+'/'+str(oid)) if scope.startswith('course_') else None),
-            'published_at':item.get('posted_at') or item.get('created_at'),
+            'published_at':item.get('posted_at') if family=='announcements' else item.get('posted_at') or item.get('created_at'),
             'reason':'unknown' if 'missing' in event else None}
+
+def _event_id(event,run,first_runs):
+    """Keep legacy reads on the first occurrence, separate later recurrences."""
+    signature=event['id']
+    if event['event']!='updated':return signature
+    previous=first_runs.get(event['key'])
+    if previous and previous[0]==signature:return previous[1]
+    first=first_runs.setdefault(signature,run)
+    identifier=signature if run==first else hashlib.sha256(json.dumps([signature,run]).encode()).hexdigest()[:24]
+    first_runs[event['key']]=(signature,identifier)
+    return identifier
 
 def _logical_item_key(item):
     """Group revisions of one Canvas object; submissions join their assignment."""
@@ -66,7 +77,7 @@ def coalesce(items):
     for item in items:groups.setdefault(_logical_item_key(item),[]).append(item)
     result=[]
     for key,events in groups.items():
-        events.sort(key=lambda e:e.get('observed_at') or '',reverse=True)
+        events.sort(key=lambda e:(epoch(e.get('observed_at')) is not None,epoch(e.get('observed_at')) or 0),reverse=True)
         latest=events[0]
         # Assignment metadata gives the shared card its useful course title and
         # canonical Canvas source even when the latest event is a submission.
@@ -76,7 +87,7 @@ def coalesce(items):
             display['title']=assignment.get('title') or latest.get('title')
             display['source']=assignment.get('source') or latest.get('source')
             display['published_at']=assignment.get('published_at')
-        else:
+        elif latest.get('kind')!='announcements':
             display['published_at']=next((e.get('published_at') for e in reversed(events) if e.get('published_at')),None)
         display['id']=latest['id']
         display['observed_at']=latest.get('observed_at')
@@ -86,7 +97,7 @@ def coalesce(items):
         display['change_count']=len(events)
         display['group_key']=key
         result.append(display)
-    return result
+    return sorted(result,key=lambda e:(epoch(e.get('observed_at')) is not None,epoch(e.get('observed_at')) or 0),reverse=True)
 
 def feed(root,runs=None,days=30,connection=None):
     root=Path(root);path=root/'history.sqlite3'
@@ -125,15 +136,17 @@ def feed(root,runs=None,days=30,connection=None):
         return event
 
     with contextlib.nullcontext(connection) if connection is not None else sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True) as c:
-        if runs:
-            rows=c.execute('select run,scope,kind,id,event,before,after from changes where run in ('+','.join('?' for _ in runs)+') order by run desc',list(runs))
-        else:
-            import datetime
-            cutoff=datetime.datetime.fromtimestamp(time.time()-days*86400,datetime.timezone.utc).isoformat()
-            rows=c.execute('select run,scope,kind,id,event,before,after from changes where run>=? order by run desc',(cutoff,))
-        out={}
+        # Assign recurrence identities against all history so narrowing the
+        # display window cannot turn a new edit into an old acknowledged ID.
+        rows=c.execute('select run,scope,kind,id,event,before,after from changes order by rowid')
+        cutoff=time.time()-days*86400 if not runs else None
+        out={};first_runs={}
         for run,*row in rows:
             event=project(*row,origin=origin)
+            if event:event['id']=_event_id(event,run,first_runs)
+            if runs:
+                if run not in runs:continue
+            elif epoch(run) is None or epoch(run)<cutoff:continue
             if event and event['id'] not in out:
                 event.update(observed_at=run,course=courses.get(row[0],row[0]))
                 out[event['id']]=attach_current_confirmation(event)
@@ -173,7 +186,7 @@ def notify_changes(root,runs):
         assignments=[e for e in events(item) if e.get('kind')=='assignments']
         # Use the latest assignment snapshot. The latest grouped event may be
         # only a submission status and therefore has no points_possible field.
-        candidates=sorted(assignments,key=lambda e:e.get('observed_at') or '',reverse=True) or events(item)
+        candidates=sorted(assignments,key=lambda e:(epoch(e.get('observed_at')) is not None,epoch(e.get('observed_at')) or 0),reverse=True) or events(item)
         points=None
         for event in candidates:
             state=event.get('after') or {};previous=event.get('before') or {}
@@ -182,25 +195,25 @@ def notify_changes(root,runs):
             if points is not None:break
         return (isinstance(points,(int,float)) and not isinstance(points,bool) and points>0) or indexed_positive(item)
     def latest_due(item):
-        return next((e for e in sorted(events(item),key=lambda e:e.get('observed_at') or '',reverse=True) if 'due_at' in e.get('changed_fields',[])),None)
+        return next((e for e in sorted(events(item),key=lambda e:(epoch(e.get('observed_at')) is not None,epoch(e.get('observed_at')) or 0),reverse=True) if 'due_at' in e.get('changed_fields',[])),None)
     items.sort(key=lambda x: (not positive(x),latest_due(x) is None,x['kind']!='announcements',x['id']))
     first=items[0];body=first['course']+' · '+first['title'];notices=[]
     due=latest_due(first)
     if due:
-        from workbench_store import iso,epoch
+        from workbench_store import iso
         body+='；DDL → '+str(iso(epoch(due['after'].get('due_at'))))
         notices.append('课程默认日期的个人适用性尚未核实（账户/section/group override）')
         if (due.get('source_confirmation') or {}).get('status')!='current':
             notices.append('作业来源本轮未确认，前后值仍是历史记录')
     submission_events=[e for e in events(first) if e.get('kind')=='submissions']
     if submission_events:
-        latest_submission=max(submission_events,key=lambda e:e.get('observed_at') or '')
+        latest_submission=max(submission_events,key=lambda e:(epoch(e.get('observed_at')) is not None,epoch(e.get('observed_at')) or 0))
         confirmation=latest_submission.get('submission_confirmation') or {}
         notices.append('提交/成绩来源本轮已确认' if confirmation.get('status')=='current'
                        else '提交/成绩状态本轮未确认，历史变化仅供参考')
     elif any(e.get('kind')=='assignments' for e in events(first)) and not due:
         latest_assignment=max((e for e in events(first) if e.get('kind')=='assignments'),
-                              key=lambda e:e.get('observed_at') or '')
+                              key=lambda e:(epoch(e.get('observed_at')) is not None,epoch(e.get('observed_at')) or 0))
         if (latest_assignment.get('source_confirmation') or {}).get('status')!='current':
             notices.append('作业来源本轮未确认，历史变化仅供参考')
     if len(items)>1:body+='；另有 '+str(len(items)-1)+' 项变化'
@@ -208,5 +221,5 @@ def notify_changes(root,runs):
         suffix='；'+'；'.join(notices)
         body=(body[:max(0,229-len(suffix))]+'…' if len(body)+len(suffix)>230 else body)+suffix
     ids=sorted(i['id'] for i in items);ident=hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:24]
-    target=due or next((e for e in sorted(events(first),key=lambda e:e.get('observed_at') or '',reverse=True) if e.get('kind')=='assignments'),None) or sorted(events(first),key=lambda e:e.get('observed_at') or '',reverse=True)[0]
+    target=due or next((e for e in sorted(events(first),key=lambda e:(epoch(e.get('observed_at')) is not None,epoch(e.get('observed_at')) or 0),reverse=True) if e.get('kind')=='assignments'),None) or sorted(events(first),key=lambda e:(epoch(e.get('observed_at')) is not None,epoch(e.get('observed_at')) or 0),reverse=True)[0]
     return enqueue(root,('最高优先 · Canvas 正分值' if positive(first) else '课程更新')+' · '+str(len(items))+' 项',body[:230],'news?event='+target['id'],ident)

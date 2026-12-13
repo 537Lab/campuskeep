@@ -92,13 +92,16 @@ class AttachmentUI(unittest.TestCase):
         harness = '''
 const fs=require('fs'),vm=require('vm');
 const input=JSON.parse(fs.readFileSync(0,'utf8'));
-const ctx={document:{addEventListener(){}},S:input.state,
- scope:x=>x.scope||String(x.key||'').split('/')[0],
+const source=fs.readFileSync(process.argv[1],'utf8');
+const ctx={S:input.state, aiSelectedPdfs:new Map(), aiBusyKey:'',
+ fileEntries:()=>input.state.local_files.entries,
  E:x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;')};
-vm.createContext(ctx);vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),ctx);
+vm.createContext(ctx);
+vm.runInContext(source.slice(source.indexOf('  function scopeOf('), source.indexOf('  function cleanCourseCode(')),ctx);
+vm.runInContext(source.slice(source.indexOf('  function aiPDFCandidates('), source.indexOf('  function renderAiPanelHtml(')),ctx);
 console.log(JSON.stringify(vm.runInContext(input.expression,ctx)));
 '''
-        result = subprocess.run([NODE, '-e', harness, str(REPO/'src/web/ai.js')],
+        result = subprocess.run([NODE, '-e', harness, str(REPO/'src/web/app.js')],
                                 input=json.dumps(dict(state=state, expression=expression)),
                                 text=True, capture_output=True, check=True)
         return json.loads(result.stdout)
@@ -125,11 +128,12 @@ console.log(JSON.stringify(vm.runInContext(input.expression,ctx)));
         self.assertFalse(any(r['scope']=='course_2' for r in rows))
 
     def test_choice_labels_disambiguate_course_folder_file_and_missing_cache(self):
-        text = self.evaluate(self.fixture(), 'aiSources(S.fixture_task,true)')
+        text = self.evaluate(self.fixture(), 'aiSources(S.fixture_task)')
         for expected in ('SYN101', 'Week 1 / Lab', '文件编号 11', '文件编号 12',
                          '关联：作业正文、课程资料库', '缓存文件已丢失'):
             self.assertIn(expected, text)
         self.assertEqual(text.count('data-ai-pdf='), 3)
+        self.assertEqual(text.count('disabled'), 1)
 
     def test_copy_and_edited_mock_result_keep_simulation_label_and_exact_quote(self):
         state={'fixture_task': dict(kind='canvas', ai_summary=dict(provider='mock',

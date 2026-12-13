@@ -7,6 +7,7 @@ if '--offline-rc' in sys.argv:
     import faulthandler
     faulthandler.dump_traceback_later(4, repeat=False)
 import contextlib
+import copy
 from collections import OrderedDict
 import stat
 import argparse,datetime,hashlib,http.server,json,mimetypes,os,re,secrets,signal,socket,sqlite3,subprocess,sys,threading,time,urllib.parse,uuid
@@ -133,11 +134,16 @@ class Workbench:
     def _overview_fingerprint(self):
         parts = [canvas_url()]
         for rel in ('assistant_shared/STUDY_INDEX.json', 'history.sqlite3', 'history.sqlite3-wal',
-                    'workbench.sqlite3', 'workbench.sqlite3-wal', 'LAST_COMPLETED_RUN.json', 'SOURCE_GENERATION.json'):
+                    'history.sqlite3-journal', 'history.sqlite3-shm',
+                    'workbench.sqlite3', 'workbench.sqlite3-wal', 'LAST_COMPLETED_RUN.json', 'SOURCE_GENERATION.json',
+                    'RUN_RESULT.json', 'CLOUD_RESULT.json', 'SCHEDULE_STATE.json', 'SYNC_PROGRESS.json',
+                    'NOTIFICATION_STATUS.json', 'RETRY_STATE.json', 'OFFLINE_REPLAY.json',
+                    'BRIEFS_STATUS.json', 'content_briefs'):
             p = self.root / rel
             try:
-                st = p.stat()
-                parts.append((rel, st.st_mtime_ns, st.st_size))
+                st = p.lstat()
+                parts.append((rel, st.st_dev, st.st_ino, st.st_mode, st.st_nlink,
+                              st.st_mtime_ns, st.st_ctime_ns, st.st_size))
             except OSError:
                 parts.append((rel, 0, 0))
         return tuple(parts)
@@ -146,8 +152,8 @@ class Workbench:
         fp = self._overview_fingerprint()
         cached_ov = getattr(self, '_overview_cache', None)
         if cached_ov is not None and cached_ov[0] == fp and (time.monotonic() - cached_ov[1]) < 60.0:
-            # 返回浅拷贝并更新当前时间与运行态任务列表，避免每次轮询重跑全量 HTML 解析与 2634 文件扫描
-            base = dict(cached_ov[2])
+            # Projectors mutate nested rows; keep their output out of this cache.
+            base = copy.deepcopy(cached_ov[2])
             base['now'] = iso(time.time())
             base['jobs'] = self.jobs()
             base['briefs_status'] = self.briefs.status()
@@ -221,7 +227,7 @@ class Workbench:
                 'runtime':{'pid':os.getpid(),'parent_pid':os.getppid(),'server_sha256':RUNNING_SHA},'briefs_status':self.briefs.status()}
         if index_status.get('status') == 'AVAILABLE' and files.status == 'READY':
             self._overview_cache = (fp, time.monotonic(), result)
-        return dict(result)
+        return copy.deepcopy(result)
     def deck_file(self,key):
         index=load(self.root/'assistant_shared/STUDY_INDEX.json')
         deck=next((x for x in index.get('decks',[]) if x['key']==key),None)
@@ -448,7 +454,7 @@ def compact_state_view(view):
     def _slim_canvas_status(cs):
         if not isinstance(cs, dict):
             return cs
-        slim = {k: cs[k] for k in ('state', 'needs_resubmission', 'group_assignment', 'submission_types', 'grade_visibility') if k in cs}
+        slim = {k: v for k, v in cs.items() if k != 'raw'}
         raw = cs.get('raw')
         if isinstance(raw, dict):
             slim_raw = {k: raw[k] for k in ('workflow_state', 'submitted_at', 'attempt', 'excused', 'score', 'grade', 'redo_request') if raw.get(k) is not None}
@@ -488,7 +494,7 @@ def compact_state_view(view):
 
     if isinstance(out.get('announcements'), list):
         out['announcements'] = [
-            {k: a[k] for k in ('key', 'scope', 'course', 'title', 'text', 'posted_at', 'source') if k in a}
+            {k: v for k, v in a.items() if k not in drop_item_fields}
             if isinstance(a, dict) else a
             for a in out['announcements']
         ]
@@ -501,7 +507,7 @@ def compact_state_view(view):
             if not isinstance(e, dict):
                 slim_entries.append(e)
                 continue
-            ne = {k: v for k, v in e.items() if k not in drop_file_keys and v not in (None, False, '', [])}
+            ne = {k: v for k, v in e.items() if k not in drop_file_keys and v is not None and v != '' and v != []}
             if ne.get('filename') == ne.get('name'):
                 ne.pop('filename', None)
             slim_entries.append(ne)
@@ -614,7 +620,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         self.server._state_response_cache = cache
                     stale_epoch = getattr(self.server, '_state_epoch', 0) != epoch_before
                     cache_key = (epoch_before, fp_before, view)
-                    entry = cache.get(cache_key) if fp_before and not stale_epoch else None
+                    cached = cache.get(cache_key) if fp_before and not stale_epoch else None
+                    # Memory state and time-dependent projections can change
+                    # without touching any of the fingerprinted source files.
+                    entry = cached[1] if cached is not None and time.monotonic() - cached[0] < 1.0 else None
                     if entry is not None:
                         cache.move_to_end(cache_key)
                         self.server._state_response_cache_hits = getattr(self.server, '_state_response_cache_hits', 0) + 1
@@ -637,7 +646,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with cache_lock:
                     epoch_after = getattr(self.server, '_state_epoch', 0)
                     if (fp_before and fp_before == fp_after and epoch_before == epoch_after):
-                        cache[cache_key] = entry
+                        cache[cache_key] = (time.monotonic(), entry)
                         cache.move_to_end(cache_key)
                         while len(cache) > 4:
                             cache.popitem(last=False)
@@ -742,8 +751,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise ValueError('request_size')
             elif length>100000:
                 raise ValueError('request_size')
-            result = self.server.wb.action(body)
-            self.invalidate_state_cache()
+            try:
+                result = self.server.wb.action(body)
+            finally:
+                self.invalidate_state_cache()
             return self.reply(200,result)
         except sqlite3.Error:return self.reply(400,{'error':'local_source_unavailable'})
         except (OSError,ValueError,KeyError) as e:return self.reply(400,{'error':str(e) if isinstance(e,ValueError) else type(e).__name__})
@@ -751,6 +762,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             print(f'[CampusKeep POST_error] path={self.path} type={type(e).__name__}', file=sys.stderr, flush=True)
             return self.reply(500,{'error':'internal_service_error'})
     def invalidate_state_cache(self):
+        self.server.wb._overview_cache = None
         lock = getattr(self.server, '_state_response_lock', None)
         if lock is None:
             lock = threading.Lock()

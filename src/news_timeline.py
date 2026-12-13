@@ -4,7 +4,7 @@
 """
 import datetime as dt
 import json
-from change_feed import canonical, project
+from change_feed import canonical, project, _event_id
 
 
 def epoch(value):
@@ -53,16 +53,13 @@ def source_times(connection):
                    source_updated_at=valid(raw.get('updated_at')),
                    source_created_at=valid(raw.get('created_at')),
                    last_observed_at=at, last_observed_basis=basis)
-    for run, scope, kind, oid, event, before, after in connection.execute('select run,scope,kind,id,event,before,after from changes'):
+    first_runs = {}
+    for run, scope, kind, oid, event, before, after in connection.execute('select run,scope,kind,id,event,before,after from changes order by rowid'):
         family = canonical(kind)
         if not family:
             continue
         row = times.setdefault(f'{scope}/{family}/{oid}', {})
         at, basis = observation(run, scope, kind)
-        if at is None:
-            continue
-        if event == 'new' and (epoch(row.get('first_seen_at')) is None or epoch(at) < epoch(row['first_seen_at'])):
-            row.update(first_seen_at=at, first_seen_basis=basis)
         # Read acknowledgements are semantic event IDs in the existing Store.
         # Derive them across all announcement history, independently of the
         # thirty-day detail window, without creating any new writable state.
@@ -72,9 +69,14 @@ def source_times(connection):
             if (a is None or isinstance(a, dict)) and (b is None or isinstance(b, dict)):
                 historical = project(scope, kind, oid, event, a or {}, b or {})
                 if historical:
+                    historical['id'] = _event_id(historical, run, first_runs)
                     ids = row.setdefault('historical_event_ids', [])
                     if historical['id'] not in ids:
                         ids.append(historical['id'])
+        if at is None:
+            continue
+        if event == 'new' and (epoch(row.get('first_seen_at')) is None or epoch(at) < epoch(row['first_seen_at'])):
+            row.update(first_seen_at=at, first_seen_basis=basis)
         if event != 'updated':
             continue
         content = {'title', 'message', 'name', 'description', 'display_name', 'filename', 'size'}
@@ -142,6 +144,8 @@ def build_timeline(connection, announcements, changes, seen=None):
                       'first_seen_at', 'first_seen_basis', 'last_observed_at', 'last_observed_basis',
                       'confirmed_content_change_at', 'content_change_basis', 'initial_import_at', 'activity_kind', 'activity_at'):
             row[field] = metadata.get(field)
+        if row.get('kind') == 'announcements':
+            row['published_at'] = row['source_published_at']
         # Explicitly ignore the old posted_at OR created_at index alias.
         row['timeline_key'] = identity
         row['history_window_days'] = 30

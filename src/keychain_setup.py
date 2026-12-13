@@ -247,11 +247,11 @@ def save(token,service_name=None):
                 fh.write(encrypted)
                 fh.flush()
                 os.fsync(fh.fileno())
-            atomic_replace_with_retry(tmp,path)
-            # 保存后立即读回解密核对，防止静默损坏或权限异常
-            verify_safe_tree_windows(path)
-            if _dpapi_unprotect(path.read_bytes()).decode('utf-8').strip()!=token.strip():
+            # Verify the staged bytes before committing over an existing credential.
+            verify_safe_tree_windows(tmp)
+            if _dpapi_unprotect(tmp.read_bytes()).decode('utf-8').strip()!=token.strip():
                 raise RuntimeError('dpapi_verify_mismatch')
+            atomic_replace_with_retry(tmp,path)
         except Exception:
             try:
                 if tmp.exists(): tmp.unlink()

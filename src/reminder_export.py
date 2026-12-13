@@ -1,7 +1,7 @@
 """Read-only export planning over exactly the preview's saved policy/snapshot.
 
 Native inventory is supplied, never fetched here. Excluded items are never full
-writer input; narrowly scoped safety actions only pause existing source alarms.
+writer input; narrowly scoped safety actions only pause existing alarms.
 """
 import copy
 import hashlib
@@ -15,7 +15,13 @@ from settings import URL_SCHEME
 
 VERSION = 1
 MAX_PLAN_AGE = 120
-USER_EXCLUSIONS = {'category', 'type', 'course', 'submitted'}
+USER_EXCLUSIONS = {'category', 'type', 'course'}
+
+
+def same_due(a, b):
+    # EventKit writes due components only through the minute. Compare that
+    # precision without treating adjacent minutes as the same personal target.
+    return a is None and b is None or a is not None and b is not None and a // 60 == b // 60
 
 
 def stable(value):
@@ -89,7 +95,7 @@ def observation_updates(rows, states, native):
                     state.update(status='done' if n['completed'] else 'todo', native_completed=n['completed'])
                     if row['kind'] == 'notice_followup': state['source_hash'] = row['source_hash']
                 a, b = n.get('due_epoch'), state.get('native_due')
-                same = a is None and b is None or a is not None and b is not None and abs(a - b) < 60
+                same = same_due(a, b)
                 if 'native_due' not in state or not same:
                     # A previously automated Canvas date without a baseline is
                     # not evidence of a user's personal target. Record baseline
@@ -117,7 +123,12 @@ def build(root, current=None, *, now, cutoff=None):
     for row, decision in sorted(zip(rows, view['items']), key=lambda pair: pair[0]['key']):
         key = row['key']; n = native.get(key); state = states.get(key, {})
         action = 'skip'; reasons = list(decision['reasons']); payload = None
-        if decision['included']:
+        # Policy may include overdue work for review. It must not create or
+        # retain alarms once both the target and any snooze have elapsed.
+        if (finite(row.get('due_epoch')) and row['due_epoch'] <= now
+                and not (finite(row.get('snooze_until')) and row['snooze_until'] > now)):
+            reasons.append('expired')
+        if decision['included'] and 'expired' not in reasons:
             if not available: reasons.append('plan_unavailable')
             elif native_status != 'CURRENT_SNAPSHOT': action = 'upsert'; reasons.append('native_snapshot_required')
             elif key in imports:
@@ -128,12 +139,12 @@ def build(root, current=None, *, now, cutoff=None):
                 wanted = desired(row, state, n, cutoff)
                 # Content is immutable for an existing row; title/notes drift must
                 # never turn a user label/note edit into an automated rewrite.
-                matches = n and n['completed'] == wanted['completed'] and n.get('due_epoch') == wanted['due_epoch'] and sorted(n['alarms']) == wanted['alarm_epochs']
+                matches = n and n['completed'] == wanted['completed'] and same_due(n.get('due_epoch'), wanted['due_epoch']) and sorted(n['alarms']) == wanted['alarm_epochs']
                 if matches: action = 'leave'; reasons.append('already_matches')
                 else: action = 'update' if n else 'create'; payload = wanted; reasons.append('selected_by_saved_policy')
         elif (available and n and n['alarms'] and not USER_EXCLUSIONS.intersection(reasons)
-              and state.get('native_enabled') is not False
-              and row['kind'] != 'manual' and {'source_unknown', 'submission_unknown', 'date_unknown', 'inactive'}.intersection(reasons)):
+              and ({'submitted', 'local_done', 'disabled', 'archived', 'no_target', 'expired'}.intersection(reasons)
+                   or row['kind'] != 'manual' and {'source_unknown', 'submission_unknown', 'date_unknown', 'inactive'}.intersection(reasons))):
             action = 'pause_alarms'; payload = {'key': key, 'alarms_only': True, 'allow_create': False, 'alarm_epochs': [], 'update_alarms': True}
             reasons.append('existing_source_alarms_only')
         actions.append(dict(decision, action=action, reasons=reasons))

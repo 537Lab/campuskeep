@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from calendar_export import _epoch, _escape_ics, _ics_bytes, _personal_due, _safe_ics_url, _source_due
 
 NOTIFIED_KEY = "rc610_notified_reminders"
 NOTIFY_PREF_KEY = "rc610_notify_enabled"
@@ -56,42 +57,30 @@ def build_single_task_ics(task):
     """为单条任务生成含 VALARM 提醒的标准 .ics 日历文件字节流。"""
     title = str(task.get("title") or "学习任务").strip()
     course = str(task.get("course") or "").strip()
-    summary = f"[{course}] {title}" if course and not title.upper().startswith(course.upper()) else title
-    due_epoch = task.get("personal_due") or task.get("personal_due_override")
-    if isinstance(due_epoch, (int, float)) and due_epoch > 0:
-        start_dt = dt.datetime.fromtimestamp(float(due_epoch), tz=dt.timezone.utc)
+    personal = (task.get('kind') == 'manual' or task.get('personal_due') is not None
+                or bool(task.get('personal_due_override')))
+    due_epoch = _epoch(_personal_due(task) if personal else _source_due(task))
+    if due_epoch is None or _epoch(due_epoch + 30 * 60) is None:
+        raise ValueError('invalid_calendar_time')
+    start_dt = dt.datetime.fromtimestamp(due_epoch, tz=dt.timezone.utc)
+    label = f"[{course}] {title}" if course and not title.upper().startswith(course.upper()) else title
+    summary = ('[个人计划] ' if personal else '[Canvas DDL] ') + label
+    if personal:
+        description = '我的学习计划目标'
     else:
-        raw_due = str(task.get("source_due_at") or task.get("due_at") or "").strip()
-        start_dt = None
-        if raw_due:
-            try:
-                parsed = dt.datetime.fromisoformat(raw_due.replace("Z", "+00:00"))
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=dt.timezone.utc)
-                start_dt = parsed.astimezone(dt.timezone.utc)
-            except Exception:
-                start_dt = None
-        if start_dt is None:
-            start_dt = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)
+        description = 'Canvas 已核实截止' if task.get('deadline_authoritative') else 'Canvas 记录截止参考'
     end_dt = start_dt + dt.timedelta(minutes=30)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     dt_start = start_dt.strftime("%Y%m%dT%H%M%SZ")
     dt_end = end_dt.strftime("%Y%m%dT%H%M%SZ")
 
-    def esc(val):
-        return (
-            str(val or "")
-            .replace("\\", "\\\\")
-            .replace("\r\n", "\\n")
-            .replace("\n", "\\n")
-            .replace(",", "\\,")
-            .replace(";", "\\;")
-        )
-
     note = str(task.get("note") or "").strip()
-    url = str(task.get("source") or "").strip()
+    if note:
+        description += '\n备注: ' + note
+    url = _safe_ics_url(task.get("source"))
     import hashlib as _hashlib
-    stable_id = _hashlib.sha256(str(task.get("key") or summary).encode("utf-8")).hexdigest()[:24]
+    uid_seed = ('personal:' if personal else 'official:') + str(task.get("key") or label)
+    stable_id = _hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:24]
     uid = f"campuskeep-task-{stable_id}@campuskeep.local"
     lines = [
         "BEGIN:VCALENDAR",
@@ -104,28 +93,26 @@ def build_single_task_ics(task):
         f"DTSTAMP:{stamp}",
         f"DTSTART:{dt_start}",
         f"DTEND:{dt_end}",
-        f"SUMMARY:{esc(summary)}",
+        f"SUMMARY:{_escape_ics(summary)}",
+        f"DESCRIPTION:{_escape_ics(description)}",
     ]
-    if note:
-        lines.append(f"DESCRIPTION:{esc(note)}")
-    if url.startswith(("https://", "http://")):
+    if url:
         lines.append(f"URL:{url}")
     lines.extend([
         "BEGIN:VALARM",
         "TRIGGER:-PT15M",
         "ACTION:DISPLAY",
-        f"DESCRIPTION:{esc(summary)}",
+        f"DESCRIPTION:{_escape_ics(summary)}",
         "END:VALARM",
         "BEGIN:VALARM",
         "TRIGGER:PT0M",
         "ACTION:DISPLAY",
-        f"DESCRIPTION:{esc(summary)}",
+        f"DESCRIPTION:{_escape_ics(summary)}",
         "END:VALARM",
         "END:VEVENT",
         "END:VCALENDAR",
-        "",
     ])
-    return "\r\n".join(lines).encode("utf-8")
+    return _ics_bytes(lines)
 
 
 class ReminderNotifier:
@@ -196,7 +183,7 @@ class ReminderNotifier:
                 continue
             if st.get("status") in ("done", "archived"):
                 continue
-            due = st.get("personal_due")
+            due = st.get("personal_due", st.get("due_epoch") if key.startswith("manual/") else None)
             if not isinstance(due, (int, float)) or due <= 0:
                 continue
             # 到达提醒时间且在过去 7 天补发窗口内（防周末合盖休眠超 24 小时后漏掉未完成任务提醒）

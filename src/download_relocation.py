@@ -65,7 +65,7 @@ def _records(root):
     objects, downloads, total = [], [], 0
     with history_snapshot(root) as connection:
         queries = (
-            (objects, 'SELECT scope,kind,id,CASE WHEN length(CAST(body AS BLOB))<=2097152 THEN body ELSE NULL END,hash FROM objects WHERE kind=\'files\' OR kind GLOB \'module_file_*\' OR kind GLOB \'referenced_file_*\'',
+            (objects, "SELECT scope,kind,id,CASE WHEN typeof(body)='text' AND length(body)<=2097152 AND length(CAST(body AS BLOB))<=2097152 THEN body ELSE NULL END AS body,hash FROM objects WHERE kind='files' OR kind GLOB 'module_file_*' OR kind GLOB 'referenced_file_*'",
              ('scope','kind','id','body','hash')),
             (downloads, 'SELECT scope,id,version,CASE WHEN length(CAST(path AS BLOB))<=4096 THEN path ELSE NULL END,hash FROM downloads',
              ('scope','id','version','path','hash')))

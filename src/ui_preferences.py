@@ -98,7 +98,7 @@ def _snapshot():
             if len(raw) > MAX_BYTES:
                 raise ValueError('preferences_unavailable')
             record = json.loads(raw)
-            if not isinstance(record, dict) or set(record) != {'schema_version', 'values'} or record['schema_version'] != 1:
+            if not isinstance(record, dict) or set(record) != {'schema_version', 'values'} or type(record['schema_version']) is not int or record['schema_version'] != 1:
                 raise ValueError('preferences_invalid')
             return {'status': 'SAVED', 'values': validate_values(record['values']), 'revision': hashlib.sha256(raw).hexdigest(), 'writable': True}
         except (OSError, ValueError, UnicodeError):
@@ -135,8 +135,12 @@ def _save(payload):
                 if not explicit_ai: values['ai_announcement_enabled'] = current['values']['ai_announcement_enabled']
                 raw = (json.dumps({'schema_version': 1, 'values': values}, sort_keys=True) + '\n').encode()
                 tmp = root / ('.' + FILE + '.' + uuid.uuid4().hex)
-                tmp.write_bytes(raw)
-                tmp.replace(root / FILE)
+                try:
+                    tmp.write_bytes(raw)
+                    tmp.replace(root / FILE)
+                finally:
+                    try: tmp.unlink()
+                    except FileNotFoundError: pass
                 return {'status': 'SAVED', 'values': values, 'revision': hashlib.sha256(raw).hexdigest(), 'writable': True}
             finally:
                 unlock_file(lfh)

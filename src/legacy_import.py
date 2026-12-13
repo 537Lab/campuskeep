@@ -104,8 +104,7 @@ def _states(db):
 
 def _index(root):
     path = root / 'assistant_shared/STUDY_INDEX.json'
-    if path.is_symlink():
-        raise ValueError('legacy_symlink_path')
+    _path(path)
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
     except FileNotFoundError:

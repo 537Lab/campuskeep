@@ -8,6 +8,7 @@
 import datetime as dt
 import hashlib
 import math
+from urllib.parse import parse_qsl, urlsplit
 
 
 VALID_MODES = ('both', 'official', 'personal')
@@ -18,13 +19,18 @@ def _epoch(value):
         return None
     try:
         if isinstance(value, (int, float)):
-            return float(value) if math.isfinite(value) and value > 0 else None
-        text = str(value).strip()
-        parsed = dt.datetime.fromisoformat(text.replace('Z', '+00:00'))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        return parsed.timestamp()
-    except (TypeError, ValueError, AttributeError, OverflowError):
+            timestamp = float(value)
+        else:
+            text = str(value).strip()
+            parsed = dt.datetime.fromisoformat(text.replace('Z', '+00:00'))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            timestamp = parsed.timestamp()
+        if not math.isfinite(timestamp) or timestamp <= 0:
+            return None
+        dt.datetime.fromtimestamp(timestamp, tz=dt.timezone.utc)
+        return timestamp
+    except (TypeError, ValueError, AttributeError, OverflowError, OSError):
         return None
 
 
@@ -48,7 +54,53 @@ def _safe_ics_url(url):
         return ''
     if '.example.invalid' in text or 'canvas.example.edu' in text:
         return ''
+    try:
+        parsed = urlsplit(text)
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+            return ''
+        parsed.port  # Validate a user-supplied port before exporting the URI.
+    except ValueError:
+        return ''
+    for component in (parsed.query, parsed.fragment):
+        for key, _ in parse_qsl(component, keep_blank_values=True):
+            key = key.lower().replace('_', '').replace('-', '')
+            if key in ('auth', 'code', 'key', 'sig', 'verifier') or any(
+                marker in key for marker in (
+                    'token', 'secret', 'password', 'apikey', 'authorization',
+                    'cookie', 'signature', 'credential',
+                )
+            ):
+                return ''
     return text
+
+
+def _ics_bytes(lines):
+    """Fold content lines at 75 octets without splitting UTF-8 characters."""
+    folded = []
+    for line in lines:
+        chunk = bytearray()
+        for char in line:
+            encoded = char.encode('utf-8')
+            if len(chunk) + len(encoded) > 75:
+                folded.append(bytes(chunk))
+                chunk = bytearray(b' ')
+            chunk.extend(encoded)
+        folded.append(bytes(chunk))
+    return b'\r\n'.join(folded) + b'\r\n'
+
+
+def _source_due(task):
+    # An explicit null is the current source fact, not permission to revive history.
+    for field in ('source_due_at', 'source_due', 'recorded_source_due_at'):
+        if field in task:
+            return task[field]
+    return None
+
+
+def _personal_due(task):
+    if task.get('personal_due') is not None or task.get('personal_due_override'):
+        return task.get('personal_due')
+    return task.get('due_epoch') if task.get('kind') == 'manual' else None
 
 
 def _build_event(uid_seed, summary, due_epoch, description, url='', duration_minutes=30):
@@ -92,8 +144,7 @@ def export_ics_bytes(overview_payload, mode='both'):
         safe_url = _safe_ics_url(task.get('source'))
 
         if mode in ('both', 'official') and task.get('kind') != 'manual':
-            official_raw = task.get('source_due_at') or task.get('recorded_source_due_at') or task.get('source_due')
-            official_ts = _epoch(official_raw)
+            official_ts = _epoch(_source_due(task))
             if official_ts is not None:
                 verified_note = 'Canvas 已核实截止' if task.get('deadline_authoritative') else 'Canvas 记录截止参考'
                 cs = (task.get('task_view') or {}).get('canvas_label') or '请核对 Canvas'
@@ -107,12 +158,7 @@ def export_ics_bytes(overview_payload, mode='both'):
                 ))
 
         if mode in ('both', 'personal'):
-            personal_raw = task.get('personal_due')
-            if personal_raw is None and task.get('personal_due_override'):
-                personal_raw = task.get('personal_due_override')
-            if personal_raw is None and task.get('kind') == 'manual':
-                personal_raw = task.get('due_epoch')
-            personal_ts = _epoch(personal_raw)
+            personal_ts = _epoch(_personal_due(task))
             if personal_ts is not None and task.get('status') != 'archived':
                 note = str(task.get('note') or '').strip()
                 desc = f'{course} · 我的学习计划目标' + (f'\n备注: {note}' if note else '')
@@ -125,4 +171,4 @@ def export_ics_bytes(overview_payload, mode='both'):
                 ))
 
     lines.append('END:VCALENDAR')
-    return ('\r\n'.join(lines) + '\r\n').encode('utf-8')
+    return _ics_bytes(lines)

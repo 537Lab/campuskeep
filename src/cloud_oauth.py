@@ -180,6 +180,7 @@ class CloudQuickConnect:
         self.allow_binary_setter = allow_binary_setter
         self.on_connected = on_connected
         self._lock = threading.Lock()
+        self._running = False
         self._proc = None
         self._state = {
             "status": "idle",
@@ -197,7 +198,8 @@ class CloudQuickConnect:
 
     def _update(self, **kwargs):
         with self._lock:
-            self._state.update(kwargs)
+            if self._state.get('status') != 'cancelled':
+                self._state.update(kwargs)
 
     def cancel(self):
         with self._lock:
@@ -227,8 +229,9 @@ class CloudQuickConnect:
             raise ValueError("unsupported_cloud_adapter")
         spec = PROVIDER_SPECS[provider]
         with self._lock:
-            if self._state.get("status") in ("installing", "authorizing", "verifying"):
+            if self._running:
                 raise ValueError("cloud_quick_connect_already_running")
+            self._running = True
             self._state = {
                 "status": "installing",
                 "provider": provider,
@@ -278,8 +281,12 @@ class CloudQuickConnect:
                 popen_kwargs = {}
                 if sys.platform == "win32":
                     popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = None
+                reader = None
                 try:
                     with self.allow_network_ctx():
+                        if self.snapshot().get('status') == 'cancelled':
+                            return
                         proc = subprocess.Popen(
                             cmd,
                             stdin=subprocess.PIPE,
@@ -349,6 +356,14 @@ class CloudQuickConnect:
                                 raise RuntimeError("cloud_oauth_network_failed")
                             raise RuntimeError("cloud_oauth_failed")
                 finally:
+                    if proc is not None:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=10)
+                        if reader is not None:
+                            reader.join(timeout=2)
+                        if proc.stdout:
+                            proc.stdout.close()
                     with self._lock:
                         self._proc = None
 
@@ -363,6 +378,8 @@ class CloudQuickConnect:
 
                 remote_spec = f"{spec['remote_name']}:{spec['target_folder']}"
                 with self.allow_network_ctx():
+                    if self.snapshot().get('status') == 'cancelled':
+                        return
                     mk = subprocess.run(
                         [str(rclone_bin), "--config", str(cfg_file), "mkdir", remote_spec],
                         input=b"",
@@ -382,13 +399,17 @@ class CloudQuickConnect:
                     "rclone_config": str(cfg_file),
                     "auto_upload": True,
                 }
+                # Commit under the lock, then let the callback acquire app locks.
+                with self._lock:
+                    if self._state.get('status') == 'cancelled':
+                        return
+                    self._state.update(
+                        status="success",
+                        auth_url=None,
+                        message=f"已成功连接 {spec['label']}（目录：{spec['target_folder']}），后续同步将自动增量上传。",
+                        finished_at=int(time.time()),
+                    )
                 self.on_connected(saved_cfg)
-                self._update(
-                    status="success",
-                    auth_url=None,
-                    message=f"已成功连接 {spec['label']}（目录：{spec['target_folder']}），后续同步将自动增量上传。",
-                    finished_at=int(time.time()),
-                )
             except Exception as err:
                 if self.snapshot().get("status") != "cancelled":
                     self._update(
@@ -399,6 +420,8 @@ class CloudQuickConnect:
                     )
             finally:
                 self.allow_binary_setter(None)
+                with self._lock:
+                    self._running = False
 
         threading.Thread(target=worker, daemon=True).start()
         return self.snapshot()

@@ -277,10 +277,17 @@ def call_provider(provider,payload,key):
     except ImportError:
         from contextlib import nullcontext as manual_network
     with manual_network(), urllib.request.build_opener(NoRedirect(), safe_proxy_handler(url)).open(req,timeout=90) as r:data=json.load(r)
-    if provider.get('adapter')=='responses':
-        text=''.join(c.get('text','') for out in data.get('output',[]) for c in out.get('content',[]) if c.get('type')=='output_text')
-    else:text=data['choices'][0]['message']['content']
     usage=data.get('usage',{})
+    if provider.get('adapter')=='responses':
+        if data.get('status') not in (None,'completed') or any(
+                c.get('type')=='refusal' for out in data.get('output',[]) for c in out.get('content',[])):
+            raise ModelOutputError(usage)
+        text=''.join(c.get('text','') for out in data.get('output',[]) for c in out.get('content',[]) if c.get('type')=='output_text')
+    else:
+        choice=data['choices'][0]
+        if choice.get('finish_reason') in ('length','content_filter') or choice['message'].get('refusal'):
+            raise ModelOutputError(usage)
+        text=choice['message']['content']
     return parse_model_json(text,usage),usage
 
 def friendly_failure_reason(reason):
@@ -649,10 +656,11 @@ class Worker:
             return False
         pending=candidates[provider['id']]
         key=None
-        if provider.get('adapter')!='codex_exec':
+        while provider.get('adapter')!='codex_exec':
             from keychain_setup import read
             try:key=read(provider['keychain_service'])
             except (RuntimeError,UnicodeError,OSError):key=None
+            if key:break
             if not key:
                 # Do not let a missing primary credential pin the unattended worker.
                 # Circuit-break this provider, then recompute the item routes so an
