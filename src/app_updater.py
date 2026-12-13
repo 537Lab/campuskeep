@@ -465,14 +465,23 @@ $stagedInternal = Join-Path $staged '_internal'
 $backupExe = Join-Path $backup $exeName
 $backupInternal = Join-Path $backup '_internal'
 
+function Get-RestoreDigest($path) {{
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {{
+    $stream = [System.IO.File]::OpenRead($path)
+    try {{ return [Convert]::ToBase64String($sha.ComputeHash($stream)) }}
+    finally {{ $stream.Dispose() }}
+  }} finally {{ $sha.Dispose() }}
+}}
+
 function Assert-RestoreCopy($source, $destination) {{
   $original = Get-Item -LiteralPath $source -Force -ErrorAction Stop
   $copied = Get-Item -LiteralPath $destination -Force -ErrorAction Stop
   if ($original.PSIsContainer -ne $copied.PSIsContainer) {{ throw "rollback copy type mismatch: $source" }}
   if (-not $original.PSIsContainer) {{
     if ($original.Length -ne $copied.Length -or
-        (Get-FileHash -LiteralPath $source -Algorithm SHA256 -ErrorAction Stop).Hash -ne
-        (Get-FileHash -LiteralPath $destination -Algorithm SHA256 -ErrorAction Stop).Hash) {{
+        (Get-RestoreDigest $source) -ne
+        (Get-RestoreDigest $destination)) {{
       throw "rollback copy content mismatch: $source"
     }}
     return
@@ -721,7 +730,11 @@ try {{
     if (-not $ok) {{ exit 2 }}
     exit 1
   }}
-  Write-Log "update succeeded new_pid=$($started.Id); local service readiness verified"
+  if ($readinessEnabled) {{
+    Write-Log "update succeeded new_pid=$($started.Id); local service readiness verified"
+  }} else {{
+    Write-Log "update succeeded new_pid=$($started.Id); application readiness not verified"
+  }}
   Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $cleanup -Recurse -Force -ErrorAction SilentlyContinue
   try {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}
