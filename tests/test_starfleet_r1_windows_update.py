@@ -152,6 +152,7 @@ function Start-Process {
   if ($PassThru) {
     # 仅提供启动边界的控制组，不把模拟存活描述为真实应用验收。
     if ($global:Fixture.case -eq 'launch_failed') {
+      Write-FixtureEvent 'injected' 'launch_failed' ''
       [pscustomobject]@{HasExited=$true; Id=4242; ExitCode=17}
       return
     }
@@ -470,7 +471,7 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
             self.diagnostic,
         )
         self.assertTrue(any(event["kind"] == "launch" for event in self.events), self.diagnostic)
-        self.assertIn("rolling back", self.log_text)
+        self.assertIn("new exe exited prematurely (code=17); rolling back", self.log_text)
 
     def test_existing_backup_is_not_claimed_or_deleted(self):
         write_tree(self.backup, {"CampusKeep.exe": b"prior recoverable exe", "_internal/runtime.dll": b"prior recoverable runtime"})
