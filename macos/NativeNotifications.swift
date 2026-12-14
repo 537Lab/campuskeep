@@ -100,33 +100,36 @@ final class NativeNotificationCoordinator {
     private func canDeliver(_ permission: String) -> Bool {
         return permission == "authorized" || permission == "provisional"
     }
-    func status(_ completion:@escaping(String)->Void) {
+    func status(_ completion:@escaping(String,Bool)->Void) {
+        let revision=preferenceGeneration
         center.status { permission in
-            self.state(!self.capable ? "channel_disabled" : !self.canDeliver(permission) ? permission : self.defaults.bool(forKey:self.enabledKey) ? (permission == "provisional" ? "provisional" : "enabled") : "disabled")
-            completion(permission)
+            guard revision==self.preferenceGeneration else {return}
+            let enabled=self.capable && self.defaults.bool(forKey:self.enabledKey)
+            self.state(!self.capable ? "channel_disabled" : !self.canDeliver(permission) ? permission : enabled ? (permission == "provisional" ? "provisional" : "enabled") : "disabled")
+            completion(permission,enabled)
         }
     }
     private let testID="campuskeep-explicit-test"
+    private var testRequested=false
     func test() {
-        guard capable else {return}
-        let deliver = { [weak self] in
-            guard let self=self else {return}
-            self.defaults.set(true, forKey: self.enabledKey)
-            let uid = self.testID + "-" + String(Int(self.clock()))
-            self.center.add(NativeNotificationPlan(id:uid,at:self.clock()+1,
-                title:"CampusKeep 应用通知已就绪",body:"到期个人提醒将通过 CampusKeep 原生通知准时提示你。",route:"tasks")) { good in
-                self.state(good ? "test_accepted":"error")
-            }
-        }
+        guard capable else {state("channel_disabled");return}
+        let revision=preferenceGeneration
         center.status { permission in
-            if self.canDeliver(permission) {
-                deliver()
-            } else if permission == "not_requested" {
-                self.center.authorize { granted in
-                    if granted { deliver() } else { self.state("denied") }
+            guard revision==self.preferenceGeneration else {return}
+            guard self.canDeliver(permission) else {self.state(permission);return}
+            guard self.defaults.bool(forKey:self.enabledKey) else {self.state("disabled");return}
+            guard !self.testRequested else {self.state("test_already_sent");return}
+            self.testRequested=true
+            self.center.add(NativeNotificationPlan(id:self.testID,at:self.clock()+3,
+                title:"CampusKeep 应用通知已就绪",body:"到期个人提醒将通过 CampusKeep 原生通知准时提示你。",route:"tasks")) { good in
+                guard revision==self.preferenceGeneration else {
+                    self.center.remove([self.testID])
+                    self.center.removeDelivered([self.testID])
+                    self.testRequested=false
+                    return
                 }
-            } else {
-                self.state(permission)
+                if !good {self.testRequested=false}
+                self.state(good ? "test_accepted":"error")
             }
         }
     }
@@ -143,9 +146,9 @@ final class NativeNotificationCoordinator {
         preferenceGeneration += 1;generation += 1;desired=[];defaults.set(false,forKey:enabledKey)
         // The explicit three-second test must not wait for an async inventory/poll.
         center.remove([testID]);center.removeDelivered([testID])
-        let revision=generation
+        let revision=preferenceGeneration
         center.snapshot {pending,delivered in
-            guard revision==self.generation else {return}
+            guard revision==self.preferenceGeneration else {return}
             self.center.remove(pending.map{$0.id}.filter{$0.hasPrefix("rc5_")})
             self.center.removeDelivered(delivered.filter{$0.hasPrefix("rc5_")})
         }
@@ -155,7 +158,7 @@ final class NativeNotificationCoordinator {
         generation += 1;let revision=generation
         guard capable else {state("channel_disabled");return}
         if !defaults.bool(forKey:enabledKey) {
-            status {_ in}
+            status {_,_ in}
             center.snapshot {pending,delivered in
                 guard revision==self.generation,!self.defaults.bool(forKey:self.enabledKey) else {return}
                 self.center.remove(pending.map{$0.id}.filter{$0.hasPrefix("rc5_") || $0=="campuskeep-explicit-test"})
@@ -168,24 +171,24 @@ final class NativeNotificationCoordinator {
             guard self.canDeliver(permission) else {self.state(permission);return}
             guard self.defaults.bool(forKey:self.enabledKey) else {self.state("disabled");return}
             self.state("enabled")
-            let now=self.clock()
-            let futureOnly=plans.filter{$0.id.hasPrefix("rc5_") && $0.at.isFinite && $0.at>now && $0.at<now+366*86400}
-            var deduped:[String:NativeNotificationPlan]=[:]
-            for item in futureOnly {
-                if deduped[item.id]==nil { deduped[item.id]=item }
-            }
-            let valid=deduped.values.sorted{$0.at < $1.at}.prefix(60)
-            let wanted=Dictionary(uniqueKeysWithValues: valid.map{($0.id,$0)})
-            self.desired=Set(wanted.keys)
             self.center.snapshot {pending,delivered in
                 guard revision==self.generation,self.defaults.bool(forKey:self.enabledKey) else {return}
+                let now=self.clock()
                 let seen=Set(self.defaults.stringArray(forKey:self.deliveredKey) ?? []).union(delivered.filter{$0.hasPrefix("rc5_")})
                 self.defaults.set(Array(seen.sorted().suffix(1000)),forKey:self.deliveredKey)
-                let cancelled=pending.map{$0.id}.filter{$0.hasPrefix("rc5_") && wanted[$0]==nil}
-                self.center.remove(cancelled)
-                self.center.removeDelivered(delivered.filter{$0.hasPrefix("rc5_") && wanted[$0]==nil})
                 let existing=Dictionary(pending.map{($0.id,$0)},uniquingKeysWith:{first,_ in first})
-                for (id,plan) in wanted where plan.at>now && existing[id] != plan && !seen.contains(id) {
+                // 到期但仍在系统队列中的有效提醒，等待系统投递，不能撤销或重发。
+                let active=plans.filter{$0.id.hasPrefix("rc5_") && $0.at>0 && $0.at<now+366*86400}
+                let eligible=active.filter{!seen.contains($0.id) && ($0.at>now || existing[$0.id]==$0)}
+                let unique=Dictionary(eligible.map{($0.id,$0)},uniquingKeysWith:{first,_ in first})
+                let wanted=unique.values.sorted{($0.at,$0.id)<($1.at,$1.id)}.prefix(60)
+                self.desired=Set(wanted.map(\.id))
+                let cancelled=pending.map{$0.id}.filter{$0.hasPrefix("rc5_") && !self.desired.contains($0)}
+                self.center.remove(cancelled)
+                let activeIDs=Set(active.map(\.id))
+                self.center.removeDelivered(delivered.filter{$0.hasPrefix("rc5_") && !activeIDs.contains($0)})
+                for plan in wanted where existing[plan.id] != plan {
+                    let id=plan.id
                     self.center.add(plan) { good in
                         if !self.defaults.bool(forKey:self.enabledKey) || !self.desired.contains(id) {self.center.remove([id]);return}
                         if revision==self.generation && !good {self.state("error")}

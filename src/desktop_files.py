@@ -1,8 +1,9 @@
 """Explicit file/folder metadata read via the existing bounded desktop client."""
+import json
 import threading
 import uuid
 from desktop_sync import now, DesktopSync
-from sync import Store, atomic, packed
+from sync import BIND_DOWNLOAD, Store, atomic, packed
 
 class DesktopFiles:
     def __init__(self, wb, desktop):
@@ -14,7 +15,6 @@ class DesktopFiles:
         if state.get('status') == 'running':
             self.save(dict(state,status='interrupted',message='上次目录更新中断，已保存的资料仍在。'))
     def state(self):
-        import json
         try:return json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError,ValueError):return {'status':'idle','course_results':{}}
     def save(self, state):atomic(self.path, packed(state))
@@ -29,13 +29,12 @@ class DesktopFiles:
             self.thread=threading.Thread(target=self.run,args=(courses,),daemon=True);self.thread.start()
         return {'ok':True}
     def run(self,courses,client=None):
-        from c1_live import DesktopReadClient
         state=self.state();results=state.setdefault('course_results',{})
-        client=client or self.desktop.read_client(budget=140,max_pages=50)
         batches=[]
         def publish(text):
-            state.update(message=text,requests=client.used);self.save(state)
+            state.update(message=text,requests=client.used if client else 0);self.save(state)
         try:
+            client=client or self.desktop.read_client(budget=140,max_pages=50)
             principal=client.get('/api/v1/users/self/profile')['data'].get('id')
             self.desktop.check_principal(principal)
             for cid in courses:
@@ -75,7 +74,8 @@ class DesktopFiles:
             for cid,_,_ in batches:
                 results[str(cid)].update(status='failed',message=DesktopSync.failure(e))
             state.update(status='failed',finished_at=now());publish(DesktopSync.failure(e))
-        finally:client.close()
+        finally:
+            if client is not None:client.close()
 
 
 class DesktopDownload:
@@ -135,36 +135,59 @@ class DesktopDownload:
         state = self.state()
         if state.get('status') == 'running':
             state.update(status='interrupted', message='上次获取中断，请重新确认后获取。')
-            if state.get('key') in state.get('files', {}):
-                state['files'][state['key']].update(status='interrupted', message=state['message'])
             self.save(state)
 
     def state(self):
-        import json
         try: return json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError): return {'status': 'idle', 'files': {}}
 
-    def save(self, value): atomic(self.path, packed(value))
+    def save(self, value):
+        if value['status'] != 'running':
+            for row in value.get('files', {}).values():
+                if row.get('status') in ('running', 'queued'):
+                    row.update(status='interrupted', message=value['message'])
+        self._trim_file_statuses(value)
+        # Trim by queue order, not alphabetically by opaque key.
+        atomic(self.path, json.dumps(value, ensure_ascii=False))
 
-    def entry(self, key):
-        from local_files import Catalog
-        row = next((e for e in Catalog(self.wb.root, self.desktop.config['canvas_url']).entries if e['key'] == key), None)
-        if not row or row['scope'] not in {'course_' + str(cid) for cid in self.desktop.state()['course_scope']} or row['status'] in ('AMBIGUOUS', 'UNSAFE_PATH'):
+    @staticmethod
+    def _selected_downloads(catalog, keys, allowed):
+        wanted = set(keys)
+        selected = [e for e in catalog.entries if e['key'] in wanted and e['scope'] in allowed]
+        if ({e['key'] for e in selected} != wanted
+                or any(e['status'] in ('AMBIGUOUS', 'UNSAFE_PATH') for e in selected)):
             raise ValueError('download_file_unavailable')
-        return row
+        pending = []
+        for entry in selected:
+            # Only explicit selections may trigger a content read.
+            if entry['status'] == 'AVAILABLE':
+                try:
+                    with catalog.open_verified(entry['key'], verify_fresh=False):
+                        continue
+                except ValueError as error:
+                    if str(error) not in ('local_file_changed', 'local_file_missing'):
+                        raise
+            pending.append(entry)
+        return pending
 
     def start(self, body):
         if set(body) != {'action', 'key', 'consent'} or body.get('consent') is not True or not isinstance(body.get('key'), str):
             raise ValueError('download_consent_required')
         with self.guard:
             cur_st = self._recover_stale_running()
-            if cur_st.get('status') == 'running' or self.desktop.state().get('status') == 'running' or self.directories.state().get('status') == 'running':
+            desktop = self.desktop.state()
+            if cur_st.get('status') == 'running' or desktop.get('status') == 'running' or self.directories.state().get('status') == 'running':
                 raise ValueError('sync_already_running')
-            entry = self.entry(body['key'])
-            if entry['status'] == 'AVAILABLE': return {'ok': True, 'status': 'available'}
-            state = self.state()
-            state.update(status='running', key=entry['key'], started_at=now(), requests=0, bytes=0, message='正在核对文件访问权限…')
-            state.setdefault('files', {})[entry['key']] = {'status': 'running', 'message': state['message']}
+            from local_files import Catalog
+            catalog = Catalog(self.wb.root, self.desktop.config['canvas_url'])
+            allowed = {'course_' + str(cid) for cid in desktop['course_scope']}
+            pending = self._selected_downloads(catalog, [body['key']], allowed)
+            if not pending: return {'ok': True, 'status': 'available'}
+            entry, = pending
+            state = dict(files=cur_st.get('files', {}), status='running', key=entry['key'],
+                         started_at=now(), requests=0, bytes=0, message='正在核对文件访问权限…')
+            state['files'].pop(entry['key'], None)
+            state['files'][entry['key']] = {'status': 'running', 'message': state['message']}
             self.save(state)
             self.thread = threading.Thread(target=self.run, args=(entry,), daemon=True); self.thread.start()
         return {'ok': True, 'status': 'running'}
@@ -175,29 +198,22 @@ class DesktopDownload:
             raise ValueError('download_consent_required')
         with self.guard:
             cur_st = self._recover_stale_running()
-            if cur_st.get('status') == 'running' or self.desktop.state().get('status') == 'running' or self.directories.state().get('status') == 'running':
+            desktop = self.desktop.state()
+            if cur_st.get('status') == 'running' or desktop.get('status') == 'running' or self.directories.state().get('status') == 'running':
                 raise ValueError('sync_already_running')
             from local_files import Catalog
-            allowed_scopes = {'course_' + str(cid) for cid in self.desktop.state()['course_scope']}
+            allowed_scopes = {'course_' + str(cid) for cid in desktop['course_scope']}
             catalog = Catalog(self.wb.root, self.desktop.config['canvas_url'])
             if catalog.status != 'READY':
                 raise ValueError('local_files_unavailable')
-            candidates = [
-                e for e in catalog.entries
-                if e['scope'] in allowed_scopes
-                and e['status'] not in ('AVAILABLE', 'AMBIGUOUS', 'UNSAFE_PATH')
-            ]
             if body.get('keys') is not None:
                 req_keys = body.get('keys')
                 if not isinstance(req_keys, list) or not req_keys or any(not isinstance(k, str) for k in req_keys):
                     raise ValueError('download_file_unavailable')
-                want = set(req_keys)
-                selected = [e for e in catalog.entries if e['key'] in want and e['scope'] in allowed_scopes]
-                if ({e['key'] for e in selected} != want
-                        or any(e['status'] in ('AMBIGUOUS', 'UNSAFE_PATH') for e in selected)):
-                    raise ValueError('download_file_unavailable')
-                candidates = [e for e in candidates if e['key'] in want]
+                candidates = self._selected_downloads(catalog, req_keys, allowed_scopes)
             else:
+                candidates = [e for e in catalog.entries if e['scope'] in allowed_scopes
+                              and e['status'] not in ('AVAILABLE', 'AMBIGUOUS', 'UNSAFE_PATH')]
                 scope = body.get('scope')
                 if scope:
                     if scope not in allowed_scopes:
@@ -216,9 +232,8 @@ class DesktopDownload:
             entries = candidates[:self.MAX_BATCH_FILES]
             if not entries:
                 return {'ok': True, 'status': 'available', 'total': 0}
-            state = self.state()
-            state.update(
-                status='running',
+            state = dict(
+                files=cur_st.get('files', {}), status='running',
                 key=entries[0]['key'],
                 started_at=now(),
                 requests=0,
@@ -227,13 +242,14 @@ class DesktopDownload:
                 message=f'准备批量获取 {len(entries)} 份文件…',
             )
             for e in entries:
-                state.setdefault('files', {})[e['key']] = {'status': 'queued', 'message': '排队获取中'}
+                state['files'].pop(e['key'], None)
+                state['files'][e['key']] = {'status': 'queued', 'message': '排队获取中'}
             self.save(state)
             self.thread = threading.Thread(target=self.run_batch, args=(entries,), daemon=True)
             self.thread.start()
         return {'ok': True, 'status': 'running', 'total': len(entries)}
 
-    def _download_single(self, entry, client, transport, principal, publish, deadline, verify_principal=True):
+    def _download_single(self, entry, client, transport, principal, publish, deadline, verify_principal=True, *, batch=True):
         """使用既有客户端、PinnedTransport 与 SHA-256 校验安全下载单个文件。"""
         import hashlib, os, time
         from urllib.parse import urlsplit
@@ -360,7 +376,9 @@ class DesktopDownload:
                 try:
                     store.db.execute('BEGIN IMMEDIATE')
                     store.ingest(entry['scope'], 'files', [meta], 'file-' + uuid.uuid4().hex, observed_at=now(), complete=False, commit=False)
-                    store.db.execute('INSERT OR REPLACE INTO downloads VALUES(?,?,?,?,?)', (entry['scope'], entry['file_id'], revision, str(target), digest.hexdigest()))
+                    binding = (entry['scope'], entry['file_id'], revision, str(target), digest.hexdigest())
+                    if not store.db.execute(BIND_DOWNLOAD, binding).rowcount:
+                        raise ValueError('download_hash_mismatch')
                     store.db.commit()
                 except BaseException:
                     store.db.rollback()
@@ -371,13 +389,20 @@ class DesktopDownload:
                     raise
                 finally:
                     store.db.close()
-                catalog = Catalog(self.wb.root, client.origin)
-                if catalog.status != 'READY':
-                    raise ValueError('local_files_unavailable')
                 from local_files import opaque
                 file_key = opaque(entry['scope'], entry['file_id'], revision)
-                with catalog.open_verified(file_key, verify_fresh=False):
-                    pass
+                if batch:
+                    catalog = Catalog(self.wb.root, client.origin, file_identity=(entry['scope'], entry['file_id']))
+                    with catalog.open_verified(file_key, verify_fresh=False):
+                        pass
+                else:
+                    catalog = Catalog(self.wb.root, client.origin)
+                    if catalog.status != 'READY':
+                        raise ValueError('local_files_unavailable')
+                    if not any(e['key'] == file_key for e in catalog.entries):
+                        raise ValueError('local_file_not_found')
+                    with catalog.open_verified(file_key):
+                        pass
             return file_key, count
         finally:
             if tmp is not None:
@@ -386,11 +411,20 @@ class DesktopDownload:
                 except OSError:
                     pass
 
+    def _download_principal(self, client):
+        principal = client.get('/api/v1/users/self/profile')['data'].get('id')
+        if hasattr(self.desktop, "check_principal"):
+            self.desktop.check_principal(principal)
+        elif type(principal) is not int or principal <= 0:
+            raise ValueError('invalid_profile')
+        return principal
+
     def run_batch(self, entries, client=None, transport=None):
         """后台顺序执行批量文件下载，自动轮换只读会话、对瞬时网络抖动做有界重试，并节流持久化状态。"""
         import time
         from c1_redirects import PinnedTransport
         state = self.state()
+        state["status"] = "running"
         injected_client = client is not None
         done = 0; failed = 0; total_bytes = 0
         last_save_at = [0.0]
@@ -399,7 +433,6 @@ class DesktopDownload:
             now_m = time.monotonic()
             if not force and (now_m - last_save_at[0]) < 0.8:
                 return
-            self._trim_file_statuses(state)
             try:
                 self.save(state)
                 last_save_at[0] = now_m
@@ -409,9 +442,7 @@ class DesktopDownload:
         try:
             client = client or self.desktop.read_client(budget=140)
             transport = transport or PinnedTransport()
-            principal = client.get('/api/v1/users/self/profile')['data'].get('id')
-            if type(principal) is not int:
-                raise ValueError('invalid_profile')
+            principal = self._download_principal(client)
 
             def rotate_client():
                 nonlocal client
@@ -513,6 +544,7 @@ class DesktopDownload:
     @staticmethod
     def failure(error):
         return {
+            'download_hash_mismatch': '同一版本内容发生变化，已保留原记录。请更新课件目录。',
             'download_too_large': '文件超过本次 256 MB 获取上限，请在 Canvas 获取。',
             'download_size_mismatch': '文件传输不完整，未保存为可用文件。请重新确认后获取。',
             'download_content_invalid': 'Canvas 返回的内容不是预期文件，未保存。请在 Canvas 确认访问权限。',
@@ -532,156 +564,28 @@ class DesktopDownload:
         }.get(str(error), DesktopSync.failure(error))
 
     def run(self, entry, client=None, transport=None):
-        import hashlib, http.client, os, ssl, sys, time
-        from urllib.parse import urlsplit
-        from urllib.request import Request
-        from local_files import version, Catalog
-        from sync import safe
-        from c1_live import DesktopReadClient
-        from c1_redirects import PinnedTransport, checked_url
-        from rc_runtime import manual_network
-        state = self.state(); tmp = None
-        client = client or self.desktop.read_client(budget=10)
-        transport = transport or PinnedTransport()
-        deadline = time.monotonic() + 300
-        def check():
-            if time.monotonic() >= deadline: raise ValueError('download_expired')
+        import time
+        from c1_redirects import PinnedTransport
+        state = self.state()
+        row = state['files'][entry['key']]
+
         def publish(message):
-            state.update(message=message, requests=client.used)
-            state['files'][entry['key']].update(status=state['status'], message=message)
+            state.update(message=message, requests=client.used if client else 0)
+            row.update(status=state['status'], message=message)
             self.save(state)
+
         try:
-            principal = client.get('/api/v1/users/self/profile')['data'].get('id')
-            if type(principal) is not int: raise ValueError('invalid_profile')
-            meta = client.get('/api/v1/courses/' + entry['scope'][7:] + '/files/' + entry['file_id'])['data']
-            if (type(meta) is not dict or str(meta.get('id')) != entry['file_id'] or meta.get('locked_for_user') is True
-                    or meta.get('hidden_for_user') is True and not entry.get('reference_sources')):
-                raise ValueError('download_access_denied')
-            # Canvas permits "only available with a link" files: hidden in the
-            # course directory, explicitly linked by the teacher. The exact
-            # source association admits that path; locked files still refuse,
-            # and the normal authenticated file response enforces access.
-            if meta.get('course_id') not in (None, int(entry['scope'][7:])) or meta.get('context_id') not in (None, int(entry['scope'][7:])):
-                raise ValueError('download_file_unavailable')
-            size = meta.get('size')
-            if type(size) is not int or size < 0: raise ValueError('download_file_unavailable')
-            if size > self.MAX_BYTES: raise ValueError('download_too_large')
-            revision = version(meta)
-            if entry.get('version') is not None and entry['version'] != revision:
-                raise ValueError('download_version_changed')
-            from platform_compat import fit_path_for_windows, verify_safe_tree_windows
-            parent_dir = self.wb.root / 'courses' / entry['scope'] / 'files' / entry['file_id'] / revision
-            target = fit_path_for_windows(parent_dir, safe(meta.get('display_name') or meta.get('filename') or 'file'), reserve_suffix_units=44)
-            verify_safe_tree_windows(parent_dir)
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                raise ValueError('download_disk_write_failed') from None
-            verify_safe_tree_windows(parent_dir)
-            tmp = target.with_name(target.name + '.part-' + uuid.uuid4().hex)
-            # Start with the fresh exact-file URL from Canvas. Redirects carry
-            # no Canvas credentials, even when they return to the same origin.
-            url, host = checked_url(meta.get('url'))
-            same_origin_first_hop = urlsplit(url).netloc.lower() == urlsplit(client.origin).netloc.lower()
-            seen = set(); digest = hashlib.sha256(); count = 0; magic = b''
-            publish('正在获取 ' + entry['name'] + '…')
-            for hop in range(7):
-                check()
-                if url in seen: raise ValueError('download_redirect_limit')
-                seen.add(url)
-                if client.used >= client.budget - 1: raise ValueError('read_scope_exhausted')
-                client.used += 1
-                req = (client.api.request(url, boundary=lambda req: req)
-                       if (hop == 0 and same_origin_first_hop)
-                       else Request(url, headers={'User-Agent': 'CampusKeep/1.0'}))
-                try:
-                    with manual_network(), transport.open(req, timeout=30) as response:
-                        if response.status in (301, 302, 303, 307, 308):
-                            url, host = checked_url(response.headers.get('Location'), url)
-                            continue
-                        if response.status == 401: raise ValueError('canvas_auth_failed')
-                        if response.status in (403, 404): raise ValueError('download_access_denied')
-                        if response.status == 429: raise ValueError('canvas_rate_limited')
-                        if response.status != 200: raise ValueError('canvas_read_failed')
-                        if 'text/html' in response.headers.get('Content-Type', '').lower() and 'text/html' not in str(meta.get('content-type', '')):
-                            raise ValueError('download_content_invalid')
-                        try:
-                            output = tmp.open('xb')
-                        except OSError:
-                            raise ValueError('download_disk_write_failed') from None
-                        with output:
-                            while True:
-                                check(); block = response.read(65536)
-                                if not block: break
-                                count += len(block)
-                                if count > size or count > self.MAX_BYTES: raise ValueError('download_size_mismatch')
-                                magic = (magic + block)[:64]; digest.update(block)
-                                try:
-                                    output.write(block)
-                                except OSError:
-                                    raise ValueError('download_disk_write_failed') from None
-                            try:
-                                output.flush(); os.fsync(output.fileno())
-                            except OSError:
-                                raise ValueError('download_disk_write_failed') from None
-                        if count != size: raise ValueError('download_size_mismatch')
-                        if str(meta.get('filename', '')).lower().endswith('.pdf') and not self._is_valid_pdf_prefix(magic):
-                            raise ValueError('download_content_invalid')
-                        break
-                except TimeoutError:
-                    raise ValueError('download_expired') from None
-                except ssl.SSLError:
-                    raise ValueError('download_ssl_error') from None
-                except (OSError, http.client.HTTPException):
-                    raise ValueError('canvas_network_failed') from None
-            else: raise ValueError('download_redirect_limit')
-            check()
-            if client.get('/api/v1/users/self/profile')['data'].get('id') != principal: raise ValueError('account_changed')
-            with self.wb.lock:
-                # Preserve local edits, following the existing sync downloader.
-                verify_safe_tree_windows(parent_dir)
-                original_target = target
-                while True:
-                    try:
-                        os.link(tmp, target)
-                        break
-                    except FileExistsError:
-                        target = self._recovered_target(original_target, fit_path_for_windows, uuid.uuid4().hex)
-                tmp.unlink(); tmp = None
-                created_target = target
-                store = Store(self.wb.root)
-                try:
-                    store.db.execute('BEGIN IMMEDIATE')
-                    store.ingest(entry['scope'], 'files', [meta], 'file-' + uuid.uuid4().hex, observed_at=now(), complete=False, commit=False)
-                    store.db.execute('INSERT OR REPLACE INTO downloads VALUES(?,?,?,?,?)', (entry['scope'], entry['file_id'], revision, str(target), digest.hexdigest()))
-                    store.db.commit()
-                except BaseException:
-                    store.db.rollback()
-                    try:
-                        created_target.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    raise
-                finally: store.db.close()
-                catalog = Catalog(self.wb.root, client.origin)
-                if catalog.status != 'READY': raise ValueError('local_files_unavailable')
-                current = next((e for e in catalog.entries if e['scope'] == entry['scope'] and e['file_id'] == entry['file_id']), None)
-                if current is None: raise ValueError('local_file_not_found')
-                with catalog.open_verified(current['key']): pass
-            state.update(status='success', bytes=count, finished_at=now(), file_key=current['key'])
-            state['files'][entry['key']].update(file_key=current['key'])
+            client = client or self.desktop.read_client(budget=10)
+            transport = transport or PinnedTransport()
+            principal = self._download_principal(client)
+            file_key, count = self._download_single(entry, client, transport, principal, publish,
+                                                    time.monotonic() + 300, batch=False)
+            state.update(status='success', bytes=count, finished_at=now(), file_key=file_key)
+            row.update(file_key=file_key)
             publish('已保存到本机，可离线打开。')
         except Exception as error:
-            print(f'[CampusKeep download_error] type={type(error).__name__} code={error}', file=sys.stderr, flush=True)
             state.update(status='failed', finished_at=now())
-            try:
-                publish(self.failure(error))
-            except OSError:
-                pass
+            publish(self.failure(error))
         finally:
-            if tmp is not None:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            client.close()
+            if client is not None:
+                client.close()

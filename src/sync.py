@@ -18,6 +18,11 @@ from settings import load_config, MIRROR_NAME
 BASE = Path(__file__).resolve().parent
 UTC = dt.timezone.utc
 
+# A repair may move the copy, but cannot change the original hash of a version.
+BIND_DOWNLOAD = """INSERT INTO downloads(scope,id,version,path,hash) VALUES(?,?,?,?,?)
+                   ON CONFLICT(scope,id,version) DO UPDATE SET path=excluded.path
+                   WHERE downloads.hash=excluded.hash"""
+
 def now(): return dt.datetime.now(UTC).isoformat()
 def packed(x): return json.dumps(x, ensure_ascii=False, sort_keys=True)
 def digest(x): return hashlib.sha256(x).hexdigest()
@@ -252,6 +257,10 @@ class Store:
         raw=packed(clean(data)); path=self.root/'raw'/scope/kind/(digest(raw.encode())+'.json')
         if not path.exists(): atomic(path,raw)
         items=data if isinstance(data,list) else [data]; present=set()
+        if complete_contexts is not None:
+            # Retain the full raw response, but reconcile only courses committed by this run.
+            items = [row for row in items if row['context_code'] in complete_contexts]
+            undated_contexts = {row['context_code'] for row in items if 'start_at' not in row}
         self.db.execute('BEGIN IMMEDIATE' if commit else 'SAVEPOINT store_ingest')
         try:
             receipt_hash=None
@@ -275,6 +284,11 @@ class Store:
                 present.add(oid)
                 body=packed(clean(item)); h=digest(body.encode())
                 old=self.db.execute('SELECT body,hash,state FROM objects WHERE scope=? AND kind=? AND id=?',(scope,kind,oid)).fetchone()
+                if complete_contexts is not None and old:
+                    previous = json.loads(old[0])
+                    if (previous.get('context_code') != item['context_code']
+                            or (previous.get('start_at') and 'start_at' not in item)):
+                        raise Failure('calendar_event_invalid')
                 state='visible'; reason='observed_in_successful_response'
                 if item.get('published') is False: state='unpublished'; reason='api_published_false'
                 if item.get('hidden') is True or item.get('hidden_for_user') is True: state='hidden'; reason='api_hidden_flag'
@@ -288,12 +302,17 @@ class Store:
                     self.db.execute('INSERT OR REPLACE INTO assignment_bindings VALUES(?,?,?,?,?,?,?,?,?)',(stamp,scope,kind,oid,h,path.stem,receipt_hash,index,due_state(clean(item))))
             if complete:
                 for oid,body,state in self.db.execute('SELECT id,body,state FROM objects WHERE scope=? AND kind=?',(scope,kind)).fetchall():
-                    # A filtered calendar list only establishes absence in its requested contexts.
-                    if complete_contexts is not None and json.loads(body).get('context_code') not in complete_contexts:
+                    if oid in present or state == 'missing':
                         continue
-                    if oid not in present and state!='missing':
-                        self.db.execute('UPDATE objects SET first_missing=?,state="missing",reason="unknown" WHERE scope=? AND kind=? AND id=?',(observed_at,scope,kind,oid))
-                        self.db.execute('INSERT INTO changes VALUES(?,?,?,?,?,?,?)',(stamp,scope,kind,oid,'first_missing_unknown',body,None))
+                    if complete_contexts is not None:
+                        previous = json.loads(body)
+                        if previous.get('context_code') not in complete_contexts:
+                            continue
+                        # Metadata without dates cannot establish that a scheduled class disappeared.
+                        if previous['context_code'] in undated_contexts and previous.get('start_at'):
+                            raise Failure('calendar_event_invalid')
+                    self.db.execute('UPDATE objects SET first_missing=?,state="missing",reason="unknown" WHERE scope=? AND kind=? AND id=?',(observed_at,scope,kind,oid))
+                    self.db.execute('INSERT INTO changes VALUES(?,?,?,?,?,?,?)',(stamp,scope,kind,oid,'first_missing_unknown',body,None))
             # Content-addressed raw snapshots retain every distinct version; these
             # rows retain each observation and its source timestamp atomically
             # with objects and changes.
@@ -552,11 +571,14 @@ class Sync:
                     out.write(block); h.update(block); n+=len(block)
                 out.flush(); os.fsync(out.fileno())
             if f.get('size') is not None and n!=int(f['size']): raise Failure('file_size_mismatch')
-            if target.exists() and file_digest(target)!=h.hexdigest():
+            checksum=h.hexdigest()
+            if target.exists() and file_digest(target)!=checksum:
                 # Protect any local edits to the managed file too.
-                target=fit_path_for_windows(target.parent, target.name+'.recovered-'+str(time.time_ns()), reserve_suffix_units=0)
-            atomic_replace_with_retry(tmp,target)
-            self.s.db.execute('INSERT OR REPLACE INTO downloads VALUES(?,?,?,?,?)',(scope,fid,version,str(target),h.hexdigest())); self.s.db.commit()
+                target=fit_path_for_windows(target.parent, f'{target.stem}.recovered-{time.time_ns()}{target.suffix}', reserve_suffix_units=0)
+            with self.s.db:
+                if not self.s.db.execute(BIND_DOWNLOAD,(scope,fid,version,str(target),checksum)).rowcount:
+                    raise Failure('download_hash_mismatch')
+                atomic_replace_with_retry(tmp,target)
         except (Failure,OSError,URLError,TimeoutError) as e:
             self.errors.append((scope,'download_'+fid,str(e) if isinstance(e,Failure) else 'file_io_error'))
         finally:

@@ -4,6 +4,7 @@ A fresh private destination is mandatory. Only verified download records are
 rebased there. No install, server, sync, native action or evidence promotion.
 """
 import collections
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -181,7 +182,7 @@ def prepare_download_copy(source_root, destination_root):
         target = destination / 'history.sqlite3'
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         os.close(fd)
-        with sqlite3.connect(target) as target_db:
+        with closing(sqlite3.connect(target)) as target_db:
             def progress(status, remaining, total):
                 if time.monotonic() > deadline:
                     raise ValueError('copy_time_limit')
@@ -243,7 +244,7 @@ def prepare_download_copy(source_root, destination_root):
                     except OSError:
                         category, reason = 'UNSAFE', 'anchored_file_access_failed'
         results.append(dict(result, classification=category, reason=reason))
-    with sqlite3.connect(destination / 'history.sqlite3') as connection:
+    with closing(sqlite3.connect(destination / 'history.sqlite3')) as connection:
         if connection.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0]:
             raise ValueError('relocation_copy_triggers_unsupported')
         connection.executemany('UPDATE downloads SET path=? WHERE scope=? AND id=? AND version=?', updates)

@@ -106,8 +106,12 @@ class Store:
         return json.loads(r[0]) if r else default
     def set_setting(self,key,value):
         with self.db() as c:c.execute('insert or replace into settings values(?,?)',(key,json.dumps(value,ensure_ascii=False)))
-    def task_states(self):
-        with self.db() as c:return {k:json.loads(v) for k,v in c.execute('select key,body from task_state')}
+    def task_states(self,keys=None):
+        sql='select key,body from task_state'
+        if keys is not None:
+            if not keys:return {}
+            sql+=' where key in ('+','.join('?'*len(keys))+')'
+        with self.db() as c:return {k:json.loads(v) for k,v in c.execute(sql,keys or ())}
     def save_state(self,key,state,event='edit'):
         at=time.time()
         with self.db() as c:

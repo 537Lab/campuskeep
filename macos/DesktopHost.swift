@@ -102,7 +102,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // 显式跳转优先；换端口前仍读取旧页面，避免丢失日常导航位置。
         guard pendingDestination == nil, let url = web?.url,
               url.host == "127.0.0.1", url.port == loadedPort,
-              let fragment = url.fragment, !fragment.isEmpty else { return }
+              let fragment = url.fragment(percentEncoded: true), !fragment.isEmpty else { return }
         route = fragment
     }
     @objc func reconnect(_ sender: Any? = nil) {
@@ -134,18 +134,10 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 return
             }
             self.rememberCurrentRoute()
-            var comps = URLComponents()
-            comps.scheme = "http"
-            comps.host = "127.0.0.1"
-            comps.port = DesktopProfile.port
-            comps.path = "/"
-            comps.fragment = self.route
-            // 换端口保留原始片段编码，避免 %2F 等标识被再次编码或解码。
-            if self.hasLoadedPage, self.pendingDestination == nil, let current=self.web.url,
-               current.scheme == "http",current.host == "127.0.0.1",current.port == self.loadedPort {
-                comps.percentEncodedFragment = URLComponents(url:current,resolvingAgainstBaseURL:false)?.percentEncodedFragment
+            // 通知和 WebKit 提供的片段已经编码，不能再次转义任务键里的 %2F。
+            guard let url = URL(string: "http://127.0.0.1:\(DesktopProfile.port)/#\(self.route)") else {
+                self.showConnectionError("invalid_local_url", showRetryCover: userInitiated); return
             }
-            guard let url = comps.url else { self.showConnectionError("invalid_local_url", showRetryCover: userInitiated); return }
             self.navigationFinished = false; self.hasLoadedPage = false; self.pagePresented = false; self.loadedPort = DesktopProfile.port
             self.showStatus("正在打开已保存的课程… / Opening saved courses…", canRetry:false)
             self.activeNavigation = self.web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:10))
@@ -182,9 +174,6 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         try { await fn(); } catch (error) { return 'page_refresh_failed'; }
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         if (window.campuskeepPageReady !== true || document.readyState !== 'complete') return 'page_not_ready';
-        if(typeof advanceReminderClock==='function')advanceReminderClock();
-        notificationStatusRequested=false;
-        if(typeof requestNotificationStatus==='function')requestNotificationStatus();
         return 'ready';
         """
         web.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
@@ -544,8 +533,8 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard !DesktopProfile.demo else {notificationState("channel_disabled");return}
         let action=body["action"] as? String ?? ""
         if action == "status" {
-            notifications.status { [weak self] permission in
-                self?.web.evaluateJavaScript("window.campuskeepSystemNotificationStatus && window.campuskeepSystemNotificationStatus('"+permission+"')")
+            notifications.status { [weak self] permission, enabled in
+                self?.web.evaluateJavaScript("window.campuskeepSystemNotificationStatus && window.campuskeepSystemNotificationStatus('\(permission)',\(enabled))")
             }
             return
         }
@@ -557,24 +546,6 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             notifications.enable { [weak self] in self?.web.evaluateJavaScript("window.campuskeepSyncNativeReminders && window.campuskeepSyncNativeReminders()") };return
         }
         if action == "test" {notifications.test();return}
-        if action == "send_now" {
-            let title = (body["title"] as? String ?? "CampusKeep").prefix(120)
-            let msg = (body["body"] as? String ?? "").prefix(300)
-            let nid = (body["id"] as? String ?? ("ck-now-" + UUID().uuidString)).prefix(120)
-            let center = UNUserNotificationCenter.current()
-            center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, _ in
-                guard granted else { self?.notificationState("denied"); return }
-                let content = UNMutableNotificationContent()
-                content.title = String(title)
-                content.body = String(msg)
-                content.sound = .default
-                content.threadIdentifier = "campuskeep-learning-goals"
-                content.userInfo = ["route": "tasks"]
-                let req = UNNotificationRequest(identifier: String(nid), content: content, trigger: UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false))
-                center.add(req) { err in self?.notificationState(err == nil ? "delivered" : "error") }
-            }
-            return
-        }
         guard action == "plans",let rows=body["plans"] as? [[String:Any]],rows.count<=300 else {return}
         notifications.reconcile(rows.compactMap(NativeNotificationPlan.decode))
     }
@@ -709,7 +680,9 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
     func webViewWebContentProcessDidTerminate(_ webView:WKWebView) {
         // The document may have navigated since the last native menu action.
-        if let fragment=webView.url?.fragment {route=fragment}
+        if pendingDestination == nil, let fragment=webView.url?.fragment(percentEncoded:true), !fragment.isEmpty {
+            route=fragment
+        }
         connectionGeneration += 1; finishConnection()
         hasLoadedPage=false;navigationFinished=false;activeNavigation=nil
         guard !windowClosed else { return }
@@ -731,15 +704,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let work=DispatchWorkItem { [weak self] in
             guard let self=self,!self.windowClosed,self.connectionGeneration==generation,
                   self.contentProcessRecoveryInFlight else { return }
-            var components=URLComponents()
-            components.scheme="http";components.host="127.0.0.1";components.port=DesktopProfile.port
-            components.path="/"
-            components.fragment=self.route
-            if let current=self.web.url,current.host=="127.0.0.1",current.port==self.loadedPort,
-               let encoded=URLComponents(url:current,resolvingAgainstBaseURL:false)?.percentEncodedFragment {
-                components.percentEncodedFragment=encoded
-            }
-            guard let url=components.url else {
+            guard let url = URL(string: "http://127.0.0.1:\(DesktopProfile.port)/#\(self.route)") else {
                 self.scheduleContentProcessRecovery();return
             }
             self.loadedPort=DesktopProfile.port

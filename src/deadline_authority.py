@@ -190,18 +190,16 @@ def native_date_permitted(task, root=None):
         return True
     if root is None:
         return False
-    from student_state import enabled, observations, epoch
+    from student_state import assignment_current_until, enabled, observations, epoch
     if enabled(root):
         if task.get('deadline_authoritative') is not True: return False
         from settings import canvas_url
         import time
         record=observations(root,canvas_url()).get(task.get('key'),{})
-        observed=epoch(record.get('observed_at'))
-        due=epoch(record.get('raw',{}).get('due_at'))
-        return bool(record.get('verified') and record.get('state') not in ('missing','deleted')
-                    and not record.get('refresh_incomplete') and observed is not None and -300<=time.time()-observed<=21600
-                    and task.get('deadline_authoritative') is True and due is not None
-                    and due==task.get('due_epoch'))
+        raw = record.get('raw', {})
+        due = epoch(raw.get('due_at'))
+        return (assignment_current_until(raw, record, time.time()) is not None
+                and due is not None and due == task.get('due_epoch'))
     from source_runtime import read_object, completed_generation
     from assignment_provenance import at_read as provenance_at_read
     from settings import canvas_url

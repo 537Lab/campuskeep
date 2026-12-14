@@ -12,13 +12,12 @@
   let dueSearch = '';
 
   // 资料页状态
-  let fileSearch = '';
+  const emptyFileView = {scope: '', folder: '', category: 'all', search: '', onlyAvailable: false};
+  let library = {...emptyFileView};
+  let courseFiles = {};
   let fileListLimit = 200;
   let fileListContext = '';
-  let fileCourseFilter = '';
-  let fileCategory = 'all'; // 'all' | 'lectures' | 'assignments' | 'exams'
-  let fileFolderKey = '';
-  let fileOnlyAvail = false;
+  let openTreeScope = null;
   let expandedFolders = new Set(); // 默认折叠所有子目录
   let fileCountMode = (() => { try { return localStorage.getItem('ck_file_count_mode') === 'raw' ? 'raw' : 'grouped'; } catch { return 'grouped'; } })(); // 'grouped' | 'raw'
   let bulkNoticeExpanded = false; // 批量数据集归并说明默认日常收起
@@ -42,7 +41,7 @@
   let aiAuthTab = ''; // '' (auto) | 'oauth' | 'apikey'
   let ttWeekOffset = 0; // 0 = 本周
   let ttImportBusy = false;
-  let seenNotifIds = new Set();
+  const seenNotifIds = new Map();
   let autoDlBackfillAttempted = false;
   let fileSearchTimer = null;
   let cloudSaveBusy = false;
@@ -77,6 +76,7 @@
 
   // 运行态
   let refreshPromise = null;
+  let taskChangeTimer, renderedCalendar;
   let stateRequestSequence = 0;
   let stateObservationWatermark = 0;
   let liveObservationWatermark = 0;
@@ -120,6 +120,9 @@
     file_consent_required: '更新目录需先选择课程并确认',
     download_consent_required: '获取课件需要确认',
     download_file_unavailable: '该文件不在当前已选课程范围内或不可获取',
+    local_file_changed: '本机副本与下载时的内容不同。',
+    local_file_missing: '原位置已找不到这份课件。',
+    local_file_missing_local: '本机副本已移走或大小有变化。',
     local_file_executable_blocked: '为防误执行，该类型可执行文件请点「定位」在文件管理器中查看',
     rc_verified_pdf_required: '当前版本不支持直接打开该文件类型，请点「定位」查看',
     invalid_sync_mode: '同步频率选项无效',
@@ -318,7 +321,12 @@
   const tasks = () => S?.tasks || [];
   const activities = () => S?.activities || S?.news || S?.news_timeline || [];
   const fileEntries = () => S?.local_files?.entries || [];
+  const fileBlock = { AMBIGUOUS: '文件记录冲突', UNSAFE_PATH: '本机路径异常' };
   const fileFolders = () => S?.local_files?.folders || [];
+  function downloadBlock(f) {
+    if (fileBlock[f.status]) return fileBlock[f.status];
+    if (!S.desktop_sync?.course_scope?.some(id => 'course_' + id === scopeOf(f))) return '未选择此课程';
+  }
 
   function scopeOf(item) {
     return item?.scope || item?.course_scope || (item?.kind === 'manual' ? '' : String(item?.source_key || item?.key || '').replace(/^notice\//, '').split('/')[0]);
@@ -408,19 +416,10 @@
   function classifyTask(t) {
     const c = t.canvas_status || {};
     const raw = c.raw || {};
-    const rawState = String(raw.workflow_state || '').toLowerCase();
-    // 当顶层 state 因跨通道同步被保守标为 unknown 时，直接读取 Canvas 官方原始 submission 字段
-    const st = (c.state && c.state !== 'unknown') ? String(c.state).toLowerCase() : rawState;
+    const st = c.state;
     const isManual = t.kind === 'manual';
     const needsResub = Boolean(c.needs_resubmission || raw.redo_request === true);
-    const hasSubmitted = typeof t.task_view?.received === 'boolean'
-      ? t.task_view.received === true
-      : Boolean(
-        ['submitted', 'graded', 'excused'].includes(st)
-        || raw.submitted_at
-        || (typeof raw.attempt === 'number' && raw.attempt > 0)
-        || raw.excused === true
-      );
+    const hasSubmitted = t.task_view?.received ?? c.received ?? (st === 'submitted');
     const isSubmitted = !isManual && hasSubmitted && !needsResub;
     // 用户亲手标记「已处理」或「已归档」后，必须立即移出默认待交页（在「全部」分栏仍可随时查看和恢复）
     const isDismissed = t.status === 'done' || t.status === 'archived';
@@ -431,32 +430,52 @@
     const now = Date.now();
     const isOverdue = dueMs !== null && dueMs < now;
 
-    if (isSubmitted) {
+    const goal = isManual || isDismissed ? null : ts(t.personal_due);
+    const activeGoal = goal > now ? goal : null;
+    const expired = c.current_until != null && now > c.current_until * 1000;
+    const sourceObligation = !expired && t.task_view?.source_obligation === true;
+    const resolved = isSubmitted || (!isManual && (t.task_view?.source_resolved ?? c.resolved ?? (st === 'graded' && c.grade_visibility === 'visible' && !c.missing)) && !needsResub && !sourceObligation);
+    const personalPlan = !isDismissed && (goal !== null || t.personal_progress_explicit || taskStatusRecovery.has(t.key));
+    if (resolved) {
+      const receipt = expired || c.current === false ? '已提交记录' : '已提交';
       return {
-        bucket: 'submitted',
-        dueMs,
-        isSubmitted: true,
-        isOverdue: false,
-        isDismissed,
-        pillText: st === 'graded' ? '已评分' : ((st === 'excused' || raw.excused === true) ? '已免交' : '已提交'),
+        bucket: personalPlan ? 'upcoming' : isSubmitted ? 'submitted' : 'handled',
+        dueMs, goalFirst: activeGoal, isSubmitted, resolved: true, isOverdue: false, isDismissed,
+        pillText: st === 'excused' || raw.excused ? '已免交' : st === 'graded' || !isSubmitted ? '已评分' : receipt,
         pillCls: 'is-good',
       };
     }
-    const sourceObligation = t.task_view?.source_obligation === true;
-    if (isDismissed || (!sourceObligation && ((optional && isOverdue) || (isNonCanvasSubmit && isOverdue)))) {
+    if (t.course_completed) {
+      const review = needsResub && !isDismissed;
+      return {bucket: personalPlan || review ? 'upcoming' : 'handled', dueMs: null, recordedDueMs: dueMs,
+        goalFirst: activeGoal, needsVerification: review, isSubmitted: false, isOverdue: false, isDismissed,
+        pillText: needsResub ? '课程已结束 · 核对重交' : '课程已结束', pillCls: review ? 'is-warn' : ''};
+    }
+    const verify = !isManual && (expired || t.canvas_due_state === 'unavailable' ||
+      (t.deadline_authoritative === false && dueMs !== null) ||
+      (!sourceObligation && (t.task_view?.needs_verification || st === 'unknown' || c.current === false)));
+    const outside = !sourceObligation && !verify && (optional || isNonCanvasSubmit) && isOverdue;
+    if (isDismissed || (outside && !activeGoal)) {
+      const sourceText = !isManual && !outside && needsResub
+        ? (verify ? 'Canvas 需重交 · 待核实' : (t.task_view?.canvas_label || '需重新提交'))
+        : '';
       return {
-        bucket: 'handled',
-        dueMs,
-        isSubmitted: false,
-        isOverdue,
-        isDismissed: true,
-        pillText: optional && isOverdue ? '可选 · 已截止' : (isNonCanvasSubmit && isOverdue ? '外部/线下提交' : (t.status === 'archived' ? '已归档' : '已处理')),
-        pillCls: (optional || isNonCanvasSubmit) && isOverdue ? '' : 'is-good',
+        bucket: 'handled', dueMs, isSubmitted: false, isOverdue, isDismissed: true,
+        pillText: outside ? (optional ? '可选 · 已截止' : '外部/线下提交') : (t.status === 'archived' ? '已归档' : '已处理'),
+        pillCls: outside ? '' : 'is-good',
+        sourcePillText: sourceText,
+        sourcePillCls: sourceText ? (verify ? 'is-warn' : 'is-danger') : '',
       };
     }
-    if (!isManual && t.task_view?.needs_verification && !sourceObligation) {
-      return {bucket: 'upcoming', dueMs: null, isSubmitted: false, isOverdue: false,
-        isDismissed: false, pillText: '待核实 · 请查看 Canvas', pillCls: 'is-warn'};
+    if (verify) {
+      return {bucket: 'upcoming', dueMs: null, recordedDueMs: dueMs, needsVerification: true,
+        goalFirst: activeGoal, isSubmitted: false, isOverdue: false, isDismissed: false,
+        pillText: sourceObligation ? (needsResub ? '需重交 · 截止待核实' : '截止待核实') : '待核实', pillCls: 'is-warn'};
+    }
+    if (outside) {
+      return {bucket: 'upcoming', dueMs: null, recordedDueMs: dueMs, goalFirst: activeGoal,
+        isSubmitted: false, isOverdue: false, isDismissed: false,
+        pillText: optional ? '可选提交' : '外部/线下提交', pillCls: ''};
     }
     if (isOverdue) {
       const isGroup = Boolean(c.group_assignment || t.work_entry?.submission?.group_category_id);
@@ -466,7 +485,7 @@
         isSubmitted: false,
         isOverdue: true,
         isDismissed: false,
-        pillText: needsResub ? '需重交 · 已过期' : (isGroup ? '小组作业 · 未见个人回执' : '已过期未交'),
+        pillText: isManual ? '个人目标已过' : needsResub ? '需重交 · 已过期' : (isGroup ? '小组作业 · 未见个人回执' : '已过期未交'),
         pillCls: 'is-danger',
       };
     }
@@ -476,33 +495,46 @@
       isSubmitted: false,
       isOverdue: false,
       isDismissed: false,
-      pillText: isManual ? '个人待办' : (optional ? '可选提交' : (needsResub ? '需重新提交' : '待提交')),
+      goalFirst: dueMs !== null && dueMs <= activeGoal ? null : activeGoal,
+      hidePill: !needsResub && !optional && !isNonCanvasSubmit,
+      pillText: isManual ? '个人待办' : needsResub ? '需重新提交' : optional ? '可选提交' : isNonCanvasSubmit ? '外部/线下提交' : '待提交',
       pillCls: isManual ? 'is-plan' : (optional ? '' : 'is-primary'),
     };
   }
 
+  function taskDateText(t, info) {
+    if (t.kind === 'manual') return info.dueMs === null ? '未设日期' : `目标 ${fmtDate(info.dueMs)}`;
+    const date = info.recordedDueMs ?? info.dueMs;
+    if (date === null) return info.needsVerification || t.canvas_due_state === 'unavailable' ? '截止时间待确认' : '无截止日期';
+    return `${info.needsVerification || t.deadline_authoritative === false ? '上次记录' : '截止'} ${fmtDate(date)}`;
+  }
+
   function countdownBadge(t, info) {
-    if (info.isSubmitted) {
-      const score = t.canvas_status?.raw?.score;
-      const grade = t.canvas_status?.raw?.grade;
-      if (t.canvas_status?.grade_visibility === 'visible' && (grade || typeof score === 'number')) {
-        return { text: grade ? `${grade}` : `${score} 分`, cls: 'is-good' };
-      }
-      return { text: '已交', cls: 'is-good' };
+    if (info.resolved || info.bucket === 'handled') {
+      const grade = visibleGrade(t);
+      return grade ? { text: grade.text, cls: '' } : null;
     }
-    if (info.dueMs === null) return { text: t.kind === 'manual' ? '未设日期' : '无截止日期', cls: '' };
-    const diffH = (info.dueMs - Date.now()) / 3600000;
-    if (diffH < 0) {
-      const days = Math.max(1, Math.ceil(Math.abs(diffH) / 24));
-      return { text: `已过 ${days} 天`, cls: 'is-hot' };
+    return info.dueMs === null ? null : { ...countdownAt(info.dueMs, t.kind === 'manual'), at: info.dueMs };
+  }
+
+  function countdownAt(dueMs, manual) {
+    const minutes = (dueMs - Date.now()) / 60000;
+    if (minutes < 0) {
+      const past = Math.floor(-minutes);
+      const elapsed = past < 60 ? `${past} 分钟` : past < 1440 ? `${Math.floor(past / 60)} 小时` : `${Math.floor(past / 1440)} 天`;
+      return { text: past ? '已过 ' + elapsed : '刚刚到期', cls: 'is-hot' };
     }
-    if (diffH <= 24) return { text: `${Math.max(1, Math.round(diffH))} 小时内`, cls: 'is-hot' };
-    if (diffH <= 72) return { text: `${Math.ceil(diffH / 24)} 天内`, cls: 'is-soon' };
-    return { text: `${Math.round(diffH / 24)} 天后`, cls: '' };
+    if (minutes === 0) return { text: '即将到期', cls: 'is-hot' };
+    if (minutes > 1440) return { text: `${Math.ceil(minutes / 1440)} 天内${manual ? '' : '截止'}`, cls: minutes <= 4320 ? 'is-soon' : '' };
+    const remaining = Math.ceil(minutes);
+    const hours = Math.floor(remaining / 60);
+    const rest = remaining % 60;
+    const duration = hours ? `${hours} 小时${rest ? ' ' + rest + ' 分' : ''}` : `${rest} 分钟`;
+    return { text: duration + (manual ? '内' : '后截止'), cls: 'is-hot' };
   }
 
   function attachmentsFor(item) {
-    return (item?.local_files?.entries || []).filter((f) => f.key && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
+    return (item?.local_files?.entries || []).filter((f) => f.key && !fileBlock[f.status]);
   }
 
   /**
@@ -510,24 +542,22 @@
    * 许多 Canvas 课程老师不在作业正文内嵌文件链接，而是直接上传到课程的 Assignment / Lab / Week 文件夹中。
    * 本函数在同课程官方目录与文件中按编号和关键词进行透明打分匹配，绝不跨课程猜测。
    */
-  function matchRelatedCourseFiles(task) {
+  function matchRelatedCourseFiles(task, attached) {
     const sc = scopeOf(task);
     if (!sc || task.kind === 'manual') return { files: [], assignmentFolderKey: '' };
-    const directKeys = new Set(attachmentsFor(task).map((f) => f.key));
-    const pool = fileEntries().filter((f) => scopeOf(f) === sc && !directKeys.has(f.key) && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
-    if (!pool.length) return { files: [], assignmentFolderKey: '' };
+    const titleLow = String(task.title || '').toLowerCase().replace(/phsae/g, 'phase');
 
-    const title = String(task.title || '').replace(/phsae/gi, 'phase');
-    const titleLow = title.toLowerCase();
-
-    // 提取强编号特征（如 assignment 1, phase 2, lab 4, tutorial 6, problem set 4, hw 2, quiz 1, week 5）
-    const numTags = [];
-    const tagRe = /\b(assignment|assign|phase|lab|tutorial|tut|problem\s*set|ps|homework|hw|quiz|week|project|part|report)\s*#?\s*(\d{1,2})\b/gi;
-    let m;
-    while ((m = tagRe.exec(titleLow)) !== null) {
-      const kind = m[1].replace(/\s+/g, '');
-      const num = m[2];
-      numTags.push({ kind, num, compact: `${kind}${num}`, spaced: `${kind} ${num}` });
+    // 标题、文件和目录使用同一编号规则，例如 Assignment #2 与 Assignment_02_Intro。
+    const tagRe = /(?:^|[^a-z0-9])(assign(?:ment)?|phase|lab|tut(?:orial)?|problem[\s_-]*set|ps|homework|hw|quiz|week|project|part|report)[\s_#-]*(\d{1,2})(?!\d)/g;
+    const tagKey = ([, kind, num]) => kind.replace(/[\s_-]/g, '') + ':' + Number(num);
+    const taskNums = new Set(Array.from(titleLow.matchAll(tagRe), tagKey));
+    function numberScore(label) {
+      let score = 0;
+      for (const match of label.matchAll(tagRe)) {
+        if (taskNums.has(tagKey(match))) score = 10;
+        else if (/^(assign|lab|tut|homework|hw|problem|ps|quiz|project)/.test(match[1])) return -1;
+      }
+      return score;
     }
 
     const stop = new Set([
@@ -540,46 +570,30 @@
     const isProjectTask = /\b(project|proposal|presentation|capstone)\b|项目|大作业/i.test(titleLow);
     const wantsAssignDir = !isProjectTask && /(assign|homework|hw|phase|lab|problem\s*set|tutorial|quiz|作业|实验)/i.test(titleLow);
     const docExtRe = /\.(pdf|docx?|pptx?|md|txt|ipynb|zip|xlsx?|csv)$/i;
-    const taskNums = new Set(numTags.map((x) => `${x.kind}:${x.num}`));
 
     const scored = [];
-    for (const f of pool) {
+    for (const f of fileEntries()) {
+      if (scopeOf(f) !== sc || attached.has(f.key) || fileBlock[f.status]) continue;
       const nameLow = String(f.name || f.filename || '').toLowerCase();
       const pathLow = String(f.folder_path || '').toLowerCase();
       const combined = `${pathLow} ${nameLow}`;
-      let score = 0;
+      let score = numberScore(combined);
+      if (score < 0) continue;
+      const phase = nameLow.match(/(?:^|[^a-z0-9])p(\d{1,2})(?!\d)/);
+      if (!score && phase && taskNums.has('phase:' + Number(phase[1]))) score = 6;
 
-      // 1. 强编号匹配（支持 lab4 / lab 4 / lab_4 等变体），同时防止跨编号串号（如 Project 串到 Assignment1）
-      for (const tg of numTags) {
-        const re = new RegExp(`(?:^|[^a-z0-9])${tg.kind}[\\s_\\-]*0?${tg.num}(?:$|[^0-9])`, 'i');
-        if (re.test(combined)) score += 10;
-        else if (tg.kind === 'phase' && new RegExp(`(?:^|[^a-z0-9])p${tg.num}(?:$|[^0-9])`, 'i').test(nameLow)) score += 6;
-      }
-      // 跨编号惩罚：文件明确属于另一个编号的 assignment/lab/hw/tutorial 时拒绝误匹配
-      const fileNumRe = /\b(assignment|assign|lab|tutorial|tut|homework|hw|problem\s*set|ps|quiz)\s*[\-_]?\s*(\d{1,2})\b/gi;
-      let fm;
-      let mismatchNum = false;
-      while ((fm = fileNumRe.exec(combined)) !== null) {
-        const fk = fm[1].replace(/\s+/g, '');
-        const fn = fm[2];
-        if (!taskNums.has(`${fk}:${fn}`)) {
-          mismatchNum = true;
-        }
-      }
-      if (mismatchNum && score < 10) continue;
-
-      // 2. 专有关键词匹配
+      // 专有关键词匹配
       for (const w of words) {
         if (nameLow.includes(w)) score += 6;
         else if (pathLow.includes(w)) score += 4;
       }
 
-      // 3. 项目类任务优先匹配 project/proposal/handout 目录或文件名
+      // 项目类任务优先匹配 project/proposal/handout 目录或文件名
       if (isProjectTask && /(project|proposal|presentation|capstone|handout)/i.test(combined)) {
         score += 7;
       }
 
-      // 4. 官方作业目录加权（仅限非项目类或编号兼容）
+      // 官方作业目录加权（仅限非项目类或编号兼容）
       const inAssignFolder = /(?:^|\/|\s)(assignments?|homework|hw\d*|homework&projects|problem\s*sets?)(?:$|\/|\s|\d)/i.test(pathLow);
       if (wantsAssignDir && inAssignFolder) {
         score += 4;
@@ -597,20 +611,19 @@
 
     scored.sort((a, b) => b.score - a.score || (b.file.status === 'AVAILABLE' ? 1 : 0) - (a.file.status === 'AVAILABLE' ? 1 : 0) || String(a.file.name || '').localeCompare(String(b.file.name || ''), 'zh-Hans-CN', { numeric: true }));
 
-    // 按任务类型精准挑选对应的官方目录：Project 任务只匹配 project 目录，绝不误导向 assignments 文件夹
-    const courseFolders = fileFolders().filter((fd) => fd.scope === sc);
-    let targetFolder = null;
-    if (isProjectTask) {
-      targetFolder = courseFolders.find((fd) => /^(projects?|project\s*handout|capstone|proposal)$/i.test(String(fd.name || '').trim()))
-        || courseFolders.find((fd) => /(project|capstone)/i.test(String(fd.name || '')) && !/assign/i.test(String(fd.name || '')));
-    } else if (wantsAssignDir) {
-      targetFolder = courseFolders.find((fd) => /^(assignments?|homework|homework&projects|assignment\s*\d+|problem\s*sets?)$/i.test(String(fd.name || '').trim()))
-        || courseFolders.find((fd) => /(assign|homework|lab)/i.test(String(fd.name || '')));
-    }
+    // 优先同编号目录。没有匹配时只退到未编号的通用目录。
+    const folders = fileFolders().filter((fd) => fd.scope === sc);
+    const generic = isProjectTask ? /^(projects?|project\s*handout|capstone|proposal)$/i
+      : /^(assignments?|homework|homework&projects|problem\s*sets?)$/i;
+    const broad = isProjectTask ? /(project|capstone)/i : /(assign|homework|lab)/i;
+    const targetFolder = (isProjectTask || wantsAssignDir) && (
+      folders.find((fd) => numberScore(fd.name.toLowerCase()) > 0)
+      || folders.find((fd) => generic.test(fd.name.trim()))
+      || folders.find((fd) => broad.test(fd.name) && fd.name.toLowerCase().search(tagRe) < 0 && !(isProjectTask && /assign/i.test(fd.name)))
+    );
 
     return {
       files: scored.slice(0, 8).map((x) => x.file),
-      topScore: scored[0]?.score || 0,
       assignmentFolderKey: targetFolder?.key || '',
       assignmentFolderName: targetFolder?.name || '',
     };
@@ -624,44 +637,49 @@
   function findReferencedAnnouncements(task) {
     const sc = scopeOf(task);
     if (!sc || task.kind === 'manual') return [];
-    const text = `${task.work_entry?.original_text || ''} ${task.text || ''}`;
-    const wantedKeys = new Set();
-    const re = /\/courses\/(\d+)\/(?:discussion_topics|announcements)\/(\d+)/gi;
-    let m;
-    while ((m = re.exec(text)) !== null) {
-      wantedKeys.add(`course_${m[1]}/announcements/${m[2]}`);
+    const origin = normalizeCanvasOrigin(S?.desktop_sync?.origin || task.source);
+    const text = task.work_entry?.original_text || task.text || '';
+    const wanted = new Set();
+    const links = /(?:^|[\s("'（：\u4e00-\u9fff])(?:(https:\/\/[a-z0-9.-]+(?::\d+)?))?\/courses\/(\d+)\/(?:discussion_topics|announcements)\/(\d+)\/?(?=$|[?#\s)"'）.,，。])/gi;
+    for (const [, host, course, id] of text.matchAll(links)) {
+      if (sc !== 'course_' + course || (host && (!origin || normalizeCanvasOrigin(host) !== origin))) continue;
+      wanted.add(sc + '/announcements/' + id);
     }
-    for (const rel of task.related_announcements || []) {
-      if (rel?.key) wantedKeys.add(rel.key);
+    for (const rel of task.related_announcements || []) wanted.add(rel.key);
+    if (!wanted.size) return [];
+    const notices = new Map();
+    for (const row of [...activities(), ...(S?.announcements || [])]) {
+      if (wanted.has(row.key) && !notices.has(row.key)) notices.set(row.key, row);
     }
-    if (!wantedKeys.size) return [];
+    return [...wanted].map((key) => notices.get(key)).filter(Boolean);
+  }
 
-    const pool = [...activities(), ...(S?.announcements || [])];
-    const byKey = new Map();
-    for (const item of pool) {
-      if (item?.key && !byKey.has(item.key)) byKey.set(item.key, item);
+  function taskAttachments(task) {
+    const notices = findReferencedAnnouncements(task);
+    const files = new Map();
+    for (const item of [task, ...notices]) {
+      for (const file of attachmentsFor(item)) {
+        if (!files.has(file.key)) files.set(file.key, file);
+      }
     }
-    const out = [];
-    for (const k of wantedKeys) {
-      const hit = byKey.get(k);
-      if (hit) out.push(hit);
-    }
-    return out;
+    return { notices, files };
   }
 
   // ==================== 资料智能分类与真实文件夹树 ====================
   function classifyFileCategory(f) {
     const hay = `${f.name || ''} ${f.filename || ''} ${f.folder_path || ''}`.toLowerCase();
+    const name = f.filename || f.name;
     if (/(exam|midterm|final|quiz|mock|sample|past\s*paper|test|solution|review|cheat\s*sheet|模拟|真题|考试|测验|复习)/.test(hay)) {
       return 'exams';
     }
-    if (/(assign|homework|\bhw\d|\blab\d|\blab\b|tutorial|\btut\d|project|report|submission|exercise|worksheet|code|starter|作业|实验|\.ipynb$|\.zip$|\.py$)/.test(hay)) {
+    if (/(assign|homework|\bhw\d|\blab\d|\blab\b|tutorial|\btut\d|project|report|submission|exercise|worksheet|code|starter|作业|实验)/.test(hay)
+        || /\.(ipynb|zip|py)$/i.test(name)) {
       return 'assignments';
     }
-    if (/(lecture|slide|chapter|\bch\d|\bweek\s*\d|\bnote|handout|syllabus|reading|intro|overview|课件|讲义|\.pptx?$|\.key$)/.test(hay)) {
+    if (/(lecture|slide|chapter|\bch\d|\bweek\s*\d|\bnote|handout|syllabus|reading|intro|overview|课件|讲义)/.test(hay)
+        || /\.(pptx?|key|pdf)$/i.test(name)) {
       return 'lectures';
     }
-    if (/\.pdf$/i.test(f.name || '')) return 'lectures';
     return 'other';
   }
 
@@ -678,7 +696,7 @@
     if (n >= 25) {
       let dataLike = 0;
       for (const f of directEntries) {
-        const ext = String(f.name || f.filename || '').split('.').pop().toLowerCase();
+        const ext = String(f.filename || f.name || '').split('.').pop().toLowerCase();
         if (BULK_DATA_EXTS.has(ext)) dataLike += 1;
       }
       if (dataLike / n >= 0.8) return true;
@@ -798,9 +816,7 @@
     };
   }
 
-  function renderBulkCountNoticeHtml(scopeFilter = '', overrideScope = null) {
-    const subset = fileEntries().filter((f) => !scopeFilter || scopeOf(f) === scopeFilter);
-    const sum = summarizeFileEntries(subset);
+  function renderBulkCountNoticeHtml(sum) {
     if (!sum.bulkCount) return '';
     const isGrouped = fileCountMode !== 'raw';
     const summaryLine = isGrouped
@@ -823,10 +839,10 @@
             <p class="bulk-count-desc">课程作业常包含数据集、图片库或特征文件包（单目录 ≥50 份文件，或 ≥25 份同类数据/图片）。为避免碎片文件冲淡真实课件统计，系统默认将每组批量目录在计数中合并为 <strong>1 项</strong>；所有原文件均原样保留在本机，点击下方目录即可直接浏览全部原文件。</p>
             <div class="bulk-group-chips">
               ${sum.bulkGroups.map((g) => `
-                <button type="button" class="bulk-group-chip" data-jump-bulk-folder="${E(g.key)}" data-jump-bulk-scope="${E(overrideScope === null ? g.scope : '')}" title="点击直达 ${E(g.shortPath)}">
+                <button type="button" class="bulk-group-chip" data-jump-bulk-folder="${E(g.key)}" data-jump-bulk-scope="${E(g.scope)}" title="点击直达 ${E(g.shortPath)}">
                   <strong>${E(g.courseCode)}</strong>
                   <span>${E(g.shortPath)}</span>
-                  <small>${g.rawCount.toLocaleString()} 份</small>
+                  <small>${g.subsetTotal.toLocaleString()} 份</small>
                 </button>
               `).join('')}
             </div>
@@ -843,9 +859,12 @@
     `;
   }
 
-  function buildFolderTree(scope) {
+  const fileCollator = new Intl.Collator('zh-Hans-CN', { numeric: true });
+  const byName = (a, b) => fileCollator.compare(a.name || '', b.name || '');
+  const byAvailabilityAndName = (a, b) => Number(b.status === 'AVAILABLE') - Number(a.status === 'AVAILABLE') || byName(a, b);
+
+  function buildFolderTree(scope, entries) {
     const allFolders = fileFolders().filter((fd) => !scope || fd.scope === scope);
-    const entries = fileEntries().filter((f) => !scope || scopeOf(f) === scope);
     const { bulkMap } = getFileStatsModel();
     const byKey = new Map();
     for (const fd of allFolders) {
@@ -875,7 +894,7 @@
       }
     }
     function calc(node) {
-      node.children.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
+      node.children.sort(byName);
       let rawTotal = node.directCount;
       let grpTotal = node.groupedDirectCount;
       let bulkCnt = node.isBulk && node.directCount > 0 ? 1 : 0;
@@ -891,7 +910,7 @@
       node.displayCount = fileCountMode === 'raw' ? rawTotal : grpTotal;
       return rawTotal;
     }
-    roots.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
+    roots.sort(byName);
     roots.forEach(calc);
 
     // 展平顶层 "course files" 无意义外壳，并保留父子关系以支持折叠目录树
@@ -901,6 +920,7 @@
       const isShell = depth === 0 && /^(course files|课程文件)$/i.test(String(node.name || '').trim()) && node.children.length > 0;
       if (isShell) {
         if (node.directCount > 0) {
+          node.leafOnly = true;
           flat.push({
             key: node.key,
             name: '根目录文件',
@@ -912,7 +932,6 @@
             scope: node.scope,
             parentKey: '',
             hasChildren: false,
-            leafOnly: true,
           });
         }
         node.children.forEach((ch) => walk(ch, 0, ''));
@@ -947,16 +966,9 @@
     }
   }
 
-  // 后代集合随树对象缓存，目录刷新后自然失效，避免逐文件重复遍历。
-  const folderDescendantsCache = new WeakMap();
   function descendantFolderKeys(rootKey, byKey) {
-    let cache = folderDescendantsCache.get(byKey);
-    if (!cache) {
-      cache = new Map();
-      folderDescendantsCache.set(byKey, cache);
-    }
-    if (cache.has(rootKey)) return cache.get(rootKey);
     const out = new Set([rootKey]);
+    if (byKey.get(rootKey)?.leafOnly) return out;
     const stack = [byKey.get(rootKey)];
     while (stack.length) {
       const cur = stack.pop();
@@ -968,7 +980,6 @@
         }
       }
     }
-    cache.set(rootKey, out);
     return out;
   }
 
@@ -1127,45 +1138,97 @@
     return value;
   }
 
+  let nativeNotificationEnabled = null;
+  let systemNotificationPermission = '';
+  let notificationRequest = '';
   function syncNativeReminders() {
+    if (!S || S.demo_semester) return;
     const bridge = window.webkit?.messageHandlers?.campuskeepNotifications;
-    if (!bridge || !S || S.demo_semester) return;
-    if (S?.notifications?.enabled === false) {
-      try { bridge.postMessage({ action: 'disable' }); } catch {}
+    const recent = S.notifications?.recent || [];
+    const now = Date.now() / 1000;
+    const cutoff = now - 90;
+    // 完成后撤销会让同一事件短暂消失，保留到补发窗口结束。
+    for (const [id, at] of seenNotifIds) {
+      if (at <= cutoff) seenNotifIds.delete(id);
+    }
+    if (S.notifications?.enabled === false) {
+      for (const nf of recent) seenNotifIds.set(nf.id, nf.at);
+      bridge?.postMessage({ action: 'disable' });
       return;
     }
-    const nowSec = Date.now() / 1000;
-    const plans = [];
+    const dueEvents = new Map(recent.filter(nf => nf.at <= now && nf.at > cutoff
+      && !seenNotifIds.has(nf.id)).map(nf => [nf.id, nf]));
+    const future = [], past = [], unseen = [];
     for (const t of tasks()) {
       if (t.status === 'done' || t.status === 'archived') continue;
-      const due = Number(personalDueOf(t));
-      if (!Number.isFinite(due) || due <= nowSec + 5) continue;
+      const saved = taskPatchRecovery.get(t.key)?.[0].confirmed;
+      const due = saved?.personal_due ? saved.personal_due.value : personalDueOf(t);
+      if (!Number.isFinite(due) || due < now - 7 * 86400) continue;
+      const event = dueEvents.get(t.key + ':' + Math.floor(due));
+      if (event) {
+        seenNotifIds.set(event.id, event.at);
+        unseen.push(event);
+      }
+      if (!bridge) continue;
+      const note = saved?.note ? saved.note.value : t.note;
       const code = courseCode(t);
       const label = code ? `${code} · ${t.title || '作业提醒'}` : (t.title || '学习提醒');
-      plans.push({
-        id: `rc5_personal_${String(t.key || '').replace(/[^A-Za-z0-9_/-]/g, '_')}_${Math.floor(due)}`,
+      (due > now ? future : past).push({
+        id: `rc5_personal_${t.key.replace(/[^A-Za-z0-9_/-]/g, '_')}_${Math.floor(due)}`,
         at: due,
         title: 'CampusKeep 个人提醒',
-        body: label + (t.note ? `（${String(t.note).slice(0, 40)}）` : ''),
-        route: 'tasks',
+        body: label + (note ? `（${String(note).slice(0, 40)}）` : ''),
+        route: 'tasks?key=' + encodeURIComponent(t.key),
       });
-      if (plans.length >= 120) break;
     }
-    try { bridge.postMessage({ action: 'plans', plans }); } catch {}
+    if (unseen.length === 1) toast(unseen[0].body || unseen[0].title || '个人提醒时间已到');
+    if (unseen.length > 1) toast(`${unseen.length} 条个人提醒到时，可在作业页查看`);
+    if (!bridge) return;
+    // 先选最近的目标，再按宿主容量截取。已到期的记录只用于保留系统队列中的延迟投递。
+    const plans = future.sort((a, b) => a.at - b.at).slice(0, 120);
+    past.sort((a, b) => b.at - a.at);
+    plans.push(...past.slice(0, 300 - plans.length));
+    bridge.postMessage({ action: 'plans', plans });
   }
   window.campuskeepSyncNativeReminders = syncNativeReminders;
+  window.campuskeepSystemNotificationStatus = (permission, enabled) => {
+    if (nativeNotificationEnabled === enabled && systemNotificationPermission === permission) return;
+    nativeNotificationEnabled = enabled;
+    systemNotificationPermission = permission;
+    if ($('#pref-notify-on')) renderAll({ background: true });
+  };
   window.campuskeepNotificationStatus = (st) => {
-    if (st === 'denied') {
-      toast('请在系统设置 → 通知中允许 CampusKeep 发送通知');
-    } else if (st === 'test_accepted') {
-      toast('已发送 CampusKeep 应用级通知');
+    if (!notificationRequest) return;
+    const feedback = {
+      denied: '请在系统设置 → 通知中允许 CampusKeep 发送通知',
+      disabled: '请先开启到期系统通知',
+      not_requested: '请先开启到期系统通知并允许系统权限',
+      channel_disabled: '当前版本不支持系统通知',
+      error: '通知未能送达，请检查系统通知设置',
+      test_accepted: '测试通知已排期，约 3 秒后送达',
+      test_already_sent: '本次打开期间已安排过测试通知',
+      enabled: '已开启 CampusKeep 到期系统通知',
+    };
+    if (notificationRequest === 'test' && st === 'enabled') return;
+    if (!feedback[st]) return;
+    toast(feedback[st]);
+    if (notificationRequest === 'enable') {
+      window.campuskeepSystemNotificationStatus(st === 'enabled' ? 'authorized' : st, st === 'enabled');
     }
+    notificationRequest = '';
   };
 
   function pageDidRender() {
     if (window.campuskeepPageReady) return;
     window.campuskeepPageReady = true;
     window.webkit?.messageHandlers?.campuskeepPage?.postMessage('ready');
+  }
+
+  function scheduleTaskChange() {
+    clearTimeout(taskChangeTimer);
+    const delay = S.next_task_change_at * 1000 - Date.now();
+    // 到期当刻仍有效，下一毫秒再读。远期时间交给保活检查，避免定时器溢出。
+    if (delay >= 0 && delay < 2 ** 31 - 2) taskChangeTimer = setTimeout(refresh, Math.ceil(delay) + 1);
   }
 
   async function refresh() {
@@ -1183,35 +1246,7 @@
         }
         S = overlayInFlightTaskState(value);
         startupRenderFailed = false;
-        // 检查后台刚刚触发的到期个人提醒并同步弹出提示（禁用提醒时不重放历史通知，仅静默登记已见 ID）
-        const recNotifs = Array.isArray(S?.notifications?.recent) ? S.notifications.recent : [];
-        const notifEnabled = S?.notifications?.enabled !== false;
-        const nativeNotifBridge = window.webkit?.messageHandlers?.campuskeepNotifications;
-        for (const nf of recNotifs) {
-          if (nf?.id && !seenNotifIds.has(nf.id)) {
-            if (!notifEnabled) {
-              seenNotifIds.add(nf.id);
-              continue;
-            }
-            const shouldDispatch = seenNotifIds.size >= 1 || (Date.now() / 1000 - Number(nf.at || 0)) < 90;
-            if (!shouldDispatch) {
-              seenNotifIds.add(nf.id);
-              continue;
-            }
-            let bridgeOk = true;
-            if (nativeNotifBridge) {
-              try {
-                nativeNotifBridge.postMessage({ action: 'send_now', id: nf.id, title: 'CampusKeep 提醒', body: nf.body || nf.title || '个人提醒时间已到' });
-              } catch {
-                bridgeOk = false;
-              }
-            }
-            if (bridgeOk) {
-              seenNotifIds.add(nf.id);
-              toast(nf.body || nf.title || '个人提醒时间已到');
-            }
-          }
-        }
+        scheduleTaskChange();
         syncNativeReminders();
         applyTheme();
         renderAll({ background: true });
@@ -1221,17 +1256,23 @@
             && !S?.demo_semester && S?.workspace_preferences?.auto_download_files !== false
             && S?.desktop_sync?.status !== 'running' && S?.file_sync?.status !== 'running' && S?.file_download?.status !== 'running') {
           const prevFiles = S?.file_download?.files || {};
-          const allEntries = fileEntries();
-          const retryableMissing = allEntries.filter((f) => f.status !== 'AVAILABLE' && prevFiles[f.key]?.status !== 'failed');
-          const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
-          if (retryableMissing.length > 0 && retryableMissing.length <= 30 && selected.length) {
+          const dirs = S.file_sync;
+          const refreshed = dirs?.selected_courses && new Set(dirs.selected_courses
+            .filter(id => dirs.course_results?.[id]?.status === 'success').map(id => 'course_' + id));
+          const keys = fileEntries().filter(f => f.status === 'VERSION_NOT_DOWNLOADED'
+            && (!refreshed || (['success','partial'].includes(dirs.status) && refreshed.has(scopeOf(f))))
+            && (f.reference_sources?.length || (!f.retained && (!refreshed || f.metadata_status !== 'DIRECT_LOOKUP')))
+            && !downloadBlock(f) && prevFiles[f.key]?.status !== 'failed').map(f => f.key);
+          if (keys.length > 0 && keys.length <= 30) {
             autoDlBackfillAttempted = true;
-            api({ action: 'download_course_files', consent: true }).catch(() => {});
+            api({ action: 'download_course_files', consent: true, keys }).catch(err => toast(humanError(err)));
           }
         }
+        return true;
       } catch (err) {
         if (err?.message === 'superseded_local_state') return;
         startupRenderFailed = !S;
+        if (S?.next_task_change_at && Date.now() >= S.next_task_change_at * 1000) renderAll({ background: true });
         const banner = $('#banner');
         if (banner) {
           banner.innerHTML = `<div class="notice-banner is-warn"><span>本机服务暂时未响应，本地资料与笔记安全保留。</span><button type="button" id="refresh" class="btn btn-sm btn-soft">重连</button></div>`;
@@ -1474,37 +1515,40 @@
   function renderDueCardHtml(t, info, currentCourseScope = '') {
     const tone = toneFor(t);
     const cd = countdownBadge(t, info);
-    const atts = attachmentsFor(t);
-    const related = atts.length ? { files: [] } : matchRelatedCourseFiles(t);
-    const inlineFiles = atts.length ? atts.slice(0, 3) : (related.topScore >= 6 ? related.files.slice(0, 2) : []);
+    const { files } = taskAttachments(t);
+    const inlineFiles = files.size ? [...files.values()].slice(0, 3) : matchRelatedCourseFiles(t, files).files.slice(0, 2);
     const isSel = drawer?.kind === 'task' && drawer.key === t.key;
     const isManual = t.kind === 'manual';
-    const dueStr = info.dueMs !== null
-      ? `${isManual ? '目标' : 'Due'} ${fmtDate(info.dueMs)}`
-      : (isManual ? '未设日期' : '无截止日期');
+    const dueStr = taskDateText(t, info);
+    const toggleLabel = t.status === 'done' ? '恢复待交' : '标为已处理';
+    const goalMs = isManual ? null : ts(t.personal_due);
     const lockMs = ts(t.source_lock_at ?? t.lock_at);
     const unlockMs = ts(t.source_unlock_at ?? t.unlock_at);
     const availBits = [];
-    if (!isManual && t.source_lock_known && lockMs !== null && lockMs <= Date.now()) {
+    if (info.needsVerification) {
+      if (lockMs !== null && lockMs !== info.recordedDueMs) availBits.push(`记录关闭时间 ${fmtDate(lockMs)}`);
+    } else if (!isManual && t.source_lock_known && lockMs !== null && lockMs <= Date.now()) {
       availBits.push('提交入口已关闭');
     } else if (!isManual && unlockMs !== null && unlockMs > Date.now()) {
       availBits.push(`尚未开放 · Available from ${fmtDate(unlockMs)}`);
     } else if (!isManual && t.source_locked_for_user === true) {
       availBits.push('访问受限');
     }
-    if (!isManual && lockMs !== null && (info.dueMs === null || Math.abs(lockMs - info.dueMs) > 60000)) availBits.push(`Available until ${fmtDate(lockMs)}`);
+    if (!isManual && !info.needsVerification && lockMs !== null && (info.dueMs === null || Math.abs(lockMs - info.dueMs) > 60000)) availBits.push(`Available until ${fmtDate(lockMs)}`);
 
     return `<article class="due-card${info.bucket === 'overdue' ? ' is-overdue' : ''}${isSel ? ' selected' : ''}" data-tone="${tone}" data-card-task="${E(t.key)}">
-      <button type="button" class="check-circle${t.status === 'done' ? ' checked' : ''}" data-complete="${E(t.key)}" aria-label="标为已处理 ${E(t.title)}" title="标为已处理"></button>
+      <button type="button" class="check-circle${t.status === 'done' ? ' checked' : ''}" data-complete="${E(t.key)}" aria-label="${toggleLabel} ${E(t.title)}" title="${toggleLabel}"></button>
       <div class="due-card-main" data-task="${E(t.key)}" role="button" tabindex="0">
         <div class="due-title-line">
           ${currentCourseScope && scopeOf(t) === currentCourseScope ? '' : `<span class="course-badge" data-tone="${tone}">${E(courseCode(t))}</span>`}
           <span class="due-title">${E(t.title)}</span>
-          ${info.bucket === 'overdue' ? `<span class="pill is-danger">${E(info.pillText)}</span>` : ''}
-          ${info.isSubmitted ? `<span class="pill is-good">${E(info.pillText)}</span>` : ''}
+          ${!info.hidePill ? `<span class="pill ${info.pillCls}">${E(info.pillText)}</span>` : ''}
+          ${info.sourcePillText ? `<span class="pill ${info.sourcePillCls}">${E(info.sourcePillText)}</span>` : ''}
         </div>
         <div class="due-meta-line">
-          <span>${E(dueStr)}</span>
+          ${info.goalFirst ? `<span class="due-goal">个人目标 ${E(fmtDate(goalMs))}</span>` : ''}
+          <span>${info.goalFirst ? '· ' : ''}${E(dueStr)}</span>
+          ${goalMs !== null && !info.goalFirst ? `<span>· 个人目标 ${E(fmtDate(goalMs))}</span>` : ''}
           ${availBits.map((b) => `<span>· ${E(b)}</span>`).join('')}
           ${t.note ? `<span>· ${E(t.note.slice(0, 48))}</span>` : ''}
         </div>
@@ -1516,7 +1560,7 @@
         </div>` : ''}
       </div>
       <div class="due-card-right">
-        ${info.isSubmitted && cd.text === '已交' ? '' : `<span class="countdown-badge ${info.isSubmitted ? '' : cd.cls}">${E(cd.text)}</span>`}
+        ${cd ? `<span class="countdown-badge ${cd.cls}"${cd.at == null ? '' : ` data-countdown-at="${cd.at}" data-manual="${isManual}"`}>${E(cd.text)}</span>` : ''}
         ${info.bucket === 'overdue' ? `<div class="row-actions"><button type="button" class="btn btn-xs btn-soft" data-complete="${E(t.key)}">标已处理</button></div>` : ''}
       </div>
     </article>`;
@@ -1629,81 +1673,78 @@
     </div>`;
   }
 
+  function pendingSections(items) {
+    const now = new Date();
+    const midnight = (days) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + days).getTime();
+    const tomorrow = midnight(1);
+    const nextMonday = midnight(8 - (now.getDay() || 7));
+    const horizon = midnight(7);
+    const today = [], week = [], next = [], upcoming = [], overdue = [], verify = [], undated = [], plans = [];
+    let datedCount = 0;
+    const time = ({info}) => info.goalFirst ?? info.dueMs ?? Infinity;
+    for (const item of items) {
+      const {info} = item;
+      if (info.bucket === 'overdue') overdue.push(item);
+      if (info.bucket !== 'upcoming') continue;
+      if (!info.goalFirst && (info.resolved || item.t.course_completed && !info.needsVerification)) {
+        plans.push(item); continue;
+      }
+      const at = time(item);
+      if (info.dueMs !== null && !info.resolved) datedCount++;
+      if (at < tomorrow) today.push(item);
+      else if (at < nextMonday) week.push(item);
+      else if (at < horizon) next.push(item);
+      else if (info.needsVerification) verify.push(item);
+      else if (at < Infinity) upcoming.push(item);
+      else undated.push(item);
+    }
+    const byTime = (a, b) => time(a) - time(b) || String(a.t.key).localeCompare(String(b.t.key));
+    const overdueLabel = overdue.some((x) => x.t.kind === 'manual') ? '已过期 · 待处理' : '已过截止未提交';
+    const near = [...today, ...week, ...next];
+    const sections = near.some((x) => x.info.goalFirst || x.t.kind === 'manual')
+      ? [['今天', today], ['本周稍后', week], ['下周', next], ['即将截止', upcoming]]
+      : [['即将截止', [...near, ...upcoming]]];
+    sections.push([overdueLabel, overdue], ['待核实', verify], ['个人计划', plans], ['无截止日期', undated]);
+    for (const [, rows] of sections) rows.sort(rows === overdue ? (a, b) => b.info.dueMs - a.info.dueMs : byTime);
+    return {sections, datedCount, overdue, overdueLabel, todayCount: today.length, weekCount: today.length + week.length};
+  }
+
   function renderDuePage() {
     const q = dueSearch.trim().toLowerCase();
-    const allItems = tasks().map((t) => ({ t, info: classifyTask(t) }));
-    const filtered = allItems.filter(({ t }) => {
+    const filtered = tasks().filter((t) => {
       if (dueCourseFilter && scopeOf(t) !== dueCourseFilter) return false;
       if (q && !`${t.title || ''} ${courseCode(t)} ${courseFullTitle(t)} ${t.note || ''}`.toLowerCase().includes(q)) return false;
       return true;
-    });
+    }).map((t) => ({ t, info: classifyTask(t) }));
 
-    const upcoming = filtered
-      .filter((x) => x.info.bucket === 'upcoming')
-      .sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity) || String(a.t.key).localeCompare(String(b.t.key)));
-    const upcomingDated = upcoming.filter((x) => x.info.dueMs !== null);
-    const undated = upcoming.filter((x) => x.info.dueMs === null);
-    const overdue = filtered
-      .filter((x) => x.info.bucket === 'overdue')
-      .sort((a, b) => (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0) || String(a.t.key).localeCompare(String(b.t.key)));
+    const {sections, datedCount, overdue, overdueLabel, todayCount, weekCount} = pendingSections(filtered);
+    const pending = sections.flatMap(([, rows]) => rows);
     const submitted = filtered
-      .filter((x) => x.info.bucket === 'submitted')
+      .filter((x) => x.info.isSubmitted)
       .sort((a, b) => (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0));
-    const graded = filtered
-      .filter((x) => x.t.kind !== 'manual' && (x.t.canvas_status?.state === 'graded' || x.t.canvas_status?.raw?.score != null || x.t.canvas_status?.raw?.grade != null))
-      .sort((a, b) => {
-        const aHas = a.t.canvas_status?.raw?.score != null ? 1 : 0;
-        const bHas = b.t.canvas_status?.raw?.score != null ? 1 : 0;
-        return bHas - aHas || (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0);
-      });
-    const allSorted = [...upcoming, ...overdue, ...filtered.filter((x) => x.info.bucket === 'handled'), ...submitted];
+    const graded = filtered.filter(({t}) => t.canvas_status?.state === 'graded');
+    const allSorted = [...pending, ...filtered.filter((x) => x.info.bucket === 'handled'),
+      ...submitted.filter((x) => x.info.bucket === 'submitted')];
 
-    const fileSum = summarizeFileEntries(fileEntries());
-    const totalAvailFiles = fileSum.displayAvail;
-    const totalFiles = fileSum.displayTotal;
-
-    let listHtml = '';
+    let listHtml;
     if (dueTab === 'pending') {
-      listHtml = `
-        <section class="section-block" aria-label="即将截止">
+      listHtml = sections.filter(([, rows]) => rows.length).map(([title, rows]) => `
+        <section class="section-block" ${rows === overdue ? 'id="overdue-section"' : ''} aria-label="${title}">
           <div class="section-head">
             <div class="section-title-wrap">
-              <h2>即将截止</h2>
-              <span class="section-count is-primary">${upcomingDated.length}</span>
+              <h2>${title}</h2>
+              <span class="section-count${rows === overdue ? ' is-danger' : ''}">${rows.length}</span>
             </div>
           </div>
-          ${upcomingDated.length
-            ? `<div class="stack-list">${upcomingDated.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
-            : `<div class="empty-card"><strong>暂无即将截止的未交作业</strong><button type="button" class="btn btn-sm btn-soft" data-new-task>+ 新建待办</button></div>`}
-        </section>
-        ${overdue.length ? `
-          <section class="section-block" id="overdue-section" aria-label="已过截止未提交">
-            <div class="section-head">
-              <div class="section-title-wrap">
-                <h2>已过截止 · 未提交</h2>
-                <span class="section-count is-danger">${overdue.length}</span>
-              </div>
-            </div>
-            <div class="stack-list">${overdue.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
-          </section>
-        ` : ''}
-        ${undated.length ? `
-          <section class="section-block" aria-label="无截止日期">
-            <div class="section-head">
-              <div class="section-title-wrap">
-                <h2>无截止日期</h2>
-                <span class="section-count">${undated.length}</span>
-              </div>
-            </div>
-            <div class="stack-list">${undated.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
-          </section>
-        ` : ''}
-      `;
+          <div class="stack-list">${rows.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>
+        </section>`).join('') || `<div class="empty-card"><strong>${q ? '没有匹配的待办' : '暂无待交作业'}</strong><button type="button" class="btn btn-sm btn-soft" data-new-task>+ 新建待办</button></div>`;
     } else if (dueTab === 'submitted') {
       listHtml = submitted.length
         ? `<div class="stack-list">${submitted.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
         : '<div class="empty-card"><strong>暂无已提交记录</strong></div>';
     } else if (dueTab === 'graded') {
+      for (const row of graded) row.released = visibleGrade(row.t)?.current ? 1 : 0;
+      graded.sort((a, b) => b.released - a.released || (b.info.dueMs ?? 0) - (a.info.dueMs ?? 0));
       listHtml = graded.length
         ? `<div class="stack-list">${graded.map((x) => renderDueCardHtml(x.t, x.info)).join('')}</div>`
         : '<div class="empty-card"><strong>暂无已评分项目</strong></div>';
@@ -1713,7 +1754,25 @@
         : '<div class="empty-card"><strong>暂无作业</strong></div>';
     }
 
+    const summaryHtml = `
+      <button type="button" class="stat-tile is-primary" data-show-plans>
+        <span class="stat-tile-head">今日待办<small class="stat-tile-note">本周共 ${weekCount} 项</small></span>
+        <strong>${todayCount}</strong>
+      </button>
+      <button type="button" class="stat-tile" data-due-tab="pending">
+        <span>即将截止</span>
+        <strong>${datedCount}</strong>
+      </button>
+      <button type="button" class="stat-tile${overdue.length ? ' is-danger' : ''}" data-scroll-overdue>
+        <span>${overdueLabel}</span>
+        <strong>${overdue.length}</strong>
+      </button>`;
+    const tabsHtml = [
+      ['pending', '待办', pending.length], ['submitted', '已提交', submitted.length],
+      ['graded', '已评分', graded.length], ['all', '全部', filtered.length],
+    ].map(([key, label, count]) => `<button type="button" data-due-tab="${key}" class="${dueTab === key ? 'selected' : ''}">${label} <small>${count}</small></button>`).join('');
     return {
+      summaryHtml, tabsHtml, listHtml,
       title: '待交',
       contextBadge: S?.demo_semester ? { text: '演示模式' } : null,
       actionsHtml: `<button type="button" class="btn btn-primary" data-new-task>+ 待办</button>`,
@@ -1722,30 +1781,13 @@
         ${renderOnboardingBanner()}
         ${renderUndoBanner()}
         <section class="summary-strip" aria-label="关键统计">
-          <button type="button" class="stat-tile is-primary" data-due-tab="pending">
-            <span>即将截止</span>
-            <strong>${upcomingDated.length}</strong>
-          </button>
-          <button type="button" class="stat-tile${overdue.length ? ' is-danger' : ''}" data-scroll-overdue>
-            <span>已过截止未交</span>
-            <strong>${overdue.length}</strong>
-          </button>
-          <button type="button" class="stat-tile is-good" data-go="files" title="${fileCountMode !== 'raw' && fileSum.bulkCount ? `已将 ${fileSum.bulkCount} 组批量数据各计为 1 项（原 ${fileSum.rawAvail}/${fileSum.rawTotal} 份）` : ''}">
-            <span class="stat-tile-head">
-              <span>本地课件</span>
-              ${fileCountMode !== 'raw' && fileSum.bulkCount ? `<small class="stat-tile-note">含 ${fileSum.bulkCount} 组数据 · 原 ${fileSum.rawTotal.toLocaleString()} 份</small>` : ''}
-            </span>
-            <strong>${totalAvailFiles}/${totalFiles}</strong>
-          </button>
+          ${summaryHtml}
         </section>
 
         <div class="toolbar-wrap">
           <div class="toolbar">
             <div class="segmented" role="tablist" aria-label="作业分栏">
-              <button type="button" data-due-tab="pending" class="${dueTab === 'pending' ? 'selected' : ''}">待交 <small>${upcomingDated.length + overdue.length + undated.length}</small></button>
-              <button type="button" data-due-tab="submitted" class="${dueTab === 'submitted' ? 'selected' : ''}">已提交 <small>${submitted.length}</small></button>
-              <button type="button" data-due-tab="graded" class="${dueTab === 'graded' ? 'selected' : ''}">已评分 <small>${graded.length}</small></button>
-              <button type="button" data-due-tab="all" class="${dueTab === 'all' ? 'selected' : ''}">全部 <small>${allSorted.length}</small></button>
+              ${tabsHtml}
             </div>
             <div class="search-box">
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
@@ -1777,53 +1819,51 @@
   }
 
   function renderFileRowHtml(f) {
-    const ext = extBadge(f.name || f.filename);
+    const ext = extBadge(f.filename || f.name);
     const tone = toneFor(f);
     const avail = f.status === 'AVAILABLE';
+    const blocked = !avail && downloadBlock(f);
+    const receipt = S.file_download?.files?.[f.key];
     const folder = f.folder_path && !['课程文件', 'course files', '历史附件'].includes(f.folder_path) ? f.folder_path : '';
     return `<div class="file-row" data-tone="${tone}">
       <div class="file-left">
         <span class="file-ext-badge ${ext.cls}">${E(ext.label)}</span>
         <div class="file-info">
-          <button type="button" class="file-name-btn" data-file="${E(f.key)}" title="${E(f.name || f.filename)}">${E(f.name || f.filename || '课程文件')}</button>
+          <button type="button" class="file-name-btn" data-file="${E(f.key)}" ${blocked ? 'disabled' : ''} title="${E(f.name || f.filename)}">${E(f.name || f.filename || '课程文件')}</button>
           <div class="file-meta">
             <span class="course-badge" data-tone="${tone}">${E(courseCode(f))}</span>
             <span>${fmtSize(f.size)}</span>
             ${folder ? `<span>${E(folder)}</span>` : ''}
-            <span class="pill ${avail ? 'is-good' : 'is-warn'}">${avail ? '本机' : '未下载'}</span>
+            <span class="pill ${avail ? 'is-good' : 'is-warn'}">${blocked || (avail ? '本机' : f.status === 'MISSING_LOCAL' ? '副本失效' : '未下载')}</span>
+            ${receipt?.status === 'failed' ? `<span class="pill is-warn" title="${E(receipt.message)}">上次获取失败</span>` : ''}
           </div>
         </div>
       </div>
       <div class="row-actions">
-        ${avail
+        ${blocked ? safeLink(f.source, 'Canvas 原页') : avail
           ? `<button type="button" class="btn btn-xs btn-primary" data-file="${E(f.key)}">打开</button><button type="button" class="btn btn-xs btn-soft" data-reveal="${E(f.key)}" title="在 ${revealAppName()} 中定位">定位</button>`
           : `<button type="button" class="btn btn-xs btn-soft" data-download="${E(f.key)}">获取</button>`}
       </div>
     </div>`;
   }
 
-  function filteredFiles(overrideScope = null) {
-    const scope = overrideScope !== null ? overrideScope : fileCourseFilter;
-    const entries = fileEntries();
-    const tree = buildFolderTree(scope);
-    const folderSet = fileFolderKey ? descendantFolderKeys(fileFolderKey, tree.byKey) : null;
-    const q = fileSearch.trim().toLowerCase();
-
-    const scoped = entries.filter((f) => !scope || scopeOf(f) === scope);
+  function filteredFiles({scope, folder, category, search, onlyAvailable}) {
+    const scoped = fileEntries().filter((f) => (!scope || scopeOf(f) === scope) && (!onlyAvailable || f.status === 'AVAILABLE'));
+    const tree = buildFolderTree(scope, scoped);
+    const folderSet = folder ? descendantFolderKeys(folder, tree.byKey) : null;
+    const terms = search.toLowerCase().split(/\s+/).filter(Boolean);
+    const labels = new Map();
+    if (terms.length) {
+      for (const c of courses()) labels.set(scopeOf(c), `${courseCode(c)} ${courseFullTitle(c)}`);
+    }
     const rows = scoped.filter((f) => {
-      if (fileOnlyAvail && f.status !== 'AVAILABLE') return false;
-      if (fileCategory !== 'all' && classifyFileCategory(f) !== fileCategory) return false;
+      if (category !== 'all' && classifyFileCategory(f) !== category) return false;
       if (folderSet && !folderSet.has(f.folder_key)) return false;
-      if (q) {
-        const hay = `${f.name || ''} ${f.filename || ''} ${courseCode(f)} ${courseFullTitle(f)} ${f.folder_path || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    }).sort((a, b) => {
-      if ((a.status === 'AVAILABLE') !== (b.status === 'AVAILABLE')) return a.status === 'AVAILABLE' ? -1 : 1;
-      return String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true });
+      if (!terms.length) return true;
+      const hay = `${f.name || ''} ${f.filename || ''} ${f.course || ''} ${labels.get(scopeOf(f)) || ''} ${f.folder_path || ''}`.toLowerCase();
+      return terms.every((term) => hay.includes(term));
     });
-
+    if (terms.length || category !== 'all') rows.sort(byAvailabilityAndName);
     return { scoped, rows, tree };
   }
 
@@ -1840,8 +1880,7 @@
     return chain;
   }
 
-  function directDirectoryContent(scope, activeFolderKey, tree) {
-    const entries = fileEntries().filter((f) => scopeOf(f) === scope && (!fileOnlyAvail || f.status === 'AVAILABLE'));
+  function directDirectoryContent(entries, activeFolderKey, tree) {
     // 识别该课程顶层官方目录（自动穿透唯一的 "course files" 外壳）
     const roots = [...tree.byKey.values()].filter((n) => !n.parent_key || !tree.byKey.has(n.parent_key));
     const shell = roots.find((n) => /^(course files|课程文件)$/i.test(String(n.name || '').trim()) && n.children.length > 0);
@@ -1862,15 +1901,15 @@
     } else {
       const cur = tree.byKey.get(activeFolderKey);
       if (cur) {
-        subFolders = (cur.children || []).filter((c) => c.totalCount > 0);
+        if (!cur.leafOnly) subFolders = cur.children.filter(c => c.totalCount > 0);
         directFiles = entries.filter((f) => f.folder_key === cur.key);
         const p = cur.parent_key ? tree.byKey.get(cur.parent_key) : null;
         parentKey = (p && (!shell || p.key !== shell.key)) ? p.key : '';
       }
     }
 
-    subFolders.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
-    directFiles.sort((a, b) => (b.status === 'AVAILABLE' ? 1 : 0) - (a.status === 'AVAILABLE' ? 1 : 0) || String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', { numeric: true }));
+    subFolders.sort(byName);
+    directFiles.sort(byAvailabilityAndName);
     return { subFolders, directFiles, parentKey, shellKey: shell?.key || '' };
   }
 
@@ -1878,19 +1917,22 @@
     return `<div class="files-list">${rows.slice(0, fileListLimit).map(renderFileRowHtml).join('')}</div>${rows.length > fileListLimit ? `<div class="files-load-more"><button type="button" class="btn btn-sm btn-soft" id="files-load-more-btn">显示更多（剩余 ${rows.length - fileListLimit} 份）</button></div>` : ''}`;
   }
 
-  function renderTwoPaneFilesHtml(overrideScope = null) {
-    const scope = overrideScope !== null ? overrideScope : fileCourseFilter;
-    const context = JSON.stringify([scope, fileFolderKey, fileSearch, fileCategory, fileOnlyAvail]);
+  function renderTwoPaneFilesHtml(view = library) {
+    const {scope, folder: fileFolderKey, category: fileCategory, search} = view;
+    const context = JSON.stringify(view);
     if (context !== fileListContext) {
       fileListContext = context;
       fileListLimit = 200;
     }
-    const { scoped, rows, tree } = filteredFiles(overrideScope);
+    const { scoped, rows, tree } = filteredFiles(view);
     const fd = S?.file_download || {};
     const dlRunning = fd.status === 'running';
-    const q = fileSearch.trim();
+    const q = search.trim();
     const isSearchOrCategory = Boolean(q || fileCategory !== 'all');
 
+    const visibleCourses = !scope && view.onlyAvailable
+      ? courses().filter((c) => scoped.some((f) => scopeOf(c) === scopeOf(f)))
+      : courses();
     const scopedSum = summarizeFileEntries(scoped);
     const catCounts = {
       all: scopedSum.displayTotal,
@@ -1908,10 +1950,18 @@
     // 主区内容：默认严格按官方 Canvas 目录层级逐层进入，绝不把所有子目录文件混堆在一起
     let mainHeaderHtml = '';
     let mainBodyHtml = '';
-    let missingInView = rows.filter((f) => f.status !== 'AVAILABLE' && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
+    const missing = rows.filter(f => f.status !== 'AVAILABLE' && !downloadBlock(f));
+    const exact = isSearchOrCategory || fileFolderKey;
+    // /api/action 上限 100000 字节，每个 SHA-256 键含引号与分隔符占 67 字节。全库和整课由后端分批。
+    const batchSize = Math.min(missing.length, exact ? 1491 : 5000);
+    const batchTarget = exact
+      ? `data-batch-keys="${E(missing.slice(0, batchSize).map((f) => f.key).join(','))}"`
+      : `data-batch-scope="${E(scope)}"`;
+    const batchCount = batchSize < missing.length ? `本批 ${batchSize} / ${missing.length}` : batchSize;
 
     if (isSearchOrCategory) {
       const catLabel = categories.find((c) => c[0] === fileCategory)?.[1] || '搜索结果';
+      const where = [scope && courseCode({scope}), tree.byKey.get(fileFolderKey)?.name, fileCategory !== 'all' && catLabel].filter(Boolean).join(' / ');
       const rowsSum = summarizeFileEntries(rows);
       const rowsCountText = fileCountMode !== 'raw' && rowsSum.bulkCount
         ? `${rowsSum.displayTotal} 项（含 ${rowsSum.bulkCount} 组数据，共 ${rows.length.toLocaleString()} 份）`
@@ -1919,8 +1969,9 @@
       mainHeaderHtml = `
         <div class="files-breadcrumb">
           <button type="button" class="crumb-btn" id="reset-file-browse">← 返回目录</button>
+          ${scope && view === library ? `<button type="button" class="crumb-btn" data-file-course="">${q ? '搜索全部课程' : '全部课程'}</button>` : ''}
           <span class="crumb-sep">/</span>
-          <span class="crumb-btn is-current">${E(q ? `搜索「${q}」` : catLabel)} · ${rowsCountText}</span>
+          <span class="crumb-btn is-current">${E([where, q && `搜索「${q}」`].filter(Boolean).join(' · '))} · ${rowsCountText}</span>
         </div>
       `;
       mainBodyHtml = rows.length
@@ -1928,16 +1979,15 @@
         : '<div class="empty-card"><strong>没有匹配文件</strong></div>';
     } else if (!scope) {
       // 未选课程时：展示各门课的官方根目录卡片（像网盘首页，绝不把 2000 个文件堆成平铺列表）
-      mainHeaderHtml = `<div class="files-breadcrumb"><span class="crumb-btn is-current">全部课程目录 (${courses().length})</span></div>`;
-      mainBodyHtml = courses().length
+      mainHeaderHtml = `<div class="files-breadcrumb"><span class="crumb-btn is-current">全部课程目录 (${visibleCourses.length})</span></div>`;
+      mainBodyHtml = visibleCourses.length
         ? `<div class="course-folder-grid">
-            ${courses().map((c) => {
+            ${visibleCourses.map((c) => {
               const sc = scopeOf(c);
               const tone = toneFor(c);
-              const cFiles = fileEntries().filter((f) => scopeOf(f) === sc);
+              const cFiles = scoped.filter((f) => scopeOf(f) === sc);
               const cSum = summarizeFileEntries(cFiles);
-              const cTree = buildFolderTree(sc);
-              const dirCount = cTree.flat.length;
+              const dirCount = tree.flat.filter((folder) => folder.scope === sc).length;
               const bulkHint = fileCountMode !== 'raw' && cSum.bulkCount ? ` · 含 ${cSum.bulkCount} 组数据（原 ${cSum.rawTotal.toLocaleString()} 份）` : '';
               return `<button type="button" class="course-folder-card" data-tone="${tone}" data-file-course="${E(sc)}">
                 <div class="course-folder-head">
@@ -1952,19 +2002,15 @@
         : '<div class="empty-card"><strong>暂无课程资料</strong></div>';
     } else {
       // 已选定课程：严格按官方 Canvas 目录逐层展示当前层子文件夹 + 当前层直接文件
-      const { subFolders, directFiles, parentKey } = directDirectoryContent(scope, fileFolderKey, tree);
+      const { subFolders, directFiles, parentKey } = directDirectoryContent(rows, fileFolderKey, tree);
       const crumbs = fileFolderKey ? folderBreadcrumb(fileFolderKey, tree.byKey) : [];
       const curNode = fileFolderKey ? tree.byKey.get(fileFolderKey) : null;
-      const currentFolderKeys = fileFolderKey ? descendantFolderKeys(fileFolderKey, tree.byKey) : null;
-      const curScopeFiles = currentFolderKeys
-        ? scoped.filter((f) => currentFolderKeys.has(f.folder_key))
-        : scoped;
-      missingInView = curScopeFiles.filter((f) => f.status !== 'AVAILABLE' && !['AMBIGUOUS', 'UNSAFE_PATH'].includes(f.status));
 
       mainHeaderHtml = `
         <div class="files-breadcrumb">
-          ${overrideScope === null ? `<button type="button" class="crumb-btn" data-file-course="">全部课程</button><span class="crumb-sep">/</span>` : ''}
+          ${view === library ? `<button type="button" class="crumb-btn" data-file-course="">全部课程</button><span class="crumb-sep">/</span>` : ''}
           <button type="button" class="crumb-btn${!fileFolderKey ? ' is-current' : ''}" data-file-folder="">${E(courseCode({ scope }))}</button>
+          ${curNode?.leafOnly ? '<span class="crumb-sep">/</span><span>根目录文件</span>' : ''}
           ${crumbs.map((node, idx) => `
             <span class="crumb-sep">/</span>
             <button type="button" class="crumb-btn${idx === crumbs.length - 1 ? ' is-current' : ''}" data-file-folder="${E(node.key)}">${E(node.name)}</button>
@@ -2006,15 +2052,15 @@
 
       mainBodyHtml = (foldersHtml || filesHtml)
         ? `${foldersHtml}${filesHtml}`
-        : '<div class="empty-card"><strong>此文件夹下暂无文件</strong></div>';
+        : `<div class="empty-card"><strong>${view.onlyAvailable ? '此文件夹暂无本地可用文件' : '此文件夹下暂无文件'}</strong></div>`;
     }
 
     return `
       ${dlRunning ? `<div class="notice-banner is-plan"><span>${E(fd.message || '正在下载课件…')}</span></div>` : ''}
-      ${renderBulkCountNoticeHtml(scope, overrideScope)}
+      ${renderBulkCountNoticeHtml(scopedSum)}
       <div class="files-layout">
         <aside class="folder-pane" aria-label="官方目录与快捷筛选">
-          <div>
+          <div class="file-categories">
             <div class="pane-section-title">快捷筛选</div>
             <div class="folder-list">
               ${categories.map(([id, label, cnt]) => `
@@ -2026,11 +2072,13 @@
             </div>
           </div>
 
-          <div>
+          <div class="file-tree">
             <div class="pane-section-title">官方文件夹树</div>
-            <div class="folder-list">
+            <button type="button" id="folder-tree-toggle" class="folder-item" aria-controls="file-tree-list"
+              aria-expanded="${openTreeScope === scope}">官方文件夹树</button>
+            <div class="folder-list" id="file-tree-list">
               <button type="button" class="folder-item${!fileFolderKey && fileCategory === 'all' ? ' active' : ''}" data-file-folder="">
-                <span class="folder-item-label"><span>${scope ? courseCode({ scope }) + ' 根目录' : '全部课程'}</span></span>
+                <span class="folder-item-label"><span>${scope ? E(courseCode({ scope })) + ' 根目录' : '全部课程'}</span></span>
                 <small>${scopedSum.displayTotal}</small>
               </button>
               ${(() => {
@@ -2055,7 +2103,7 @@
                       : fdItem.name;
                     return `<div class="folder-tree-row depth-${fdItem.depth}">
                       ${fdItem.hasChildren
-                        ? `<button type="button" class="folder-twist" data-toggle-folder="${E(fdItem.key)}" aria-label="${isOpen ? '收起' : '展开'}">${isOpen ? '▾' : '▸'}</button>`
+                        ? `<button type="button" class="folder-twist" data-toggle-folder="${E(fdItem.key)}" aria-expanded="${isOpen}" aria-label="${isOpen ? '收起' : '展开'} ${E(fdItem.name)}">${isOpen ? '▾' : '▸'}</button>`
                         : '<span class="folder-twist-spacer"></span>'}
                       <button type="button" class="folder-item${fileFolderKey === fdItem.key ? ' active' : ''}" data-file-folder="${E(fdItem.key)}" title="${E(tip)}">
                         <span class="folder-item-label">
@@ -2067,9 +2115,9 @@
                     </div>`;
                   }).join('');
                 }
-                return courses().map((c) => {
+                return visibleCourses.map((c) => {
                   const sc = scopeOf(c);
-                  const cnt = summarizeFileEntries(fileEntries().filter((f) => scopeOf(f) === sc)).displayTotal;
+                  const cnt = summarizeFileEntries(scoped.filter((f) => scopeOf(f) === sc)).displayTotal;
                   return `<button type="button" class="folder-item" data-file-course="${E(sc)}">
                     <span class="folder-item-label">
                       <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
@@ -2087,7 +2135,7 @@
           <div class="files-pane-head">
             ${mainHeaderHtml}
             <div class="row-actions">
-              ${missingInView.length && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-primary" id="batch-download-missing" data-batch-scope="${E(scope || '')}" data-batch-folder="${E(fileFolderKey || '')}" ${dlRunning ? 'disabled' : ''}>下载缺失 (${Math.min(missingInView.length, 50)}${missingInView.length > 50 ? '+' : ''})</button>` : ''}
+              ${batchSize && !S?.demo_semester ? `<button type="button" class="btn btn-xs btn-primary" id="batch-download-missing" ${batchTarget} ${dlRunning ? 'disabled' : ''}>下载缺失 (${batchCount})</button>` : ''}
             </div>
           </div>
           ${mainBodyHtml}
@@ -2097,6 +2145,7 @@
   }
 
   function renderFilesPage() {
+    const {search: fileSearch, onlyAvailable: fileOnlyAvail} = library;
     const entries = fileEntries();
     const allSum = summarizeFileEntries(entries);
     return {
@@ -2186,100 +2235,91 @@
     return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)));
   }
 
-  function renderCourseGradesHtml(courseObj, cTasks) {
-    const official = cTasks.filter((x) => x.t.kind !== 'manual');
-    const scoredItems = [];
+  function visibleGrade(t) {
+    const c = t.canvas_status;
+    if (c?.state !== 'graded' || c.grade_visibility !== 'visible') return null;
+    const { score, grade } = c.raw || {};
+    if (!grade && !Number.isFinite(score)) return null;
+    const expired = c.current === false || (c.current_until != null && Date.now() > c.current_until * 1000);
+    const prefix = expired ? '上次 ' : '';
+    return { score, current: c.current === true && !expired, prefix, text: prefix + (grade || `${fmtScoreNum(score)} 分`) };
+  }
+
+  function renderCourseGradesHtml(course, cTasks, released) {
+    const official = cTasks.filter(({t}) => t.kind !== 'manual');
+    const outOfDate = official.some(({t}) => t.index_current === false);
+    const sync = course.sync_result;
+    const useWeights = course.weighted_groups === true;
     const groupsMap = new Map();
-
-    // 预填充来自 Canvas 官方 assignment_groups 的分数组成
-    for (const g of (courseObj.assignment_groups || [])) {
-      const gid = String(g.id ?? g.name ?? '');
-      if (!gid) continue;
-      groupsMap.set(gid, {
-        id: gid,
-        name: g.name || '未分组',
-        weight: typeof g.weight === 'number' ? g.weight : null,
-        items: [],
-        earned: 0,
-        possible: 0,
-      });
+    for (const group of outOfDate ? [] : course.assignment_groups || []) {
+      groupsMap.set(String(group.id), {...group, items: [], earned: 0, possible: 0});
     }
-
-    for (const { t, info } of official) {
-      const raw = t.canvas_status?.raw || {};
-      const asmt = t.assessment || {};
-      const pts = typeof asmt.points_possible === 'number' ? asmt.points_possible : null;
-      const hasScore = typeof raw.score === 'number' && Number.isFinite(raw.score);
-      const isGraded = t.canvas_status?.state === 'graded' || hasScore || raw.grade != null;
-      const omit = Boolean(asmt.omit_from_final_grade);
-      const gid = String(asmt.assignment_group_id ?? asmt.group_name ?? 'default');
+    let missingPoints = false;
+    let historical = 0;
+    for (const {t, info, grade} of official) {
+      const a = t.assessment || {};
+      const gid = String(a.assignment_group_id ?? 'default');
       if (!groupsMap.has(gid)) {
-        groupsMap.set(gid, {
-          id: gid,
-          name: asmt.group_name || '考核项目',
-          weight: typeof asmt.group_weight === 'number' ? asmt.group_weight : null,
-          items: [],
-          earned: 0,
-          possible: 0,
-        });
+        groupsMap.set(gid, {name: a.group_name || '考核项目', items: [], earned: 0, possible: 0});
       }
-      const grp = groupsMap.get(gid);
-      const entry = { t, info, raw, pts, hasScore, isGraded, omit };
-      grp.items.push(entry);
-      if (hasScore && !omit && pts !== null && pts > 0) {
-        grp.earned += raw.score;
-        grp.possible += pts;
-        scoredItems.push(entry);
-      } else if (hasScore) {
-        scoredItems.push(entry);
+      const g = groupsMap.get(gid);
+      const pts = a.points_possible;
+      const omit = a.omit_from_final_grade || a.grading_type === 'not_graded';
+      g.items.push({t, info, grade, pts, omit});
+      if (grade && !grade.current) historical++;
+      if (!grade?.current || omit) continue;
+      if (Number.isFinite(grade.score) && Number.isFinite(pts) && pts > 0) {
+        g.earned += grade.score;
+        g.possible += pts;
+      } else if (!(pts === 0 && grade.score === 0)) {
+        missingPoints = true;
       }
     }
 
-    const groups = [...groupsMap.values()].filter((g) => g.items.length > 0 || (g.weight !== null && g.weight > 0));
-    const useWeights = Boolean(courseObj.weighted_groups || groups.some((g) => g.weight !== null && g.weight > 0));
-    let currentPct = null;
-    let totalWeightCovered = 0;
-    let totalEarned = 0;
-    let totalPossible = 0;
-
-    if (useWeights) {
-      let weightedSum = 0;
-      for (const g of groups) {
-        if (g.weight && g.weight > 0 && g.possible > 0) {
-          weightedSum += (g.earned / g.possible) * g.weight;
-          totalWeightCovered += g.weight;
-        }
+    const groups = [...groupsMap.values()].filter(g => g.items.length || (useWeights && g.weight > 0));
+    const counted = groups.filter(g => g.possible > 0);
+    let problem = '';
+    if (outOfDate) problem = '作业索引尚未更新，请重新同步课程。';
+    else if (sync?.grading_warning) {
+      problem = sync.grading_warning;
+      if (sync.grading_observed_at) problem += ` 上次读取于 ${fmtFullDate(sync.grading_observed_at)}。`;
+    } else if (counted.some(g => g.rules?.drop_lowest > 0 || g.rules?.drop_highest > 0)) {
+      problem = '课程设有剔除最高或最低分的计分规则。';
+    } else if (missingPoints) problem = '部分成绩只有等级、缺少满分或属于额外加分。';
+    else if (course.weighted_groups == null) problem = '尚未确认课程是否使用分组权重。';
+    else if (useWeights && counted.some(g => !Number.isFinite(g.weight) || g.weight < 0)) {
+      problem = '部分已评分组缺少有效权重。';
+    } else if (useWeights && counted.length && !counted.some(g => g.weight > 0)) {
+      problem = '已评分组的权重均为零。';
+    }
+    let total = 0, base = 0;
+    if (!problem) {
+      for (const g of counted) {
+        total += useWeights ? g.earned / g.possible * g.weight : g.earned;
+        base += useWeights ? g.weight : g.possible;
       }
-      if (totalWeightCovered > 0) currentPct = (weightedSum / totalWeightCovered) * 100;
     }
-    for (const g of groups) {
-      totalEarned += g.earned;
-      totalPossible += g.possible;
-    }
-    if (currentPct === null && totalPossible > 0) {
-      currentPct = (totalEarned / totalPossible) * 100;
-    }
-
-    const gradedCount = official.filter((x) => x.t.canvas_status?.state === 'graded' || x.t.canvas_status?.raw?.score != null).length;
-    const summaryScoreLabel = currentPct !== null ? `${currentPct.toFixed(1)}%` : '—';
-
+    const showWeight = useWeights && !sync?.grading_warning && !outOfDate;
+    const description = problem ? problem + ' 暂不估算。' : !base ? '暂无可计入估算的分数。'
+      : (useWeights ? '按已出分组的相对权重估算。' : '按已出分项目的总得分与总满分估算。') + ' 最终成绩以 Canvas 为准。';
     return `
       <section class="summary-strip" aria-label="成绩概览">
         <div class="stat-tile is-good">
-          <span>当前得分</span>
-          <strong>${E(summaryScoreLabel)}</strong>
+          <span>已评分估算</span>
+          <strong>${base ? (total / base * 100).toFixed(1) + '%' : '—'}</strong>
         </div>
         <div class="stat-tile is-primary">
           <span>已出分项目</span>
-          <strong>${scoredItems.length}/${official.length}</strong>
+          <strong>${released}/${official.length}</strong>
         </div>
         <div class="stat-tile">
-          <span>${useWeights && totalWeightCovered > 0 ? '已评权重覆盖' : '累计已评分'}</span>
-          <strong>${useWeights && totalWeightCovered > 0 ? `${fmtScoreNum(totalWeightCovered)}%` : (totalPossible > 0 ? `${fmtScoreNum(totalEarned)}/${fmtScoreNum(totalPossible)}` : `${gradedCount} 项`)}</strong>
+          <span>${useWeights ? '已评权重' : '累计得分'}</span>
+          <strong>${!base ? '—' : useWeights ? fmtScoreNum(base) + '%' : fmtScoreNum(total) + '/' + fmtScoreNum(base)}</strong>
         </div>
       </section>
+      ${official.length ? `<div class="grade-note${problem ? ' notice-banner is-warn' : ''}">${E(description)}${historical ? ` ${historical} 项未确认时效的记录未计入。` : ''}</div>` : ''}
 
-      ${groups.length ? `
+      ${base ? `
         <section class="section-card">
           <div class="section-head">
             <h2>分数组成</h2>
@@ -2289,11 +2329,11 @@
               const gPct = g.possible > 0 ? Math.min(100, Math.round((g.earned / g.possible) * 100)) : 0;
               const scoreText = g.possible > 0
                 ? `${fmtScoreNum(g.earned)} / ${fmtScoreNum(g.possible)} (${((g.earned / g.possible) * 100).toFixed(1)}%)`
-                : '待出分';
+                : '暂无计分项';
               return `<div class="grade-group-bar-row">
                 <div class="grade-group-name">
                   <strong>${E(g.name)}</strong>
-                  <small>${g.weight !== null && g.weight > 0 ? `权重 ${fmtScoreNum(g.weight)}% · ` : ''}${g.items.length} 项</small>
+                  <small>${showWeight && Number.isFinite(g.weight) ? `权重 ${fmtScoreNum(g.weight)}% · ` : ''}${g.items.length} 项</small>
                 </div>
                 <div class="grade-bar-track"><div class="grade-bar-fill" data-progress-pct="${gPct}"></div></div>
                 <span class="grade-score-num">${E(scoreText)}</span>
@@ -2308,19 +2348,20 @@
           <div class="section-head">
             <div class="section-title-wrap">
               <h2>${E(g.name)}</h2>
-              ${g.weight !== null && g.weight > 0 ? `<span class="pill">占比 ${fmtScoreNum(g.weight)}%</span>` : ''}
+              ${showWeight && Number.isFinite(g.weight) ? `<span class="pill">占比 ${fmtScoreNum(g.weight)}%</span>` : ''}
             </div>
             <span class="section-count">${g.items.length}</span>
           </div>
           <div class="stack-list">
-            ${g.items.map(({ t, info, raw, pts, hasScore, isGraded, omit }) => {
-              const scorePill = hasScore
-                ? `<span class="pill is-good">${E(fmtScoreNum(raw.score))}${pts !== null && pts > 0 ? ` / ${E(fmtScoreNum(pts))}` : ''}</span>`
-                : (raw.grade ? `<span class="pill is-good">${E(String(raw.grade))}</span>` : `<span class="pill ${info.pillCls}">${E(isGraded ? '已评 · 未公布分数' : info.pillText)}</span>`);
+            ${g.items.map(({ t, info, grade, pts, omit }) => {
+              const text = Number.isFinite(grade?.score) && pts > 0
+                ? `${grade.prefix}${fmtScoreNum(grade.score)} / ${fmtScoreNum(pts)}`
+                : grade?.text || (t.canvas_status?.state === 'graded' ? '已评 · 未公布分数' : info.pillText);
+              const scorePill = `<span class="pill ${grade ? (grade.current ? 'is-good' : '') : info.pillCls}">${E(text)}</span>`;
               return `<button type="button" class="grade-item-row" data-task="${E(t.key)}">
                 <span class="grade-item-left">
                   <strong>${E(t.title)}</strong>
-                  <small>${info.dueMs ? `Due ${fmtDate(info.dueMs)}` : '无截止日期'}${pts !== null && pts > 0 ? ` · 满分 ${fmtScoreNum(pts)}` : ''}${omit ? ' · 不计总评' : ''}</small>
+                  <small>${E(taskDateText(t, info))}${pts !== null && pts > 0 ? ` · 满分 ${fmtScoreNum(pts)}` : ''}${omit ? ' · 不计总评' : ''}</small>
                 </span>
                 <span class="grade-item-right">${scorePill}</span>
               </button>`;
@@ -2343,19 +2384,19 @@
     }
     const sc = scopeOf(c);
     const subTab = r.q.get('tab') || 'due';
-    const cTasks = tasks().filter((t) => scopeOf(t) === sc).map((t) => ({ t, info: classifyTask(t) }));
-    const cPending = cTasks.filter((x) => x.info.bucket === 'upcoming' || x.info.bucket === 'overdue')
-      .sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity));
+    const cTasks = tasks().filter((t) => scopeOf(t) === sc).map((t) => ({ t, info: classifyTask(t), grade: visibleGrade(t) }));
+    const cPending = pendingSections(cTasks).sections.flatMap(([, rows]) => rows);
     const cRest = cTasks.filter((x) => x.info.bucket !== 'upcoming' && x.info.bucket !== 'overdue');
-    const cGradedCount = cTasks.filter((x) => x.t.kind !== 'manual' && (x.t.canvas_status?.state === 'graded' || x.t.canvas_status?.raw?.score != null)).length;
+    const cGradedCount = cTasks.filter(x => x.grade?.current).length;
     const cNews = activities().filter((n) => scopeOf(n) === sc);
     const cFilesCount = summarizeFileEntries(fileEntries().filter((f) => scopeOf(f) === sc)).displayTotal;
 
     let bodyHtml = '';
     if (subTab === 'grades') {
-      bodyHtml = renderCourseGradesHtml(c, cTasks);
+      bodyHtml = renderCourseGradesHtml(c, cTasks, cGradedCount);
     } else if (subTab === 'files') {
-      bodyHtml = renderTwoPaneFilesHtml(sc);
+      if (courseFiles.scope !== sc) courseFiles = {...emptyFileView, scope: sc};
+      bodyHtml = renderTwoPaneFilesHtml(courseFiles);
     } else if (subTab === 'news') {
       bodyHtml = cNews.length
         ? `<div class="stack-list">${cNews.map(renderNewsCardHtml).join('')}</div>`
@@ -2462,7 +2503,7 @@
       const mode = S?.auto_sync?.mode || 'manual';
       const iv = Number(S?.auto_sync?.interval || 120);
       const isPer = (m) => mode === 'periodic' && iv === m;
-      const notifyOn = S?.notifications?.enabled !== false;
+      const notifyOn = S?.notifications?.enabled !== false && nativeNotificationEnabled !== false;
       paneHtml = `
         <section class="section-card">
           <div class="section-head">
@@ -2495,7 +2536,8 @@
             <button type="button" class="btn btn-soft" id="open-canvas-setup">Canvas 凭据</button>
             <button type="button" class="btn btn-soft" id="trigger-manual-sync-modal">同步中心</button>
             <button type="button" class="btn btn-soft" data-download-ics="both">导出到系统日历</button>
-            <button type="button" class="btn btn-ghost" id="test-notify-btn">测试通知</button>
+            <button type="button" class="btn btn-ghost" id="test-notify-btn" ${S?.demo_semester ? 'disabled' : ''}>测试通知</button>
+            ${systemNotificationPermission === 'denied' ? '<button type="button" class="btn btn-soft" id="notify-settings-btn">系统通知已关闭，打开系统设置</button>' : ''}
           </div>
         </section>
 
@@ -3065,7 +3107,7 @@
     return lines.join('\n\n');
   }
 
-  function renderAiPanelHtml(item, kind) {
+  function renderAiPanelHtml(item, kind, contentsOnly = false) {
     const sourceKey = item.source_key || item.key;
     const supported = /^course_[1-9][0-9]*\/(?:assignments|announcements)\/[1-9][0-9]*$/.test(String(sourceKey));
     if (!supported) return '';
@@ -3143,7 +3185,7 @@
       </div>
     ` : '';
 
-    return `<section class="ai-panel" aria-label="AI 总结与翻译">
+    const contents = `
       <div class="ai-panel-head">
         <div class="row-actions">
           <strong>AI 总结与翻译</strong>
@@ -3158,8 +3200,8 @@
       </div>
       ${oncePanelHtml}
       ${pdfSelectorHtml}
-      ${bodyHtml}
-    </section>`;
+      ${bodyHtml}`;
+    return contentsOnly ? contents : `<section class="ai-panel" aria-label="AI 总结与翻译">${contents}</section>`;
   }
 
   async function runAiSummarize(sourceKey, retry = false) {
@@ -3252,26 +3294,20 @@
 
     if (drawer.kind === 'task') {
       const t = tasks().find((x) => x.key === drawer.key);
+      // AI 选项和异步结果只更新自己的区域，保留编辑节点、输入法状态和保存队列。
+      if (draftState?.dirty && $('#task-edit')?.dataset.key === drawer.key) {
+        const panel = $('#drawer-layer .ai-panel');
+        if (t && panel) panel.innerHTML = renderAiPanelHtml(t, 'task', true);
+        return;
+      }
       if (!t) { drawer = null; layer.innerHTML = ''; return; }
       const info = classifyTask(t);
       const tone = toneFor(t);
-      const atts = attachmentsFor(t);
-      const related = matchRelatedCourseFiles(t);
-      const refNotices = findReferencedAnnouncements(t);
-      const noticeAtts = [];
-      const seenAttKeys = new Set(atts.map((f) => f.key));
-      for (const n of refNotices) {
-        for (const f of attachmentsFor(n)) {
-          if (!seenAttKeys.has(f.key)) {
-            seenAttKeys.add(f.key);
-            noticeAtts.push(f);
-          }
-        }
-      }
-      const combinedAtts = [...atts, ...noticeAtts];
+      const { notices: refNotices, files } = taskAttachments(t);
+      const combinedAtts = [...files.values()];
+      const related = matchRelatedCourseFiles(t, files);
       const isDirty = draftState?.key === t.key && draftState.dirty;
-      const gradeRaw = t.canvas_status?.raw;
-      const hasGrade = t.canvas_status?.state === 'graded' && t.canvas_status?.grade_visibility === 'visible' && gradeRaw;
+      const grade = visibleGrade(t);
 
       layer.innerHTML = `<div class="drawer" role="dialog" aria-modal="true" aria-label="${E(t.title)}" data-tone="${tone}">
         <div class="drawer-top">
@@ -3283,7 +3319,8 @@
           <h2>${E(t.title)}</h2>
           <div class="row-actions">
             <span class="pill ${info.pillCls}">${E(info.pillText)}</span>
-            ${hasGrade ? `<span class="pill is-good">${E(gradeRaw.grade || `${gradeRaw.score} 分`)}</span>` : ''}
+            ${info.sourcePillText ? `<span class="pill ${info.sourcePillCls}">${E(info.sourcePillText)}</span>` : ''}
+            ${grade ? `<span class="pill ${grade.current ? 'is-good' : ''}">${E(grade.text)}</span>` : ''}
             ${safeLink(t.source, 'Canvas 原页')}
           </div>
         </div>
@@ -3293,16 +3330,17 @@
             const unlockMs = ts(t.source_unlock_at ?? t.unlock_at);
             const lockMs = ts(t.source_lock_at ?? t.lock_at);
             const isManual = t.kind === 'manual';
-            const dateLabel = isManual ? '个人目标时间' : (t.deadline_authoritative === false ? '记录截止时间' : 'Due（官方截止）');
-            const dateValue = info.dueMs !== null ? fmtFullDate(info.dueMs) : (isManual ? '未设置' : (t.source_due_at === null ? '无截止日期' : '未提供截止日期'));
+            const dateLabel = isManual ? '个人目标时间' : (info.needsVerification || t.deadline_authoritative === false ? '记录截止时间' : 'Due（官方截止）');
+            const date = info.recordedDueMs ?? info.dueMs;
+            const dateValue = date !== null ? fmtFullDate(date) : taskDateText(t, info);
             return `<div class="facts-grid">
               <div class="fact-box">
                 <span>${dateLabel}</span>
                 <strong>${E(dateValue)}</strong>
               </div>
               <div class="fact-box">
-                <span>提交状态</span>
-                <strong>${E(info.pillText)}</strong>
+                <span>${isManual ? '处理状态' : '提交状态'}</span>
+                <strong>${E(info.sourcePillText ? `${info.sourcePillText}（${info.pillText}）` : info.pillText)}</strong>
               </div>
               ${!isManual && unlockMs !== null ? `<div class="fact-box">
                 <span>Available from（开放提交）</span>
@@ -3433,13 +3471,50 @@
   }
 
   // ==================== 周课表页面 ====================
+  const WEEK_MS = 7 * 86400000;
+  function timetableMeets(item, iso) {
+    if (!item.start_date) return true;
+    return iso >= item.start_date && (!item.end_date || iso <= item.end_date)
+      && (Date.parse(iso) - Date.parse(item.start_date)) % ((item.interval_weeks || 1) * WEEK_MS) === 0
+      && !item.excluded_dates?.includes(iso);
+  }
+
+  function canvasEventRange(ev) {
+    const start = Date.parse(ev.start_at);
+    const end = Date.parse(ev.end_at);
+    // 结束时刻不占下一天；未提供时长的事件只占开始时刻。
+    return { start, end, last: end > start ? end - 1 : start };
+  }
+
   function nearestTimetableWeekOffset() {
+    // 以本地日历日期计算周数，避免夏令时改变一周的实际时长。
     const today = new Date();
-    const dates = (S?.timetable?.canvas_events || []).map((ev) => Date.parse(ev.start_at)).filter(Number.isFinite);
-    if (!dates.length) return null;
-    const nearest = new Date(dates.reduce((a, b) => Math.abs(a - today.getTime()) <= Math.abs(b - today.getTime()) ? a : b));
-    const weekStart = (date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7));
-    return Math.round((weekStart(nearest) - weekStart(today)) / (7 * 86400000));
+    const monday = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate() - (today.getDay() + 6) % 7);
+    const weeks = [];
+    const weekOf = (date) => Math.floor((Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) - monday) / WEEK_MS);
+    for (const ev of S.timetable.canvas_events || []) {
+      const { start, last } = canvasEventRange(ev);
+      if (!Number.isFinite(start)) continue;
+      const firstWeek = weekOf(new Date(start));
+      weeks.push(firstWeek >= 0 ? firstWeek : Math.min(0, weekOf(new Date(last))));
+    }
+    for (const item of S.timetable.entries || []) {
+      if (!item.start_date) return 0;
+      const first = Math.floor((Date.parse(item.start_date) - monday) / WEEK_MS);
+      const step = item.interval_weeks || 1;
+      const last = item.end_date ? Math.floor((Date.parse(item.end_date) - monday) / WEEK_MS) : Infinity;
+      // 已知的首末周都属于这个系列，只向两侧跳过停课日期。
+      const before = first + Math.floor((Math.min(0, last) - first) / step) * step;
+      for (const direction of [-1, 1]) {
+        let week = direction < 0 ? before : Math.max(first, before + step);
+        while (week >= first && week <= last) {
+          const date = new Date(Date.parse(item.start_date) + (week - first) * WEEK_MS);
+          if (timetableMeets(item, date.toISOString().slice(0, 10))) { weeks.push(week); break; }
+          week += direction * step;
+        }
+      }
+    }
+    return weeks.length ? weeks.reduce((a, b) => Math.abs(a) <= Math.abs(b) ? a : b) : null;
   }
 
   function renderTimetablePage() {
@@ -3456,15 +3531,16 @@
       const d = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i);
       const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
       return {
-        weekday: i + 1,
+        startMs: d.getTime(),
+        endMs: new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i + 1).getTime(),
         label: ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][i],
         shortDate: `${d.getMonth() + 1}/${d.getDate()}`,
         iso,
         isToday: iso === todayIso,
+        blocks: [],
+        outside: [],
       };
     });
-    const weekStartMs = monday.getTime();
-    const weekEndMs = weekStartMs + 7 * 86400 * 1000;
     const rangeLabel = `${weekDays[0].shortDate} – ${weekDays[6].shortDate}`;
 
     const START_HOUR = 8;
@@ -3475,68 +3551,81 @@
       return (Number.isFinite(h) ? h : 9) * 60 + (Number.isFinite(m) ? m : 0);
     };
 
-    const byDay = new Map(weekDays.map((d) => [d.weekday, []]));
-    const allDayOrEdgeByDay = Array.from({ length: 7 }, () => []);
-    for (const item of entries) {
-      const wd = Number(item.weekday);
-      if (!byDay.has(wd)) continue;
-      const sMin = parseMin(item.start_time);
-      const eMin = Math.max(sMin + 30, parseMin(item.end_time));
-      const top = Math.max(0, ((sMin - START_HOUR * 60) / 60) * HOUR_PX);
-      const height = Math.max(30, ((eMin - sMin) / 60) * HOUR_PX - 2);
-      const cObj = item.course_scope ? courses().find((c) => scopeOf(c) === item.course_scope) : null;
-      const target = item.all_day || sMin < START_HOUR * 60 || sMin >= END_HOUR * 60
-        ? allDayOrEdgeByDay[wd - 1] : byDay.get(wd);
+    const tones = courseToneMap();
+    const addBlock = (item, kind, day, startTime, endTime) => {
+      const sMin = parseMin(startTime);
+      const eMin = endTime ? parseMin(endTime) : sMin;
+      const top = Math.round((sMin - START_HOUR * 60) / 60 * HOUR_PX);
+      const height = Math.max(50, Math.round((eMin - sMin) / 60 * HOUR_PX) - 2);
+      const target = item.all_day || top < 0 || eMin > END_HOUR * 60 || top + height > (END_HOUR - START_HOUR) * HOUR_PX
+        ? day.outside : day.blocks;
       target.push({
-        kind: 'entry',
+        kind,
         id: item.id,
         title: item.title,
-        time: item.all_day ? '全天' : `${item.start_time}–${item.end_time}`,
+        time: item.all_day ? '全天' : endTime ? `${startTime}–${endTime}` : startTime,
         location: item.location || '',
         course_scope: item.course_scope || '',
-        tone: cObj ? toneFor(cObj) : '0',
+        tone: tones.get(item.course_scope) || (kind === 'canvas' ? '4' : '0'),
         top,
         height,
       });
+    };
+    let weekCount = 0;
+    for (const item of entries) {
+      const day = weekDays[item.weekday - 1];
+      if (!day || !timetableMeets(item, day.iso)) continue;
+      addBlock(item, 'entry', day, item.start_time, item.end_time);
+      weekCount++;
     }
 
-    // 合并落在本周的 Canvas 官方日历事件
+    // 跨日事件只在本周的各个本地日期内分段，周计数仍按原事件计算。
     for (const ev of canvasEvents) {
-      const sMs = Date.parse(ev.start_at);
-      if (!Number.isFinite(sMs) || sMs < weekStartMs || sMs >= weekEndMs) continue;
-      const sDate = new Date(sMs);
-      const eMs = Date.parse(ev.end_at || ev.start_at);
-      const eDate = new Date(Number.isFinite(eMs) && eMs > sMs ? eMs : sMs + 50 * 60000);
-      const wd = sDate.getDay() === 0 ? 7 : sDate.getDay();
-      const sMin = sDate.getHours() * 60 + sDate.getMinutes();
-      const eMin = Math.max(sMin + 35, eDate.getHours() * 60 + eDate.getMinutes());
-      const top = Math.max(0, ((sMin - START_HOUR * 60) / 60) * HOUR_PX);
-      const height = Math.max(30, ((eMin - sMin) / 60) * HOUR_PX - 2);
-      const cObj = ev.course_scope ? courses().find((c) => scopeOf(c) === ev.course_scope) : null;
-      const fmtHm = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-      const target = ev.all_day || sMin < START_HOUR * 60 || sMin >= END_HOUR * 60
-        ? allDayOrEdgeByDay[wd - 1] : byDay.get(wd);
-      target.push({
-        kind: 'canvas',
-        id: ev.id,
-        title: ev.title,
-        time: ev.all_day ? '全天' : `${fmtHm(sDate)}–${fmtHm(eDate)}`,
-        location: ev.location || 'Canvas 日历',
-        course_scope: ev.course_scope || '',
-        tone: cObj ? toneFor(cObj) : '4',
-        top,
-        height,
-      });
+      const { start, end, last } = canvasEventRange(ev);
+      if (!(start < weekDays[6].endMs && last >= weekDays[0].startMs)) continue;
+      weekCount++;
+      for (const day of weekDays) {
+        if (start >= day.endMs || last < day.startMs) continue;
+        const startTime = start < day.startMs ? '00:00' : fmtDateInputValue(start).slice(-5);
+        const endTime = end >= day.endMs ? '24:00' : end > start ? fmtDateInputValue(end).slice(-5) : '';
+        addBlock(ev, 'canvas', day, startTime, endTime);
+      }
     }
 
+    const renderBlock = (b, day, outside) => {
+      const action = b.kind === 'entry' ? `data-tt-edit="${E(b.id)}"` : b.course_scope ? `data-go="course?id=${encodeURIComponent(b.course_scope)}"` : '';
+      const tag = action ? 'button' : 'div';
+      const label = [day.label, day.shortDate, b.time, b.title, b.location].filter(Boolean).join(' · ');
+      // 6 行文字和上下边距共 92px，足够显示三行地点。
+      const layout = outside ? 'class="tt-allday-chip"' :
+        `class="tt-block${b.height >= 92 ? ' is-long' : ''}" data-tt-top="${b.top}" data-tt-height="${b.height}"`;
+      const content = outside ? `${E(b.time)} · ${E(b.title)}` :
+        `<span class="tt-block-title">${E(b.title)}</span><span class="tt-block-meta">${E(b.time)}</span>`;
+      return `<${tag} ${layout} data-tone="${E(b.tone)}" ${action ? `type="button" ${action}` : 'tabindex="0"'} aria-label="${E(label)}">
+        ${content}${b.location ? `<span class="tt-room">${E(b.location)}</span>` : ''}
+      </${tag}>`;
+    };
+    const renderDay = (day) => {
+      // 按卡片实际高度复用空列，短课也不会遮住下一节。
+      const lanes = [];
+      for (const block of day.blocks.sort((a, b) => a.top - b.top)) {
+        const lane = lanes.find(items => items.at(-1).top + items.at(-1).height <= block.top);
+        if (lane) lane.push(block);
+        else lanes.push([block]);
+      }
+      return `<div class="tt-day-col${day.isToday ? ' is-today' : ''}">
+        ${lanes.map(items => `<div class="tt-lane">${items.map(b => renderBlock(b, day, false)).join('')}</div>`).join('')}
+      </div>`;
+    };
     const hours = Array.from({ length: END_HOUR - START_HOUR + 1 }, (_, i) => START_HOUR + i);
     const totalCount = entries.length + canvasEvents.length;
-    const weekCount = [...byDay.values(), ...allDayOrEdgeByDay].reduce((sum, items) => sum + items.length, 0);
-    const nearestWeek = weekCount === 0 ? nearestTimetableWeekOffset() : null;
+    const nearestWeek = weekCount === 0 && totalCount ? nearestTimetableWeekOffset() : null;
+    const sync = S.desktop_sync;
+    const warnings = new Set((sync?.course_scope || []).map(id => sync.course_results?.[id]?.calendar_warning).filter(Boolean));
 
     return {
       title: '课表',
-      contextBadge: totalCount ? { text: `${entries.length} 节固定课` } : null,
+      contextBadge: weekCount ? { text: `${weekCount} 项日程` } : null,
       actionsHtml: `
         <button type="button" class="btn btn-soft btn-sm" id="tt-import-ics-btn">导入 .ics</button>
         <button type="button" class="btn btn-primary btn-sm" id="tt-add-btn">+ 添加课程</button>
@@ -3545,13 +3634,14 @@
         <div class="tt-toolbar">
           <div class="tt-week-nav">
             <button type="button" class="btn btn-xs btn-soft" data-tt-week="-1">‹ 上周</button>
-            <span class="tt-week-label">${E(rangeLabel)}${ttWeekOffset === 0 ? ' · 本周' : ''}</span>
+            <span class="tt-week-label" aria-live="polite">${E(rangeLabel)}${ttWeekOffset === 0 ? ' · 本周' : ''}</span>
             <button type="button" class="btn btn-xs btn-soft" data-tt-week="1">下周 ›</button>
             ${ttWeekOffset !== 0 ? '<button type="button" class="btn btn-xs btn-ghost" data-tt-week="0">回本周</button>' : ''}
           </div>
           ${canvasEvents.length ? `<span class="meta">已同步 ${canvasEvents.length} 条 Canvas 日程</span>` : ''}
         </div>
 
+        ${warnings.size ? `<div class="notice-banner is-warn" role="status">${E([...warnings].join(' '))}</div>` : ''}
         ${totalCount === 0 ? `
           <div class="tt-empty-hint">
             <span>导入学校教务 .ics 课表，或手动添加每周上课时间</span>
@@ -3562,9 +3652,9 @@
           </div>
         ` : ''}
 
-        ${weekCount === 0 && canvasEvents.length ? `
+        ${weekCount === 0 && totalCount ? `
           <div class="tt-empty-hint">
-            <span>本周暂无日程</span>
+            <span>${ttWeekOffset ? '该周' : '本周'}暂无日程</span>
             ${nearestWeek !== null ? '<button type="button" class="btn btn-xs btn-soft" id="tt-nearest-week">跳到最近有日程的一周</button>' : ''}
           </div>
         ` : ''}
@@ -3574,11 +3664,11 @@
             <div class="tt-head-cell"></div>
             ${weekDays.map((d) => `<div class="tt-head-cell${d.isToday ? ' is-today' : ''}"><strong>${d.label}</strong><span>${d.shortDate}</span></div>`).join('')}
           </div>
-          ${allDayOrEdgeByDay.some((items) => items.length) ? `
+          ${weekDays.some(day => day.outside.length) ? `
             <div class="tt-allday-row tt-head-row">
-              <div class="tt-head-cell">全天/晚间</div>
-              ${allDayOrEdgeByDay.map((items) => `<div class="tt-head-cell" style="min-width:0;display:flex;flex-direction:column;align-items:stretch;gap:4px;padding:6px">
-                ${items.map((b) => `<button type="button" class="tt-allday-chip btn btn-xs btn-soft" data-tone="${E(b.tone)}" style="width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere;text-align:left" ${b.kind === 'entry' ? `data-tt-edit="${E(b.id)}"` : (b.course_scope ? `data-go="course?id=${encodeURIComponent(b.course_scope)}"` : '')}>${E(b.time)} · ${E(b.title)}</button>`).join('')}
+              <div class="tt-head-cell">全天<br>早晚</div>
+              ${weekDays.map(day => `<div class="tt-allday-cell">
+                ${day.outside.map(b => renderBlock(b, day, true)).join('')}
               </div>`).join('')}
             </div>
           ` : ''}
@@ -3586,15 +3676,7 @@
             <div class="tt-axis">
               ${hours.slice(0, -1).map((h, idx) => `<div class="tt-hour-label" data-tt-top="${idx * HOUR_PX}" data-tt-height="16">${String(h).padStart(2, '0')}:00</div>`).join('')}
             </div>
-            ${weekDays.map((d) => {
-              const items = byDay.get(d.weekday) || [];
-              return `<div class="tt-day-col${d.isToday ? ' is-today' : ''}">
-                ${items.map((b) => `<button type="button" class="tt-block" data-tone="${E(b.tone)}" data-tt-top="${Math.round(b.top)}" data-tt-height="${Math.round(b.height)}" ${b.kind === 'entry' ? `data-tt-edit="${E(b.id)}"` : (b.course_scope ? `data-go="course?id=${encodeURIComponent(b.course_scope)}"` : '')}>
-                  <span class="tt-block-title">${E(b.title)}</span>
-                  <span class="tt-block-meta">${E(b.time)}${b.location ? ' · ' + E(b.location) : ''}</span>
-                </button>`).join('')}
-              </div>`;
-            }).join('')}
+            ${weekDays.map(renderDay).join('')}
           </div>
         </div>
       `,
@@ -3704,11 +3786,16 @@
     }, 0);
   }
 
+  function localCalendar() {
+    const now = new Date();
+    return now.toDateString() + now.getTimezoneOffset();
+  }
+
   function renderAll({ background = false } = {}) {
     if (!S) return;
     routeState = parseRoute();
     renderSidebar();
-    const nextRouteKey = `${routeState.page}?${routeState.q.toString()}`;
+    let nextRouteKey = `${routeState.page}?${routeState.q.toString()}`;
     const routeChanged = Boolean(lastRenderedRouteKey && lastRenderedRouteKey !== nextRouteKey);
     const dirtySettings = $('#ai-settings-form[data-dirty="true"], #cloud-settings-form[data-dirty="true"]');
     if (isComposing || (background && (contentHasInputFocus() || (!routeChanged && dirtySettings)))) {
@@ -3716,9 +3803,11 @@
       return;
     }
     deferredContentRender = false;
+    renderedCalendar = localCalendar();
     const content = $('#content');
     const scrollContainer = mainScrollContainer(content);
     const scrollTop = routeChanged ? 0 : (scrollContainer.scrollTop || 0);
+    const timetableLeft = !routeChanged && background && $('.tt-board')?.scrollLeft;
 
     let view;
     if (routeState.page === 'files') view = renderFilesPage();
@@ -3758,6 +3847,7 @@
     </div>` : '';
     if (banner && !startupRenderFailed) banner.innerHTML = '';
     if (content) content.innerHTML = `<div class="page">${updBannerHtml}${view.html}</div>`;
+    if (timetableLeft) $('.tt-board').scrollLeft = timetableLeft;
 
     // 启动后延迟 3 秒，仅在用户策略允许（auto_check / auto_install）时静默检测一次新版本；manual 策略绝不自动联网
     if (!autoUpdateCheckedOnce && !S?.demo_semester && (upd.policy === 'auto_check' || upd.policy === 'auto_install')) {
@@ -3767,9 +3857,28 @@
       }, 3000);
     }
 
+    if (lastRenderedRouteKey !== nextRouteKey) {
+      if (routeState.page === 'settings' && !S.demo_semester) {
+        window.webkit?.messageHandlers?.campuskeepNotifications?.postMessage({ action: 'status' });
+      }
+      const key = activeRouteHash.startsWith('#tasks?') && routeState.q.get('key');
+      if (key && tasks().some(t => t.key === key)) {
+        drawer = {kind: 'task', key};
+        draftState = {key, dirty: false};
+        // 消费一次通知后恢复普通地址，同一任务下次提醒仍能触发导航。
+        if (routeHistory) {
+          activeRouteHash = '#due';
+          nextRouteKey = 'due?';
+          routeHistory.replaceState(routeHistory.state, '', activeRouteHash);
+        }
+      }
+    }
     // 若用户正在作业抽屉内编辑未保存的笔记/提醒时间，后台轮询刷新时不覆写抽屉输入框
     if (!(background && drawerHasInputFocus()) && !(drawer?.kind === 'task' && draftState?.dirty && $('#task-edit'))) {
       renderDrawer();
+    } else if (drawer?.kind === 'task') {
+      const task = tasks().find(t => t.key === drawer.key);
+      if (task) syncTaskFormStatus(task.key, task.status || 'todo');
     }
     if (!welcomeWizardAutoChecked && S) {
       welcomeWizardAutoChecked = true;
@@ -4360,6 +4469,10 @@
     const connSaved = conn.status === 'saved' || conn.status === 'legacy';
     const isRunning = ds.status === 'running' || fs.status === 'running' || fd.status === 'running' || cs.status === 'running';
     const selectedCount = (ds.course_scope || []).length;
+    const stages = [ds, fs, fd];
+    const progress = stages.find(stage => stage.status === 'running');
+    const warnings = stages.filter(stage => ['failed', 'partial', 'interrupted'].includes(stage.status));
+    const messages = progress ? [progress] : warnings.length ? warnings : [stages.find(stage => stage.message)];
     const isDemo = Boolean(S?.demo_semester);
     const originDisplay = ds.origin && !ds.origin.includes('.invalid') ? ds.origin : '未配置域名';
     const syncFileSum = summarizeFileEntries(fileEntries());
@@ -4380,7 +4493,7 @@
           <div class="sync-status-row"><span>已选课程</span><strong>${selectedCount} 门</strong></div>
           <div class="sync-status-row"><span>本地课件</span><strong>${syncFilesText}</strong></div>
           ${ds.last_success_at ? `<div class="sync-status-row"><span>上次同步</span><strong>${E(fmtFullDate(ds.last_success_at))}</strong></div>` : ''}
-          ${(ds.message || fs.message || fd.message) ? `<div class="sync-message-bar">${E(fd.status === 'running' ? fd.message : (fs.status === 'running' ? fs.message : (ds.message || fs.message || fd.message)))}</div>` : ''}
+          ${messages.map(stage => stage?.message ? `<div class="sync-message-bar">${E(stage.message)}</div>` : '').join('')}
         `}
       </div>
       ${isDemo ? '' : `
@@ -4501,13 +4614,15 @@
     }
   }
 
-  function openDownloadConsentModal(fileKey) {
-    const f = fileEntries().find((x) => x.key === fileKey);
-    if (!f) { toast('找不到该文件记录'); return; }
-    showModalHtml('获取课件原件', `
-      <p><strong>${E(f.name || f.filename)}</strong></p>
-      <p class="meta">${E(courseCode(f))} · ${fmtSize(f.size)}</p>
-      <form id="download-consent-form" data-key="${E(fileKey)}" class="settings-stack">
+  function openDownloadConsentModal(f, reason) {
+    if (downloadBlock(f)) return toast('请在同步中心选择课程，或前往 Canvas 获取原件');
+    showModalHtml(reason ? '重新获取课件原件' : '获取课件原件', `
+      <div class="file-info">
+        <strong>${E(f.name || f.filename)}</strong>
+        <span class="meta">${E(courseCode(f))} · ${fmtSize(f.size)}</span>
+      </div>
+      ${reason ? `<div>${E(humanError(reason))}重新获取原件会保留现有的本机文件。</div>` : ''}
+      <form id="download-consent-form" data-key="${E(f.key)}" class="settings-stack">
         <label class="file-row"><span class="file-left"><input type="checkbox" name="consent" checked required> 确认联网获取该课件到本地</span></label>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary">获取</button>
@@ -4588,17 +4703,20 @@
     });
   }
 
-  async function openFile(key) {
+  async function openFile(key, reveal = false) {
     const f = fileEntries().find((x) => x.key === key);
-    if (!f || f.status !== 'AVAILABLE') {
-      openDownloadConsentModal(key);
-      return;
+    if (!f) return toast('找不到该文件记录');
+    if (fileBlock[f.status]) return toast(fileBlock[f.status] + '，请前往 Canvas 核对');
+    if (f.status !== 'AVAILABLE') {
+      return openDownloadConsentModal(f, f.status === 'MISSING_LOCAL' && 'local_file_missing_local');
     }
     try {
-      await api({ action: 'open_local_file', key });
-      toast(`已请求打开 ${f.name || '本地文件'}`);
+      await api({ action: reveal ? 'reveal_local_file' : 'open_local_file', key });
+      toast(reveal ? `已在 ${revealAppName()} 中定位` : `已请求打开 ${f.name || '本地文件'}`);
     } catch (err) {
-      toast(`打开失败：${humanError(err)}`);
+      if (['local_file_changed', 'local_file_missing', 'local_file_missing_local'].includes(err.message)) {
+        openDownloadConsentModal(f, err);
+      } else toast(humanError(err));
     }
   }
 
@@ -4992,22 +5110,11 @@
     }
 
     // 附件按钮优先于整行点击
-    const fileBtn = el.closest('[data-file],[data-download]');
+    const fileBtn = el.closest('[data-file],[data-download],[data-reveal]');
     if (fileBtn) {
       e.stopPropagation();
-      await openFile(fileBtn.dataset.file || fileBtn.dataset.download);
-      return;
-    }
-
-    const revealBtn = el.closest('[data-reveal]');
-    if (revealBtn) {
-      e.stopPropagation();
-      try {
-        await api({ action: 'reveal_local_file', key: revealBtn.dataset.reveal });
-        toast(`已在 ${revealAppName()} 中定位`);
-      } catch (err) {
-        toast(humanError(err));
-      }
+      const { file, download, reveal } = fileBtn.dataset;
+      await openFile(file || download || reveal, !!reveal);
       return;
     }
 
@@ -5169,10 +5276,11 @@
     if (icsBtn) { downloadCalendar(icsBtn.dataset.downloadIcs || 'both'); return; }
 
     // 待交页切换
-    if (el.closest('[data-scroll-overdue]')) {
+    if (el.closest('[data-scroll-overdue], [data-show-plans]')) {
       dueTab = 'pending';
       renderAll();
-      document.getElementById('overdue-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const section = el.closest('[data-scroll-overdue]') ? '#overdue-section' : '#due-list-region';
+      $(section)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
 
@@ -5189,35 +5297,40 @@
       return;
     }
 
+    const fileView = routeState.page === 'course' ? courseFiles : library;
+    const treeToggle = el.closest('#folder-tree-toggle');
+    if (treeToggle) {
+      openTreeScope = openTreeScope === fileView.scope ? null : fileView.scope;
+      treeToggle.setAttribute('aria-expanded', openTreeScope !== null);
+      return;
+    }
     if (el.closest('#reset-file-browse')) {
-      fileSearch = '';
-      fileCategory = 'all';
+      fileView.search = '';
+      fileView.category = 'all';
       renderAll();
       return;
     }
     const jumpFolderBtn = el.closest('[data-jump-course-folder]');
     if (jumpFolderBtn) {
       navigateTo('files', () => {
-        fileCourseFilter = jumpFolderBtn.dataset.jumpCourseFolder || '';
-        fileFolderKey = jumpFolderBtn.dataset.jumpFolderKey || '';
-        fileCategory = 'all';
-        fileSearch = '';
+        library = {...emptyFileView, scope: jumpFolderBtn.dataset.jumpCourseFolder, folder: jumpFolderBtn.dataset.jumpFolderKey};
       });
       return;
     }
     const fcBtn = el.closest('[data-file-course]');
     if (fcBtn) {
-      fileCourseFilter = fcBtn.dataset.fileCourse;
-      fileFolderKey = '';
-      fileCategory = 'all';
+      library.scope = fcBtn.dataset.fileCourse;
+      library.folder = '';
+      if (library.scope) library.category = 'all';
       renderAll();
       return;
     }
     const fCatBtn = el.closest('[data-file-cat]');
     if (fCatBtn) {
-      fileCategory = fCatBtn.dataset.fileCat;
-      if (fileCategory !== 'all') fileFolderKey = '';
+      fileView.category = fCatBtn.dataset.fileCat;
+      if (fileView.category !== 'all') fileView.folder = '';
       renderAll();
+      $('.file-categories .active')?.focus({ preventScroll: true });
       return;
     }
     const toggleFolderBtn = el.closest('[data-toggle-folder]');
@@ -5228,6 +5341,7 @@
         if (expandedFolders.has(fk)) expandedFolders.delete(fk);
         else expandedFolders.add(fk);
         renderAll();
+        document.querySelector(`[data-toggle-folder="${CSS.escape(fk)}"]`)?.focus({ preventScroll: true });
       }
       return;
     }
@@ -5248,19 +5362,19 @@
     }
     const jumpBulkBtn = el.closest('[data-jump-bulk-folder]');
     if (jumpBulkBtn) {
-      const fk = jumpBulkBtn.dataset.jumpBulkFolder || '';
-      const sc = jumpBulkBtn.dataset.jumpBulkScope || '';
-      if (sc) fileCourseFilter = sc;
-      fileFolderKey = fk;
-      fileCategory = 'all';
+      fileView.scope = jumpBulkBtn.dataset.jumpBulkScope;
+      fileView.folder = jumpBulkBtn.dataset.jumpBulkFolder;
+      fileView.category = 'all';
+      fileView.search = '';
       renderAll();
       return;
     }
     const fFolderBtn = el.closest('[data-file-folder]');
     if (fFolderBtn) {
-      fileFolderKey = fFolderBtn.dataset.fileFolder;
-      fileCategory = 'all';
+      fileView.folder = fFolderBtn.dataset.fileFolder;
+      fileView.category = 'all';
       renderAll();
+      if (fFolderBtn.closest('#file-tree-list')) $('#file-tree-list .active')?.focus({ preventScroll: true });
       return;
     }
 
@@ -5306,7 +5420,7 @@
     if (batchDlBtn) {
       const payload = { action: 'download_course_files', consent: true };
       if (batchDlBtn.dataset.batchScope) payload.scope = batchDlBtn.dataset.batchScope;
-      if (batchDlBtn.dataset.batchFolder) payload.folder_key = batchDlBtn.dataset.batchFolder;
+      if (batchDlBtn.dataset.batchKeys) payload.keys = batchDlBtn.dataset.batchKeys.split(',');
       try {
         const res = await api(payload);
         await refresh();
@@ -5723,23 +5837,17 @@
       return;
     }
 
+    if (el.closest('#notify-settings-btn')) {
+      window.webkit.messageHandlers.campuskeepNotifications.postMessage({action: 'settings'});
+      return;
+    }
     if (el.closest('#test-notify-btn')) {
       const bridge = window.webkit?.messageHandlers?.campuskeepNotifications;
       if (bridge) {
-        try {
-          if (S?.application?.notifications === 'user_opt_in') {
-            bridge.postMessage({ action: 'test' });
-          } else {
-            bridge.postMessage({
-              action: 'send_now',
-              id: 'ck-test-' + Date.now(),
-              title: 'CampusKeep 通知测试',
-              body: '原生桌面提醒已就绪，到期任务将准时提示你。',
-            });
-          }
-          toast('已发送测试通知');
-          return;
-        } catch {}
+        notificationRequest = 'test';
+        try { bridge.postMessage({action: 'test'}); }
+        catch { window.campuskeepNotificationStatus('error'); }
+        return;
       }
       try {
         const res = await api({ action: 'test_notification' });
@@ -5748,18 +5856,13 @@
       return;
     }
 
-    if (el.closest('#tt-nearest-week')) {
-      const nearestWeek = nearestTimetableWeekOffset();
-      if (nearestWeek !== null) ttWeekOffset = nearestWeek;
-      renderAll();
-      return;
-    }
-
-    const ttWeekBtn = el.closest('[data-tt-week]');
+    const ttWeekBtn = el.closest('[data-tt-week], #tt-nearest-week');
     if (ttWeekBtn) {
-      const delta = Number(ttWeekBtn.dataset.ttWeek);
-      ttWeekOffset = delta === 0 ? 0 : (ttWeekOffset + delta);
+      const delta = Number(ttWeekBtn.dataset.ttWeek || 0);
+      ttWeekOffset = ttWeekBtn.id === 'tt-nearest-week' ? nearestTimetableWeekOffset()
+        : delta === 0 ? 0 : ttWeekOffset + delta;
       renderAll();
+      $(`[data-tt-week="${delta || 1}"]`).focus({ preventScroll: true });
       return;
     }
 
@@ -6061,27 +6164,16 @@
     if (t.id === 'course-search') { renderSidebar(); return; }
     if (t.id === 'due-search') {
       dueSearch = t.value;
-      const reg = $('#due-list-region');
-      if (reg) {
-        const view = renderDuePage();
-        const tmp = document.createElement('div');
-        tmp.innerHTML = view.html;
-        const nextReg = tmp.querySelector('#due-list-region');
-        if (nextReg) reg.innerHTML = nextReg.innerHTML;
-        const additional = $('#due-additional-region');
-        const nextAdditional = tmp.querySelector('#due-additional-region');
-        if (additional && nextAdditional) additional.innerHTML = nextAdditional.innerHTML;
-        // 搜索保留输入节点与焦点，但分栏数量必须同步当前展示结果。
-        document.querySelectorAll('#content .segmented [data-due-tab]').forEach((tab) => {
-          const count = tab.querySelector('small');
-          const nextCount = tmp.querySelector(`[data-due-tab="${tab.dataset.dueTab}"] small`);
-          if (count && nextCount) count.textContent = nextCount.textContent;
-        });
-      }
+      const {summaryHtml, tabsHtml, listHtml} = renderDuePage();
+      $('#content .summary-strip').innerHTML = summaryHtml;
+      $('#content .segmented').innerHTML = tabsHtml;
+      $('#due-list-region').innerHTML = listHtml;
       return;
     }
     if (t.id === 'file-search') {
-      fileSearch = t.value;
+      library.search = t.value;
+      const batch = $('#batch-download-missing');
+      if (batch) batch.disabled = true;
       clearTimeout(fileSearchTimer);
       fileSearchTimer = setTimeout(() => {
         const reg = $('#files-pane-region');
@@ -6089,12 +6181,13 @@
       }, 120);
       return;
     }
-    if (t.closest('#task-edit')) markFormDirty();
+    const form = t.closest('#task-edit');
+    if (form) markFormDirty(form);
   });
 
   document.addEventListener('change', async (e) => {
     const t = e.target;
-    if (t.id === 'file-only-avail') { fileOnlyAvail = t.checked; renderAll(); return; }
+    if (t.id === 'file-only-avail') { library.onlyAvailable = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-files') { archiveIncludeFiles = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-notes') { archiveIncludeNotes = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-zip') { archiveCreateZip = t.checked; renderAll(); return; }
@@ -6117,14 +6210,21 @@
     }
     if (t.id === 'pref-notify-on') {
       try {
-        await api({ action: 'notification_settings', enabled: t.checked });
-        const bridge = window.webkit?.messageHandlers?.campuskeepNotifications;
-        if (bridge) {
-          try { bridge.postMessage({ action: t.checked ? 'enable' : 'disable' }); } catch {}
-        }
+        const { enabled } = await api({ action: 'notification_settings', enabled: t.checked });
         await confirmLocalMutation();
-        await refresh();
-        toast(t.checked ? '已开启 CampusKeep 原生应用通知' : '已关闭到期应用通知');
+        // 宿主可能在 postMessage 返回前立刻回调，先提交页面上的已确认设置。
+        S.notifications = { ...S.notifications, enabled };
+        const bridge = window.webkit?.messageHandlers?.campuskeepNotifications;
+        if (bridge && enabled) {
+          notificationRequest = 'enable';
+          bridge.postMessage({ action: 'enable' });
+        } else {
+          notificationRequest = '';
+          if (bridge) nativeNotificationEnabled = false;
+          syncNativeReminders();
+          toast(enabled ? '已开启 CampusKeep 原生应用通知' : '已关闭到期应用通知');
+        }
+        renderAll({ background: true });
       } catch (err) { toast(humanError(err)); }
       return;
     }
@@ -6216,6 +6316,10 @@
         const result = await saveTaskPatch(key, patch, false, null, submittedForm);
         const current = tasks().find((x) => x.key === key);
         if (current) Object.assign(current, patch);
+        if (patch.personal_due >= Date.now() / 1000 && patch.personal_due < (S.next_task_change_at ?? Infinity)) {
+          S.next_task_change_at = patch.personal_due;
+          scheduleTaskChange();
+        }
         syncNativeReminders();
         const sameDraft = submittedForm.isConnected && $('#task-edit') === submittedForm
           && JSON.stringify(liveValues()) === JSON.stringify(submittedValues);
@@ -6690,6 +6794,11 @@
   }
   function handleRouteNavigation(event) {
     const nextHash = location.hash;
+    // 重复点开当前作业的提醒时没有离开草稿，保留原表单和焦点。
+    if (draftState?.dirty && nextHash === '#tasks?key=' + encodeURIComponent(draftState.key)) {
+      if (routeHistory) rebaseRouteHistory(activeRouteHash);
+      return;
+    }
     if (!routeHistory) {
       if (nextHash !== activeRouteHash) guardDirtyAndRun(() => commitRoute(nextHash, activeRouteIndex));
       return;
@@ -6740,6 +6849,15 @@
   // 防止 Windows 端切去浏览器获取 Canvas Token 或长时间停留期间本机服务提前退出导致 Failed to fetch。
   function sendKeepAlivePing() {
     if (typeof fetch !== 'function') return;
+    if (S?.next_task_change_at && Date.now() > S.next_task_change_at * 1000) return refresh();
+    if (S && localCalendar() !== renderedCalendar) renderAll({ background: true });
+    else for (const badge of document.querySelectorAll('[data-countdown-at]')) {
+      const { text, cls } = countdownAt(Number(badge.dataset.countdownAt), badge.dataset.manual === 'true');
+      if (badge.textContent !== text) {
+        badge.textContent = text;
+        badge.className = 'countdown-badge ' + cls;
+      }
+    }
     fetch('/api/ping', { cache: 'no-store' }).catch(() => {});
   }
   setInterval(sendKeepAlivePing, 15000);

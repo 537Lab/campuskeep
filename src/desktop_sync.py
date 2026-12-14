@@ -2,15 +2,17 @@
 
 RC5 scheduling is opt-in and owned by DailyDriver; this client never writes Canvas.
 """
+from contextlib import closing
 import datetime as dt
 import json
 from pathlib import Path
+import sqlite3
 import threading
 import uuid
 from urllib.parse import urlsplit
 
 import offline_replay as replay
-from sync import Store, atomic, packed, clean
+from sync import Failure, Store, atomic, packed, clean
 from rc2_multicourse import FAMILIES
 
 def endpoint(course, family):
@@ -65,9 +67,10 @@ class DesktopSync:
                 rows[int(cid)] = {'id': int(cid), 'code': c.get('course') or cid,
                                   'name': c.get('course_name') or c.get('course') or cid,
                                   'term': c.get('term'), 'workflow_state': c.get('course_state')}
-        for cid in self.selected():
+        scope = self.selected()
+        for cid in scope:
             rows.setdefault(cid, {'id':cid, 'code':str(cid), 'name':str(cid)})
-        selected = set(self.selected())
+        selected = set(scope)
         return [dict(c, selected=c['id'] in selected) for c in rows.values()]
 
     def label(self, cid):
@@ -78,10 +81,9 @@ class DesktopSync:
         prior = self.wb.store.setting('desktop_principal')
         if prior is None:
             # Adopt the identity already bound to old snapshots, not a new login.
-            import sqlite3
             path = self.wb.root/'history.sqlite3'
             if path.exists():
-                with sqlite3.connect(path) as db:
+                with closing(sqlite3.connect(path)) as db:
                     if db.execute("select 1 from sqlite_master where name='rc2_source_evidence'").fetchone():
                         ids = {json.loads(row[0]).get('authenticated_profile_id') for row in db.execute('select body from rc2_source_evidence')}
                         ids.discard(None)
@@ -252,8 +254,9 @@ class DesktopSync:
                     for batch in batches:
                         groups = batch.get('assignment_groups')
                         if isinstance(groups, list):
-                            scope = 'course_' + str(batch['course']['id'])
-                            store.ingest(scope, 'assignment_groups', groups, run_id, complete=True, observed_at=now(), commit=False)
+                            cid = batch['course']['id']
+                            store.ingest(f'course_{cid}', 'assignment_groups', groups, run_id,
+                                         observed_at=observations[cid, 'assignment_groups'], commit=False)
                     if provenance is not None:
                         store.db.execute('CREATE TABLE IF NOT EXISTS rc2_source_evidence(run TEXT,scope TEXT,body TEXT,PRIMARY KEY(run,scope))')
                         for batch in batches:
@@ -340,6 +343,10 @@ class DesktopSync:
         def publish(message):
             state.update(message=message, requests=client.used if client else 0)
             self.save(state)
+        def retryable(error):
+            return str(error) in ('canvas_network_failed', 'canvas_timeout') or (
+                str(error) == 'canvas_read_failed' and not getattr(client, 'terminal', True)
+                and 500 <= getattr(client, 'last_http_status', 0) < 600)
         try:
             if mode == 'mock':
                 batches = json.loads((Path(__file__).parent / 'desktop_demo.json').read_text(encoding="utf-8"))['courses']
@@ -380,36 +387,57 @@ class DesktopSync:
                         batch[family] = client.list(endpoint(cid, family))
                         observations[(cid, family)] = client.last_pages[-1]['observed_at']
                         result['pages'][family]['complete'] = True
-                    # 顺带拉取该课程评分分组与权重（如作业/期中/期末占比），失败不影响主流程
+                    client.progress = None
+                    # A failed read is not evidence that the course has no grading groups.
                     try:
-                        batch['assignment_groups'] = client.list(f'/api/v1/courses/{cid}/assignment_groups?per_page=50')
-                    except Exception:
-                        batch['assignment_groups'] = None
+                        groups = client.list(f'/api/v1/courses/{cid}/assignment_groups?per_page=50')
+                        if any(not isinstance(g, dict) or type(g.get('id')) is not int or g['id'] <= 0
+                               or g.get('course_id', cid) != cid for g in groups):
+                            raise ValueError('grading_group_invalid')
+                        batch['assignment_groups'] = groups
+                        observations[cid, 'assignment_groups'] = client.last_pages[-1]['observed_at']
+                    except ValueError as error:
+                        if client.terminal:
+                            raise
+                        result.update(grading_warning='评分分组读取失败，已有权重可能已过期，请稍后重试。',
+                                      retryable=retryable(error))
                     result['status'] = 'collected'
                     batches.append(batch)
                 except Exception as error:
-                    transient = str(error) in ('canvas_network_failed', 'canvas_timeout') or (
-                        str(error) == 'canvas_read_failed' and not getattr(client, 'terminal', True)
-                        and 500 <= getattr(client, 'last_http_status', 0) < 600)
+                    transient = retryable(error)
                     result.update(status='failed', retryable=transient, failure_code=str(error) if transient else None,
                                   message=self.failure(error) + ' 上次数据和个人进度已保留。')
                     publish(result['code'] + ' · ' + result['message'])
                     recoverable = ('canvas_permission_failed', 'canvas_read_failed', 'canvas_network_failed', 'canvas_timeout',
-                                   'pagination_limit', 'course_not_in_discovery')
+                                   'pagination_limit', 'course_not_in_discovery', 'list_required')
                     if getattr(client, 'terminal', True) or str(error) not in recoverable:
                         raise
             client.progress = None
-            # 顺带拉取已选课程的 Canvas 官方日历事件（如上课/实验/考试安排），合计仅 1 次只读请求，失败不影响主流程
-            calendar_events = None
+            # 日历和课程共用前后两次账户确认，日历读取不完整时保留旧日程。
+            calendar_warning = None
+            calendar_retryable = False
             if batches:
                 try:
-                    ctx_qs = '&'.join('context_codes[]=course_' + str(b['course']['id']) for b in batches)
-                    cal_raw = client.list(f'/api/v1/calendar_events?type=event&all_events=1&{ctx_qs}&per_page=100')
-                    if isinstance(cal_raw, list):
-                        calendar_events = [ev for ev in cal_raw if isinstance(ev, dict) and ev.get('id') is not None]
-                        calendar_observed_at = client.last_pages[-1]['observed_at']
-                except Exception:
-                    calendar_events = None
+                    requested = ['course_' + str(b['course']['id']) for b in batches]
+                    ctx_qs = '&'.join('context_codes[]=' + scope for scope in requested)
+                    calendar_events = client.list(f'/api/v1/calendar_events?type=event&all_events=1&{ctx_qs}&per_page=100')
+                    # A foreign row is not evidence that the requested calendar is empty.
+                    for ev in calendar_events:
+                        if (not isinstance(ev, dict) or ev.get('context_code') not in requested
+                                or type(ev.get('id')) is not int or ev['id'] <= 0
+                                or not isinstance(ev.get('title'), str) or not ev['title'].strip()):
+                            raise ValueError('calendar_event_invalid')
+                        start = replay._instant(ev.get('start_at'))
+                        end = replay._instant(ev.get('end_at'))
+                        if (('start_at' in ev and start is None) or (ev.get('end_at') is not None and end is None)
+                                or (start and end and end < start)):
+                            raise ValueError('calendar_event_invalid')
+                    calendar_observed_at = client.last_pages[-1]['observed_at']
+                except ValueError as error:
+                    if client.terminal:
+                        raise
+                    calendar_warning = 'Canvas 日历读取失败，已有日程可能已过期，请稍后重试。'
+                    calendar_retryable = retryable(error)
             publish('正在确认账户并保存已完整读取的课程…')
             post = client.get('/api/v1/users/self/profile')['data']
             if type(post) is not dict or post.get('id') != profile['id']:
@@ -428,52 +456,69 @@ class DesktopSync:
                                        complete=True, provenance=provenance, rebuild_portal=False)
                     checkpoint.complete_scope('course_' + str(cid), {'source': 'DESKTOP_LIVE', 'run': run_id}, [])
                     result.update(change_info.get(cid,{}))
-                    result.update(status='success', retryable=False, failure_code=None, last_success_at=now(),
+                    if 'assignment_groups' in batch:
+                        result.update(grading_warning=None, grading_observed_at=observations[cid, 'assignment_groups'])
+                    result.update(status='success', last_success_at=now(),
                                   assignments=len(batch['assignments']), announcements=len(batch['announcements']),
                                   message='作业与公告已完整更新。')
                 except Exception as save_err:
                     checkpoint.invalidate('course_' + str(cid))
                     err_code = str(save_err) if isinstance(save_err, ValueError) else type(save_err).__name__
-                    result.update(status='failed', failure_code=err_code[:80],
+                    result.update(status='failed', retryable=False, failure_code=err_code[:80],
                                   message='这门课程暂时未能保存，上次数据和个人进度已保留。')
                 publish(result['code'] + ' · ' + result['message'])
-            # 落盘 Canvas 官方日历事件（如有），供课表页展示
-            if calendar_events is not None:
+            # Only committed courses may replace events or establish their absence.
+            saved = [cid for cid in courses if results[str(cid)]['status'] == 'success']
+            success = [results[str(cid)] for cid in saved]
+            if batches and not calendar_warning:
+                contexts = {'course_' + str(cid) for cid in saved}
                 try:
                     with self.wb.lock:
                         cal_store = Store(self.wb.root)
                         try:
                             cal_store.ingest('account', 'calendar_events', calendar_events, run_id, complete=True,
-                                            observed_at=calendar_observed_at, commit=True,
-                                            complete_contexts={'course_' + str(b['course']['id']) for b in batches})
+                                             observed_at=calendar_observed_at, complete_contexts=contexts)
                         finally:
                             cal_store.db.close()
-                except Exception:
-                    pass
+                except Failure:
+                    calendar_warning = 'Canvas 日历数据不完整，已保留上次日程，请稍后重试。'
+                    state['failure_code'] = 'calendar_read_failed'
+                except (sqlite3.Error, OSError):
+                    calendar_warning = 'Canvas 日历保存失败，已有日程可能已过期，请稍后重试。'
+                    calendar_retryable = True
+                    state['failure_code'] = 'calendar_save_failed'
+            elif success:
+                state['failure_code'] = 'calendar_read_failed'
+            for result in success:
+                result['calendar_warning'] = calendar_warning
+            grading_warning = next((r['grading_warning'] for r in success if r['grading_warning']), None)
+            if grading_warning and not state['failure_code']:
+                state['failure_code'] = 'grading_read_failed'
             # 全部课程落盘后仅重建一次 Portal 索引，避免 6 门课循环重复全盘扫描
-            if any(results[str(c)]['status'] == 'success' for c in courses):
+            if success:
                 publish('正在刷新本地课程索引…')
                 from study_portal import build
                 with self.wb.lock:
                     build(self.wb.root)
                     self.wb.feed_cache = (None, [])
             checkpoint.finish()
-            success = [results[str(cid)] for cid in courses if results[str(cid)]['status'] == 'success']
             finished = now()
-            state.update(status='success' if len(success) == len(courses) else 'partial' if success else 'failed',
+            pages_complete = len(success) == len(courses) and not grading_warning and state['failure_code'] != 'calendar_read_failed'
+            complete = pages_complete and not calendar_warning
+            state.update(status='success' if complete else 'partial' if success else 'failed',
                          finished_at=finished, courses=len(success),
                          assignments=sum(r['assignments'] for r in success),
                          announcements=sum(r['announcements'] for r in success),
-                         pagination_complete=len(success) == len(courses),
+                         pagination_complete=pages_complete,
                          message=f'{len(success)}/{len(courses)} 门课程已更新。' +
-                         (' 未完成的课程保留上次资料，请查看各课程说明。' if len(success) != len(courses) else ' 作业与公告已保存。'))
-            state['retryable'] = any(results[str(cid)].get('status') == 'failed' and results[str(cid)].get('retryable') is True for cid in courses)
-            if len(success) == len(courses):
+                         (' 未完成的课程保留上次资料，请查看各课程说明。' if len(success) != len(courses) else ' 作业与公告已保存。') +
+                         (calendar_warning if success and calendar_warning else '') + (grading_warning or ''))
+            state['retryable'] = (bool(success) and calendar_retryable) or any(
+                results[str(cid)]['retryable'] for cid in courses)
+            if complete:
                 state.update(last_success_at=finished, last_live_success_at=finished)
         except Exception as error:
-            state['retryable'] = str(error) in ('canvas_network_failed', 'canvas_timeout') or (
-                str(error) == 'canvas_read_failed' and not getattr(client, 'terminal', True)
-                and 500 <= getattr(client, 'last_http_status', 0) < 600)
+            state['retryable'] = retryable(error)
             state['failure_code'] = str(error) if state['retryable'] else None
             if not state['retryable'] and (getattr(client,'terminal',False) or str(error) in ('canvas_auth_failed','credential_unavailable','canvas_rate_limited','account_changed')):
                 state['automatic_stop']='连接需要确认，请检查凭据或 Canvas 状态后重新启用自动同步。'
@@ -489,6 +534,11 @@ class DesktopSync:
             state.update(status='failed', finished_at=now(), pagination_complete=False,
                          message=message + ' 已保留上次数据和个人进度。' + ('已开启自动检查时将稍后重试。' if state['retryable'] else '本次不会自动重试。'))
         finally:
+            for cid in courses:
+                result = results[str(cid)]
+                if result['status'] == 'failed':
+                    result.update(calendar_warning='课程未更新，日历可能已过期。',
+                                  grading_warning='课程未更新，评分权重可能已过期。')
             state['requests'] = client.used if client else 0
             if client is not None and hasattr(client, 'close'):
                 client.close()

@@ -154,10 +154,18 @@ def rows_at(root, index, generation, states, priorities, now):
             submission = item.get('submission') if isinstance(item.get('submission'), dict) else {}
             subproof = confirmation_at_read(item, index, generation, read_at, submission=True)
             sub_current = subproof['trust_status'] == 'CURRENT'
-            submitted = submission.get('excused') is True or submission.get('workflow_state') in ('submitted', 'graded', 'pending_review', 'excused')
+            workflow = 'excused' if submission.get('excused') is True else submission.get('workflow_state', 'unknown')
+            submitted_at = epoch(submission.get('submitted_at'))
+            if workflow == 'unsubmitted' and submitted_at is not None:
+                workflow = 'unknown'
+            # A prior grade/receipt can coexist with an outstanding obligation.
+            outstanding = (submission.get('redo_request') is True or
+                           workflow == 'graded' and submission.get('missing') is True and
+                           not (submitted_at is not None and submission.get('submission_type')))
+            submitted = workflow == 'excused' or (workflow in ('submitted', 'graded', 'pending_review') and not outstanding)
             due = None; basis = 'canvas_due_at_unverified_for_user'
             row = {'submission_confirmation': subproof, 'canvas_submission_status': 'confirmed' if sub_current else 'last_known_unconfirmed',
-                   'canvas_submission_value': 'excused' if submission.get('excused') is True else submission.get('workflow_state', 'unknown'),
+                   'canvas_submission_value': workflow, 'submission_outstanding': outstanding,
                    'status': 'done' if sub_current and submitted else 'todo',
                    'completion_basis': 'canvas_observation' if sub_current and submitted else 'local_default'}
             actionable = eligible and source_current and sub_current and item.get('actionability_status', 'actionable') == 'actionable'

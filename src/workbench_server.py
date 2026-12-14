@@ -22,6 +22,7 @@ if OFFLINE_RC:
     faulthandler.cancel_dump_traceback_later()
 from service_resources import resource_files, resource_digest
 from workbench_store import Store,load,iso,source_index
+from student_state import next_task_change
 from classroom_library import Library
 from native_reminders import Bridge
 from change_feed import feed
@@ -151,10 +152,13 @@ class Workbench:
     def overview(self):
         fp = self._overview_fingerprint()
         cached_ov = getattr(self, '_overview_cache', None)
-        if cached_ov is not None and cached_ov[0] == fp and (time.monotonic() - cached_ov[1]) < 60.0:
+        wall = time.time()
+        if (cached_ov is not None and cached_ov[0] == fp
+                and time.monotonic() - cached_ov[1] < 60
+                and cached_ov[3] <= wall < cached_ov[4]):
             # Projectors mutate nested rows; keep their output out of this cache.
             base = copy.deepcopy(cached_ov[2])
-            base['now'] = iso(time.time())
+            base['now'] = iso(wall)
             base['jobs'] = self.jobs()
             base['briefs_status'] = self.briefs.status()
             return base
@@ -225,8 +229,9 @@ class Workbench:
                 'source_health':index.get('source_health',[]),'trust_coverage':coverage(index.get('source_health',[]),completed_source_generation(self.root),stale_hours=STALE_HOURS),'native_available':Path(self.bridge.binary).is_file(),'reminders':self.store.setting('reminders_status',{}),'desktop':self.store.setting('desktop_status',{}),'desktop_native':self.store.setting('desktop_native_status',{}),
                 'background_error':self.store.setting('background_error'),'token':self.token,'version':1,
                 'runtime':{'pid':os.getpid(),'parent_pid':os.getppid(),'server_sha256':RUNNING_SHA},'briefs_status':self.briefs.status()}
+        change = result['next_task_change_at'] = next_task_change(result, wall)
         if index_status.get('status') == 'AVAILABLE' and files.status == 'READY':
-            self._overview_cache = (fp, time.monotonic(), result)
+            self._overview_cache = (fp, time.monotonic(), result, wall, min(wall + 60, change or float('inf')))
         return copy.deepcopy(result)
     def deck_file(self,key):
         index=load(self.root/'assistant_shared/STUDY_INDEX.json')
@@ -623,7 +628,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     cached = cache.get(cache_key) if fp_before and not stale_epoch else None
                     # Memory state and time-dependent projections can change
                     # without touching any of the fingerprinted source files.
-                    entry = cached[1] if cached is not None and time.monotonic() - cached[0] < 1.0 else None
+                    wall = time.time()
+                    entry = (cached[1] if cached is not None and time.monotonic() - cached[0] < 1
+                             and cached[2] <= wall < cached[3] else None)
                     if entry is not None:
                         cache.move_to_end(cache_key)
                         self.server._state_response_cache_hits = getattr(self.server, '_state_response_cache_hits', 0) + 1
@@ -646,7 +653,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with cache_lock:
                     epoch_after = getattr(self.server, '_state_epoch', 0)
                     if (fp_before and fp_before == fp_after and epoch_before == epoch_after):
-                        cache[cache_key] = (time.monotonic(), entry)
+                        expires = min(wall + 1, view_data.get('next_task_change_at') or float('inf'))
+                        cache[cache_key] = (time.monotonic(), entry, wall, expires)
                         cache.move_to_end(cache_key)
                         while len(cache) > 4:
                             cache.popitem(last=False)

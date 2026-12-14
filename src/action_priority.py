@@ -166,7 +166,7 @@ def project(task, clock, state=None):
         category = 'actionable'
         reasons.append('no_deadline' if timing == 'no_deadline' else 'future_due' if due is not None and due_usable else 'source_verification_needed')
 
-    if needs_redo and category not in ('complete', 'historical'):
+    if current and needs_redo and category not in ('complete', 'historical'):
         reasons.append('resubmission_requested')
         if category not in ('closed', 'overdue') and timing != 'scheduled':
             next_action = '查看教师反馈并准备重新提交'; next_action_kind = 'resubmit'
@@ -186,11 +186,11 @@ def project(task, clock, state=None):
         next_action = '查看线下或阅读要求，并自行记录完成进度'; next_action_kind = 'check_offline_work'
     if not manual and not current:
         reasons.append('source_not_current')
-        if status != 'archived' and not personal and not submitted:
+        if status != 'archived' and not submitted and (not personal or needs_redo):
             next_action = '先查看要求与资料；提交前在 Canvas 核对当前状态'; next_action_kind = 'verify_source'
             # A saved absence/redo/lock is a verification task, not evidence of
             # a current submission obligation. Keep its original dates below.
-            if category != 'historical':
+            if not personal and category != 'historical':
                 category = 'actionable'
     if not manual and sub.get('state') == 'unknown' and category not in ('complete', 'historical', 'closed'):
         reasons.append('submission_unknown')
@@ -249,7 +249,6 @@ def project(task, clock, state=None):
         primary_reason = ('Canvas 有评分记录；个人学习目标仍需完成' if sub.get('state') == 'graded' and not sub.get('received') else
                           'Canvas 已豁免；个人学习目标仍需完成' if sub.get('state') == 'excused' else
                           'Canvas 已有提交记录；个人学习目标仍需完成')
-    if personal_remaining:
         label = ('个人目标已过' if personal_due is not None and personal_due<clock else
                  '个人目标临近' if category=='near_deadline' else '个人学习计划')
     button = ('恢复任务' if status == 'archived' else '查看完成记录' if category == 'complete' else

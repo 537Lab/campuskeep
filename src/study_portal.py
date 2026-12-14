@@ -314,7 +314,7 @@ def _build():
   def confirmation(scope,endpoint,last_seen):return endpoint_confirmation(scope,endpoint,last_seen,endpoints,observations,source_gen)
 
   submission_rows={(r['scope'],r['kind'].removeprefix('submission_')):r for r in objs if r['kind'].startswith('submission_')}
-  assignment_groups={(r['scope'],str(r['id'])):r['body'] for r in objs if r['kind']=='assignment_groups'}
+  assignment_groups={(r['scope'],str(r['id'])):r['body'] for r in objs if r['kind']=='assignment_groups' and r['state'] not in ('missing','deleted')}
   items=[];decks=[];cut=(now()-dt.timedelta(days=7)).isoformat()
   for r in objs:
    b=r['body'];kind=r['kind']
@@ -423,10 +423,10 @@ def _build():
   downloads={(r['scope'],r['id'],r['version']):r['path'] for r in c.execute('select scope,id,version,path from downloads')}
  course_groups={}
  for (sc, gid), gbody in assignment_groups.items():
-  course_groups.setdefault(sc,[]).append({'id':gbody.get('id') or gid,'name':gbody.get('name') or '未分组','weight':gbody.get('group_weight'),'position':gbody.get('position')})
+  course_groups.setdefault(sc,[]).append({'id':gbody.get('id') or gid,'name':gbody.get('name') or '未分组','weight':gbody.get('group_weight'),'position':gbody.get('position'),'rules':gbody.get('rules')})
  for sc in course_groups:
   course_groups[sc].sort(key=lambda g:(g.get('position') if isinstance(g.get('position'),(int,float)) else 999, str(g.get('name') or '')))
- payload={'schema_version':INDEX_SCHEMA,'generated_at':now().isoformat(),'freshness_note':'generated_at is index generation, not Canvas refresh. Evaluate endpoint last_success and last_seen.','source_health':[dict(endpoint_freshness(ep),course=course(ep['scope']),scope=ep['scope'],endpoint=ep['name'],course_id=course_id(ep['scope']),source_confirmation=confirmation(ep['scope'],ep['name'],observations.get((ep['scope'],ep['name'])))) for ep in endpoints.values() ],'run':source_status(),'run_scope':'Canvas collection status; cloud transport status is in CLOUD_RESULT.json','scope':'Canvas cache only; mail not included. Importance tags are candidates, not comprehensive judgments.','own_groups':[{'scope':r['scope'],'kind':r['kind'],'id':r['id'],'body':r['body'],'state':r['state'],'last_seen':r['last_seen']} for r in objs if (r['scope']=='account' and r['kind']=='groups') or (r['scope'].startswith('group_') and r['kind'] in ('group','members'))],'courses':[{**metadata('course_'+cid),'course':b.get('course_code',cid),'entry_file':'courses/course_'+cid+'.md','weighted_groups':bool(b.get('apply_assignment_group_weights')),'assignment_groups':course_groups.get('course_'+cid,[])} for cid,b in courses.items()],'items':items,'changes_7d':changes,'decks':decks}
+ payload={'schema_version':INDEX_SCHEMA,'generated_at':now().isoformat(),'freshness_note':'generated_at is index generation, not Canvas refresh. Evaluate endpoint last_success and last_seen.','source_health':[dict(endpoint_freshness(ep),course=course(ep['scope']),scope=ep['scope'],endpoint=ep['name'],course_id=course_id(ep['scope']),source_confirmation=confirmation(ep['scope'],ep['name'],observations.get((ep['scope'],ep['name'])))) for ep in endpoints.values() ],'run':source_status(),'run_scope':'Canvas collection status; cloud transport status is in CLOUD_RESULT.json','scope':'Canvas cache only; mail not included. Importance tags are candidates, not comprehensive judgments.','own_groups':[{'scope':r['scope'],'kind':r['kind'],'id':r['id'],'body':r['body'],'state':r['state'],'last_seen':r['last_seen']} for r in objs if (r['scope']=='account' and r['kind']=='groups') or (r['scope'].startswith('group_') and r['kind'] in ('group','members'))],'courses':[{**metadata('course_'+cid),'course':b.get('course_code',cid),'entry_file':'courses/course_'+cid+'.md','weighted_groups':b.get('apply_assignment_group_weights'),'assignment_groups':course_groups.get('course_'+cid,[])} for cid,b in courses.items()],'items':items,'changes_7d':changes,'decks':decks}
  payload['source_generation']={k:source_gen.get(k) for k in ('id','status','at','verified')}
  payload['freshness_note']='generated_at is index generation, not Canvas refresh. Each item is source-confirmed only when its last_seen matches a successful endpoint observation in the latest completed SOURCE_GENERATION.json; older data remains available but is marked for review.'
  for item in items:

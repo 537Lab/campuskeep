@@ -104,10 +104,20 @@ def _bounded_rows(cursor,fields):
         rows.append(dict(zip(fields,values)))
     return rows
 
-def snapshot(root):
+def snapshot(root, file_identity=None):
+    object_sql = "SELECT scope,kind,id,CASE WHEN length(CAST(body AS BLOB))<=2097152 THEN body ELSE NULL END,last_seen,state,hash FROM objects WHERE "
+    download_sql = 'SELECT scope,id,version,path,hash FROM downloads'
+    if file_identity is None:
+        object_sql += "kind IN ('known_courses','files','folders','assignments','announcements') OR kind='module_file_'||id OR kind='referenced_file_'||id"
+        args = ()
+    else:
+        # Keep all competing sources and versions, even when verifying one file.
+        object_sql += "scope=? AND id=? AND kind IN ('files','module_file_'||id,'referenced_file_'||id)"
+        download_sql += ' WHERE scope=? AND id=?'
+        args = file_identity
     with history_snapshot(root) as c:
-        objects=_bounded_rows(c.execute("SELECT scope,kind,id,CASE WHEN length(CAST(body AS BLOB))<=2097152 THEN body ELSE NULL END,last_seen,state,hash FROM objects WHERE kind IN ('known_courses','files','folders','assignments','announcements') OR kind='module_file_'||id OR kind='referenced_file_'||id"), ('scope','kind','id','body','last_seen','state','hash'))
-        downloads=_bounded_rows(c.execute('SELECT scope,id,version,path,hash FROM downloads'), ('scope','id','version','path','hash'))
+        objects=_bounded_rows(c.execute(object_sql,args), ('scope','kind','id','body','last_seen','state','hash'))
+        downloads=_bounded_rows(c.execute(download_sql,args), ('scope','id','version','path','hash'))
     for row in objects:
         if any(not isinstance(row[k],str) for k in ('scope','kind','id','body','hash','state')) or row['last_seen'] is not None and not isinstance(row['last_seen'],str):raise ValueError('local_files_invalid')
         if not HEX.fullmatch(row['hash']) or hashlib.sha256(row['body'].encode()).hexdigest()!=row['hash']:raise ValueError('local_files_invalid')
@@ -181,7 +191,7 @@ def exact_course_scope(key,item):
     if 'course_id' in item and str(item['course_id'])!=scope[7:]:return None
     return scope
 
-def checked_path(root,row,verified_dirs=None):
+def checked_path(root,row,verified_dirs=None,expected_size=None):
     root=Path(root).absolute();path=Path(row['path'])
     if not path.is_absolute() or '..' in path.parts:raise ValueError('local_file_unsafe')
     if verified_dirs is None:
@@ -206,6 +216,7 @@ def checked_path(root,row,verified_dirs=None):
     try:info=path.lstat()
     except FileNotFoundError:raise ValueError('local_file_missing') from None
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:raise ValueError('local_file_unsafe')
+    if type(expected_size) is int and info.st_size!=expected_size:raise ValueError('local_file_changed')
     return path
 
 def anchored_stream(path):
@@ -237,20 +248,20 @@ class VerifiedFile:
 
 
 class Catalog:
-    def __init__(self,root,origin):
+    def __init__(self,root,origin,*,file_identity=None):
         self.root=Path(root);self.origin=origin;self.entries=[];self.folders=[];self.sources={};self.bindings={};self.fingerprints={};self.source_bindings={};self.status='READY';self.note='已有同步副本；不会自动下载，打开时核验内容。 / Existing synced copies; no automatic downloads. Content checked on action.'
-        try:self._load()
+        try:self._load(file_identity)
         except (OSError,ValueError,sqlite3.Error,TypeError,KeyError,OverflowError):
             self.status='UNAVAILABLE';self.note='本地文件目录不可安全读取；不表示没有文件。 / Local file catalog unavailable, not empty.';self.entries=[];self.folders=[];self.sources={};self.bindings={}
-    def _load(self):
-        objects,downloads=snapshot(self.root);files={};courses={}
+    def _load(self,file_identity):
+        objects,downloads=snapshot(self.root,file_identity);files={};courses={}
         folders,unknown_scopes=folder_graph(objects)
-        self.folders=list(folders.values());unknown_folders=set()
+        self.folders=list(folders.values());unknown_folders={}
         def unknown_folder(scope):
-            key=folder_key(scope,'unknown')
             if scope not in unknown_folders:
-                self.folders.append({'key':key,'scope':scope,'parent_key':None,'name':'文件夹归属未确认 / Unknown folder','status':'UNKNOWN'});unknown_folders.add(scope)
-            return key
+                key=unknown_folders[scope]=folder_key(scope,'unknown')
+                self.folders.append({'key':key,'scope':scope,'parent_key':None,'name':'文件夹归属未确认 / Unknown folder','status':'UNKNOWN'})
+            return unknown_folders[scope]
         for scope in sorted(unknown_scopes):unknown_folder(scope)
         for r in objects:
             b=r['body'];scope=r['scope'];fid=str(r['id'])
@@ -264,18 +275,19 @@ class Catalog:
         verified_dirs=set()
         for (scope,fid),rows in sorted(files.items()):
             newest=max(stamp(r['last_seen']) for r in rows);current=[r for r in rows if stamp(r['last_seen'])==newest]
-            revisions={version(r['body']) for r in current};r=current[0];b=r['body'];revision=version(b);key=opaque(scope,fid,revision)
+            consistent=len({x['hash'] for x in current})==1
+            r=current[0];b=r['body'];revision=version(b);key=opaque(scope,fid,revision)
             matching=downloads_by_identity.get((scope,fid,revision),[])
-            state='AMBIGUOUS' if len(revisions)!=1 or len({r['hash'] for r in current})!=1 or len(matching)>1 else 'VERSION_NOT_DOWNLOADED'
-            binding=None
+            state='AMBIGUOUS' if not consistent or len(matching)>1 else 'VERSION_NOT_DOWNLOADED'
             if state!='AMBIGUOUS' and matching:
                 binding=matching[0]
-                if not isinstance(binding.get('hash'),str) or not HEX.fullmatch(binding['hash']):state='AMBIGUOUS'
-                else:
-                    try:checked_path(self.root,binding,verified_dirs);state='AVAILABLE'
-                    except ValueError as e:state='MISSING_LOCAL' if str(e)=='local_file_missing' else 'UNSAFE_PATH'
+                try:
+                    checked_path(self.root,binding,verified_dirs,b.get('size'))
+                    state='AVAILABLE'
+                except ValueError as e:
+                    state='MISSING_LOCAL' if str(e) in ('local_file_missing','local_file_changed') else 'UNSAFE_PATH'
             entry={'key':key,'scope':scope,'file_id':fid,'version':revision,'course':courses.get(scope[7:],scope) if scope.startswith('course_') else scope,'name':str(b.get('display_name') or b.get('filename') or 'File '+fid),'filename':str(b.get('filename') or ''),'size':b.get('size'),'state':r['state'],'retained':any(x['state'] in ('missing','deleted') for x in current),'last_seen':r['last_seen'],'status':state,'note':NOTES[state],'source':self.origin+'/'+('courses/'+scope[7:] if scope.startswith('course_') else 'groups/'+scope[6:])+'/files/'+fid}
-            folder=folders.get((scope,str(b.get('folder_id')))) if newest!=float('-inf') and len({x['hash'] for x in current})==1 else None
+            folder=folders.get((scope,str(b.get('folder_id')))) if newest!=float('-inf') and consistent else None
             entry.update(folder_key=folder['key'] if folder else unknown_folder(scope),folder_status='VERIFIED' if folder else 'UNKNOWN',source_updated_at=b.get('updated_at'),source_modified_at=b.get('modified_at'))
             self.entries.append(entry)
             if state=='AVAILABLE':
@@ -285,7 +297,7 @@ class Catalog:
         self.entries_by_identity=by_id
         for r in objects:
             scope=r['scope'];kind=r['kind'];sid=str(r['id']);b=r['body']
-            if not isinstance(scope,str) or not re.fullmatch(r'course_[1-9][0-9]{0,19}',scope) or kind not in ('assignments','announcements') or str(b.get('id'))!=sid or not ID.fullmatch(sid):continue
+            if kind not in ('assignments','announcements') or not re.fullmatch(r'course_[1-9][0-9]{0,19}',scope) or str(b.get('id'))!=sid or not ID.fullmatch(sid):continue
             key=scope+'/'+kind+'/'+sid;refs=exact_references(b,scope[7:],self.origin)
             labels=reference_labels(b,scope[7:],self.origin);rows=[]
             for fid in sorted(refs):
@@ -348,7 +360,7 @@ class Catalog:
             signature=lambda info:tuple(getattr(info,k) for k in fields)
             if signature(opened)!=signature(after) or digest.hexdigest()!=binding['hash']:raise ValueError('local_file_changed')
             if verify_fresh:
-                fresh=Catalog(self.root,self.origin)
+                fresh=Catalog(self.root,self.origin,file_identity=(entry['scope'],entry['file_id']))
                 if fresh.status!='READY' or fresh.bindings.get(key)!=binding or fresh.fingerprints.get(key)!=self.fingerprints.get(key):raise ValueError('local_file_binding_changed')
             checked_path(self.root,binding)
             with anchored_stream(path) as current:

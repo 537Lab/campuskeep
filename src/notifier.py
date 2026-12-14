@@ -5,9 +5,11 @@
 - 通过 (task_key, personal_due) 去重记录，绝不重复轰炸；
 - 支持单条任务生成含 VALARM 提醒的 .ics 并交由系统日历（macOS Apple 日历 / Windows 日历）直接打开导入。
 """
+from collections import deque
 from contextlib import nullcontext
 import datetime as dt
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -115,6 +117,16 @@ def build_single_task_ics(task):
     return _ics_bytes(lines)
 
 
+def _due_marker(key, state, now):
+    if not isinstance(state, dict) or state.get("status") in ("done", "archived"):
+        return None
+    due = state.get("personal_due", state.get("due_epoch") if key.startswith("manual/") else None)
+    # 休眠后最多补发七天内的提醒，不提前消耗尚未到时的目标。
+    if isinstance(due, (int, float)) and due > 0 and now - 7 * 86400 <= due <= now:
+        return f"{key}:{int(due)}"
+    return None
+
+
 class ReminderNotifier:
     """轻量后台提醒调度器：每 30 秒检查到达个人提醒时间的任务并推送原生通知。"""
 
@@ -122,24 +134,36 @@ class ReminderNotifier:
         self.wb = wb
         self.launch_guard = launch_guard
         self._lock = threading.Lock()
-        self._recent = []
+        # 与 syncNativeReminders 的计划上限和 90 秒补发信号窗口一致。
+        self._recent = deque(maxlen=300)
+        self._unrecorded = {}
+        self._disable_count = 0
         self._started = False
 
     def enabled(self):
-        try:
-            val = self.wb.store.setting(NOTIFY_PREF_KEY, True)
-            return val is not False
-        except Exception:
-            return True
+        return self.wb.store.setting(NOTIFY_PREF_KEY, True) is True
 
     def set_enabled(self, flag):
         with self.wb.lock:
             self.wb.store.set_setting(NOTIFY_PREF_KEY, bool(flag))
+            if not flag:
+                with self._lock:
+                    self._disable_count += 1
+                    self._recent.clear()
         return {"ok": True, "enabled": bool(flag)}
 
     def recent_events(self):
+        now = time.time()
         with self._lock:
-            return list(self._recent[-10:])
+            while self._recent and now - self._recent[0]["at"] >= 90:
+                self._recent.popleft()
+            recent = list(self._recent)
+        if not recent:
+            return []
+        # 宿主轮询前，用户可能已完成、清空或改期。
+        states = self.wb.store.task_states([event["key"] for event in recent])
+        return [event for event in recent
+                if event["id"] == _due_marker(event["key"], states.get(event["key"]), now)]
 
     def start(self):
         if self._started:
@@ -152,66 +176,66 @@ class ReminderNotifier:
         while True:
             try:
                 self.check_once()
-            except Exception:
-                pass
+            except (sqlite3.Error, ValueError, OSError) as error:
+                print("Reminder check failed:", type(error).__name__, file=sys.stderr)
             time.sleep(30)
 
     def check_once(self):
-        if not self.enabled():
-            return 0
+        with self._lock:
+            disable_count = self._disable_count
         now_ts = time.time()
         fired = 0
         try:
+            if not self.enabled():
+                return 0
             states = self.wb.store.task_states()
             notified = self.wb.store.setting(NOTIFIED_KEY, {})
             if not isinstance(notified, dict):
-                notified = {}
-        except Exception:
+                return 0
+        except (sqlite3.Error, ValueError):
             return 0
-        if not states:
-            return 0
-        # 读取任务标题映射（直接轻量读取，不触发全盘 Catalog）
-        title_map = {}
-        try:
-            for t in self.wb.store.tasks():
-                title_map[t.get("key")] = (t.get("course") or "", t.get("title") or "")
-        except Exception:
-            pass
-        changed = False
-        for key, st in states.items():
-            if not isinstance(st, dict):
-                continue
-            if st.get("status") in ("done", "archived"):
-                continue
-            due = st.get("personal_due", st.get("due_epoch") if key.startswith("manual/") else None)
-            if not isinstance(due, (int, float)) or due <= 0:
-                continue
-            # 到达提醒时间且在过去 7 天补发窗口内（防周末合盖休眠超 24 小时后漏掉未完成任务提醒）
-            if not (now_ts - 7 * 86400 <= due <= now_ts + 30):
-                continue
-            marker = f"{key}:{int(due)}"
-            if notified.get(marker):
+        pending = {key: marker for key, state in states.items()
+                   if (marker := _due_marker(key, state, now_ts))
+                   and marker not in notified and marker not in self._unrecorded}
+        # 有到期任务时才读取标题。
+        if pending:
+            title_map = {t["key"]: (t.get("course") or "", t.get("title") or "")
+                         for t in self.wb.store.tasks() if t["key"] in pending}
+        for key, marker in pending.items():
+            # 读取标题或投递上一条通知期间，用户可能已完成或改期。
+            try:
+                latest = self.wb.store.task_states() if len(pending) == 1 else self.wb.store.task_states((key,))
+                st = latest.get(key)
+            except (sqlite3.Error, ValueError):
+                break  # 保留已经送达的去重记录，剩余任务下一轮重试。
+            if _due_marker(key, st, time.time()) != marker:
                 continue
             course, title = title_map.get(key, ("", st.get("title") or "学习任务"))
             label = f"{course} · {title}".strip(" ·")
             note = str(st.get("note") or "").strip()
             body = f"提醒时间已到：{label}" + (f"（{note[:40]}）" if note else "")
+            with self._lock:
+                if self._disable_count != disable_count:
+                    break
             accepted = send_os_notification("CampusKeep 提醒", body, launch_guard=self.launch_guard)
             if not accepted:
                 continue
-            notified[marker] = int(now_ts)
-            changed = True
+            self._unrecorded[marker] = int(now_ts)
             fired += 1
             with self._lock:
-                self._recent.append({"id": marker, "key": key, "title": label, "body": body, "at": int(now_ts)})
-                self._recent = self._recent[-20:]
-        if changed:
+                if self._disable_count != disable_count:
+                    break
+                self._recent.append({"id": marker, "key": key, "title": label, "body": body, "at": int(time.time())})
+        if self._unrecorded:
+            # 数据库写入失败时，下一轮只重试登记，不能再次投递。
+            notified.update(self._unrecorded)
             # 按 8 天补发窗口自然淘汰过期记录，不硬裁 200 条导致 7 天内未完成提醒反复触发
             cutoff = int(now_ts) - 8 * 86400
             trimmed = {k: v for k, v in notified.items() if isinstance(v, (int, float)) and v >= cutoff}
             try:
                 with self.wb.lock:
                     self.wb.store.set_setting(NOTIFIED_KEY, trimmed)
-            except Exception:
-                pass
+            except sqlite3.Error:
+                return fired
+            self._unrecorded.clear()
         return fired

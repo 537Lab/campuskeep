@@ -6,9 +6,10 @@ snapshots never acquire a new request contract merely by upgrading the App.
 import datetime as dt
 import hashlib
 import json
+import math
 import sqlite3
 import time
-from action_priority import project as project_action
+from action_priority import HISTORY_SECONDS, NEAR_SECONDS, project as project_action
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -28,6 +29,53 @@ def epoch(value):
 
 def iso(value):
     return dt.datetime.fromtimestamp(value, dt.timezone.utc).isoformat() if value is not None else None
+
+
+FRESH_SECONDS = 6 * 3600
+
+
+def next_task_change(view, start):
+    """First wall-clock boundary after start, shared by both state caches."""
+    end = math.inf
+
+    def boundary(at):
+        nonlocal end
+        if start < at < end:
+            end = at
+
+    def observation(value):
+        seen = epoch(value)
+        if seen is not None:
+            boundary(seen - 300)
+            boundary(math.nextafter(seen + FRESH_SECONDS, math.inf))
+
+    for task in view.get('tasks', []):
+        for key in ('due_epoch', 'personal_due', 'source_due'):
+            due = task.get(key)
+            if due is not None:
+                boundary(due - NEAR_SECONDS)
+                boundary(due - 2 * 86400)  # Store.tasks soon bucket
+                boundary(due)
+                boundary(math.nextafter(due, math.inf))
+                boundary(math.nextafter(due + HISTORY_SECONDS, math.inf))
+        for key in ('snooze_until', 'source_unlock_at', 'source_lock_at'):
+            at = task.get(key)
+            if at is not None:
+                boundary(at)
+                if key == 'source_lock_at':
+                    boundary(math.nextafter(at + HISTORY_SECONDS, math.inf))
+        observation(task.get('observed_at'))
+        for key in ('canvas_status', 'identity_freshness', 'enrollment_freshness'):
+            if key in task:
+                observation(task[key].get('observed_at'))
+        for key in ('source_confirmation', 'submission_confirmation'):
+            if key in task:
+                for field in ('observation_at', 'item_last_seen', 'checked', 'last_success'):
+                    observation(task[key].get(field))
+    for row in view.get('source_health', []):
+        observation(row.get('checked'))
+        observation(row.get('last_success'))
+    return end if math.isfinite(end) else None
 
 
 def enabled(root):
@@ -134,6 +182,16 @@ def observations(root, origin):
     return records
 
 
+def assignment_current_until(raw, proof, clock):
+    seen = epoch(proof.get('observed_at'))
+    if (proof.get('verified') and not proof.get('refresh_incomplete')
+            and proof.get('state') not in ('missing', 'deleted')
+            and raw.get('published') is not False and raw.get('hidden') is not True
+            and raw.get('hidden_for_user') is not True
+            and seen is not None and seen - 300 <= clock <= seen + FRESH_SECONDS):
+        return seen + FRESH_SECONDS
+
+
 def submission(raw, proof, clock=None):
     clock=time.time() if clock is None else clock
     types=raw.get('submission_types') or []
@@ -142,11 +200,11 @@ def submission(raw, proof, clock=None):
     sub=raw.get('submission')
     result={'state':'unknown','label':'状态不可用','reason':None,'received':None,'resolved':False,
             'missing':None,'late':None,'graded':False,'needs_resubmission':False,
-            'observed_at':proof.get('observed_at'),'current':False,'raw':sub if isinstance(sub,dict) else None,
+            'observed_at':proof.get('observed_at'),'current':False,'raw':None,
             'submission_types':types,'group_assignment':bool(raw.get('group_category_id'))}
-    seen=epoch(proof.get('observed_at'))
-    result['current']=bool(proof.get('verified') and not proof.get('refresh_incomplete') and proof.get('state') not in ('missing','deleted')
-                           and seen is not None and -300<=clock-seen<=21600)
+    until = assignment_current_until(raw, proof, clock)
+    if until is not None:
+        result.update(current=True, current_until=until)
     if not proof.get('verified'):
         result['reason']='尚无本账户提交记录，请同步课程'
         return result
@@ -160,7 +218,7 @@ def submission(raw, proof, clock=None):
         result.update(state='unknown',label='状态不可用',reason='提交记录与当前账户或作业不匹配',resolved=False)
         return result
     workflow=sub.get('workflow_state')
-    result.update(workflow_state=workflow,submitted_at=sub.get('submitted_at'),graded_at=sub.get('graded_at'),
+    result.update(raw=sub,workflow_state=workflow,submitted_at=sub.get('submitted_at'),graded_at=sub.get('graded_at'),
                   attempt=sub.get('attempt'),submission_type=sub.get('submission_type'),
                   missing=sub.get('missing') if type(sub.get('missing')) is bool else None,
                   late=sub.get('late') if type(sub.get('late')) is bool else None,

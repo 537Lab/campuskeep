@@ -136,7 +136,7 @@ def build(root, current=None, *, now, cutoff=None):
             elif state.get('native_missing') or state.get('native_id') and not n:
                 action = 'leave'; reasons.append('native_removed_no_recreate')
             else:
-                wanted = desired(row, state, n, cutoff)
+                wanted = desired(row, state, n, now)
                 # Content is immutable for an existing row; title/notes drift must
                 # never turn a user label/note edit into an automated rewrite.
                 matches = n and n['completed'] == wanted['completed'] and same_due(n.get('due_epoch'), wanted['due_epoch']) and sorted(n['alarms']) == wanted['alarm_epochs']

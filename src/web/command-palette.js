@@ -100,9 +100,11 @@
     const hits = [];
 
     // 1. 课程
+    const labels = new Map();
     for (const c of state.courses || []) {
       const sc = c.scope || '';
       const title = courseLabel(c);
+      labels.set(sc, title);
       const hay = `${title} ${c.course_code || ''} ${c.code || ''}`.toLowerCase();
       if (match(hay)) {
         hits.push({
@@ -125,7 +127,7 @@
       seenFiles.add(f.key);
       const name = f.name || f.filename || '课件';
       const code = cleanCode(f.course || '');
-      const hay = `${name} ${code} ${f.folder_path || ''}`.toLowerCase();
+      const hay = `${name} ${f.filename || ''} ${code} ${labels.get(f.scope) || ''} ${f.folder_path || ''}`.toLowerCase();
       if (!match(hay)) continue;
       const avail = f.status === 'AVAILABLE';
       const isDoc = /\.(pdf|pptx?|docx?|md|txt|ipynb)$/i.test(name);

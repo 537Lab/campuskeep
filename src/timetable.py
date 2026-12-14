@@ -8,6 +8,7 @@
 import datetime as dt
 import re
 import uuid
+from itertools import groupby
 
 MAX_ENTRIES = 150
 TIMETABLE_KEY = "rc610_timetable"
@@ -80,15 +81,7 @@ def _unfold_ics_lines(ics_text):
 
 
 def _unescape_ics(text):
-    return (
-        str(text or "")
-        .replace("\\n", " ")
-        .replace("\\N", " ")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
-        .strip()
-    )
+    return re.sub(r"\\([nN,;\\])", lambda m: " " if m[1] in "nN" else m[1], text or "").strip()
 
 
 def _parse_ics_dt(raw_val, tzid=None):
@@ -110,7 +103,7 @@ def _parse_ics_dt(raw_val, tzid=None):
         source_tz = dt.timezone.utc
     try:
         parsed = dt.datetime.strptime(val[:15], "%Y%m%dT%H%M%S")
-        return parsed.replace(tzinfo=source_tz).astimezone()
+        return parsed.replace(tzinfo=source_tz)
     except (ValueError, OverflowError):
         return None
 
@@ -120,6 +113,7 @@ def _match_course_scope(text, courses):
         return ""
     hay = str(text or "").upper()
     compact_hay = re.sub(r"\s+", "", hay)
+    codes = {re.sub(r"\s+", "", code) for code in COURSE_CODE_RE.findall(hay)}
     for c in courses:
         sc = str(c.get("scope") or "")
         if not sc.startswith("course_"):
@@ -128,108 +122,209 @@ def _match_course_scope(text, courses):
         # 去除前缀学期号如 202609CS5187 -> CS5187
         m = COURSE_CODE_RE.search(raw_code)
         code = re.sub(r"\s+", "", m.group(1)) if m else re.sub(r"\s+", "", raw_code)
-        if code and len(code) >= 4 and code in compact_hay:
+        if len(code) >= 4 and code in (codes if m else compact_hay):
             return sc
     return ""
 
 
-def parse_ics_timetable(ics_text, courses=None):
+def _event_times(ev):
+    source = _parse_ics_dt(ev.get("DTSTART"), ev.get("DTSTART_TZID"))
+    if source is None:
+        return None
+    end = _parse_ics_dt(ev["DTEND"], ev.get("DTEND_TZID")) if "DTEND" in ev else None
+    try:
+        start = source.astimezone()
+        if "DTEND" in ev:
+            if end is None:
+                return None
+            end = end.astimezone()
+        else:
+            duration = re.fullmatch(r"\+?PT(?:(\d{1,5})H)?(?:(\d{1,5})M)?(?:(\d{1,5})S)?",
+                                    ev.get("DURATION", "PT50M").upper())
+            if not duration:
+                return None
+            h, m, s = map(int, duration.groups("0"))
+            end = (start.astimezone(dt.timezone.utc) + dt.timedelta(hours=h, minutes=m, seconds=s)).astimezone()
+    except (OverflowError, ValueError):
+        return None
+    if end.date() != start.date() or end <= start or (end.hour, end.minute) <= (start.hour, start.minute):
+        return None
+    return source, start, end
+
+
+def _rule_date(value, tzid, source, *, until=False):
+    if re.fullmatch(r"\d{8}", value):
+        return dt.datetime.strptime(value, "%Y%m%d").date()
+    instant = _parse_ics_dt(value, tzid)
+    if instant is None:
+        raise ValueError("timetable_ics_invalid")
+    if instant.tzinfo:
+        instant = instant.astimezone(source.tzinfo)
+    if until:
+        return instant.date() - dt.timedelta(days=instant.time() < source.time())
+    return instant.date() if instant.time() == source.time() else None
+
+
+def _local_spans(source, start, end, first, period, repeats):
+    # 有限学期逐次换算，夏令时导致本地星期或钟点改变时才拆分记录。
+    if source.tzinfo is None or repeats is None or repeats >= MAX_ENTRIES:
+        last = first + dt.timedelta(days=period * repeats) if repeats is not None else None
+        yield first, last, start.date() - source.date(), start.time(), end.time()
+        return
+
+    def local_slot(day):
+        local = dt.datetime.combine(day, source.timetz()).astimezone()
+        finish = (local.astimezone(dt.timezone.utc) + (end - start)).astimezone()
+        if local.date() != finish.date() or local.time() >= finish.time():
+            raise ValueError("timetable_ics_invalid")
+        return local.date() - day, local.time(), finish.time()
+
+    days = (first + dt.timedelta(days=period * n) for n in range(repeats + 1))
+    for slot, group in groupby(days, local_slot):
+        span = list(group)
+        yield span[0], span[-1], *slot
+
+
+def _ranges(ev, source, start, end):
+    """按原时区计算周次，COUNT 在扣除停课前跨星期计数。"""
+    skipped = {_rule_date(v, tz, source) for v, tz in ev.get("EXDATE", [])}
+    skipped.discard(None)
+    if "RRULE" not in ev:
+        if source.date() not in skipped:
+            yield start.date(), start.date(), start.time(), end.time(), {}
+        return
+
+    parts = ev["RRULE"].upper().split(";")
+    rule = dict(part.split("=", 1) for part in parts)
+    if (len(rule) != len(parts) or rule.pop("FREQ", "") != "WEEKLY"
+            or rule.keys() - {"COUNT", "UNTIL", "INTERVAL", "WKST", "BYDAY"}
+            or {"COUNT", "UNTIL"} <= rule.keys()):
+        raise ValueError("timetable_ics_invalid")
+    for key in ("COUNT", "INTERVAL"):
+        if key in rule and not re.fullmatch(r"0*[1-9][0-9]{0,9}", rule[key]):
+            raise ValueError("timetable_ics_invalid")
+    interval = int(rule.get("INTERVAL", 1))
+    period = 7 * interval
+    days = {BYDAY_MAP[d] for d in rule["BYDAY"].split(",")} if "BYDAY" in rule else {source.isoweekday()}
+    week = BYDAY_MAP[rule.get("WKST", "MO")]
+    position = (source.isoweekday() - week) % 7
+    offsets = sorted(((day - week) % 7 - position) % period for day in days)
+    for index, offset in enumerate(offsets):
+        first = source.date() + dt.timedelta(days=offset)
+        repeats = None
+        if "COUNT" in rule:
+            repeats = (int(rule["COUNT"]) - index - 1) // len(days)
+        elif "UNTIL" in rule:
+            repeats = (_rule_date(rule["UNTIL"], None, source, until=True) - first).days // period
+        if repeats is not None and repeats < 0:
+            continue
+        for begin, last, shift, a, b in _local_spans(source, start, end, first, period, repeats):
+            dates = {"interval_weeks": interval}
+            skips = sorted((day + shift).isoformat() for day in skipped
+                           if day >= begin and (not last or day <= last) and (day - begin).days % period == 0)
+            if last and len(skips) == (last - begin).days // period + 1:
+                continue
+            if skips:
+                dates["excluded_dates"] = skips
+            yield begin + shift, last + shift if last else None, a, b, dates
+
+
+def _slot(row):
+    return (int(row.get("weekday", 0)), row.get("start_time"), row.get("end_time"),
+            str(row.get("title", "")).lower())
+
+
+def _dated_slot(row):
+    return (_slot(row), row["start_date"], row.get("end_date"), row.get("interval_weeks"),
+            tuple(row.get("excluded_dates", ())), row["location"], row["course_scope"])
+
+
+def parse_ics_timetable(ics_text, courses=None, *, replace_ics=False):
     """从教务/日历 .ics 文本提取每周课程节次，自动关联课程并去重。"""
     if not isinstance(ics_text, str) or len(ics_text.encode("utf-8", errors="ignore")) > 2 * 1024 * 1024:
         raise ValueError("timetable_ics_invalid")
     if "BEGIN:VEVENT" not in ics_text.upper():
         raise ValueError("timetable_ics_empty")
 
-    lines = _unfold_ics_lines(ics_text)
     events = []
     cur = None
-    nested_depth = 0
-    for line in lines:
+    stack = []
+    for line in _unfold_ics_lines(ics_text.removeprefix("\ufeff")):
         up = line.upper()
         if up.startswith("BEGIN:"):
-            if up == "BEGIN:VEVENT" and cur is None:
+            stack.append(up[6:])
+            if up == "BEGIN:VEVENT":
+                if cur is not None:
+                    raise ValueError("timetable_ics_invalid")
                 cur = {}
-                nested_depth = 0
-            elif cur is not None:
-                nested_depth += 1
             continue
         if up.startswith("END:"):
-            if cur is not None:
-                if nested_depth:
-                    nested_depth -= 1
-                elif up == "END:VEVENT":
-                    events.append(cur)
-                    cur = None
+            if not stack or stack.pop() != up[4:]:
+                raise ValueError("timetable_ics_invalid")
+            if up == "END:VEVENT":
+                events.append(cur)
+                cur = None
             continue
-        if cur is None or nested_depth or ":" not in line:
+        if cur is None or stack[-1] != "VEVENT" or ":" not in line:
             continue
         left, val = line.split(":", 1)
-        parts = left.split(";")
-        prop = parts[0].strip().upper()
-        if prop in ("SUMMARY", "LOCATION", "DESCRIPTION", "DTSTART", "DTEND", "RRULE"):
+        prop, *params = left.split(";")
+        prop = prop.strip().upper()
+        if prop in ("RDATE", "EXRULE") or (prop == "RRULE" and prop in cur):
+            raise ValueError("timetable_ics_invalid")
+        if prop in ("DTSTART", "DTEND", "EXDATE", "RECURRENCE-ID"):
+            tzid = next((p[5:].strip('"') for p in params if p.upper().startswith("TZID=")), None)
+            if prop == "EXDATE":
+                cur.setdefault(prop, []).extend((v.strip(), tzid) for v in val.split(","))
+                continue
+            cur[prop + "_TZID"] = tzid
+        if prop in ("SUMMARY", "LOCATION", "DESCRIPTION", "DTSTART", "DTEND", "RRULE",
+                    "DURATION", "STATUS", "UID", "RECURRENCE-ID"):
             cur[prop] = val.strip()
-            if prop in ("DTSTART", "DTEND"):
-                cur[prop + "_TZID"] = None
-                for param in parts[1:]:
-                    key, sep, value = param.partition("=")
-                    if sep and key.upper() == "TZID":
-                        cur[prop + "_TZID"] = value.strip('"')
+    if stack:
+        raise ValueError("timetable_ics_invalid")
+
+    masters = {e["UID"]: e for e in events if e.get("UID") and "RECURRENCE-ID" not in e}
+    for ev in events:
+        master = masters.get(ev.get("UID"))
+        if "RECURRENCE-ID" in ev and master:
+            master.setdefault("EXDATE", []).append((ev["RECURRENCE-ID"], ev["RECURRENCE-ID_TZID"]))
+            for field in ("SUMMARY", "DESCRIPTION", "LOCATION"):
+                ev.setdefault(field, master.get(field, ""))
+            if "DTEND" not in ev and "DURATION" not in ev and (times := _event_times(master)):
+                ev["DURATION"] = f"PT{int((times[2] - times[1]).total_seconds())}S"
 
     dedup = {}
     for ev in events:
-        start_dt = _parse_ics_dt(ev.get("DTSTART"), ev.get("DTSTART_TZID"))
-        if not start_dt:
-            continue
-        if "DTEND" in ev:
-            end_dt = _parse_ics_dt(ev["DTEND"], ev.get("DTEND_TZID"))
-            if not end_dt or end_dt <= start_dt:
-                continue
-        else:
-            try:
-                end_dt = start_dt + dt.timedelta(minutes=50)
-            except OverflowError:
-                continue
-        if end_dt.date() != start_dt.date():
-            continue
-        start_str = start_dt.strftime("%H:%M")
-        end_str = end_dt.strftime("%H:%M")
-        if end_str <= start_str:
+        if ev.get("STATUS", "").upper() == "CANCELLED":
             continue
         title = _clean_text(_unescape_ics(ev.get("SUMMARY")), 120)
-        if not title:
+        times = _event_times(ev)
+        if not title or not times:
+            if "RECURRENCE-ID" in ev or (replace_ics and not re.fullmatch(r"\d{8}", ev.get("DTSTART", ""))):
+                raise ValueError("timetable_ics_invalid")
             continue
-        location = _clean_text(_unescape_ics(ev.get("LOCATION")), 120)
         desc = _clean_text(_unescape_ics(ev.get("DESCRIPTION")), 200)
         course_scope = _match_course_scope(title + " " + desc, courses)
-
-        weekdays = []
-        rrule = str(ev.get("RRULE") or "").upper()
-        m_byday = re.search(r"BYDAY=([A-Z,]+)", rrule)
-        if m_byday:
-            raw_start = ev["DTSTART"]
-            source_date = dt.date(int(raw_start[:4]), int(raw_start[4:6]), int(raw_start[6:8]))
-            day_shift = (start_dt.date() - source_date).days
-            for tok in m_byday.group(1).split(","):
-                code = tok[-2:]
-                if code in BYDAY_MAP:
-                    weekdays.append((BYDAY_MAP[code] - 1 + day_shift) % 7 + 1)
-        if not weekdays:
-            weekdays = [start_dt.isoweekday()]
-
-        for wd in weekdays:
-            dedup_key = (wd, start_str, end_str, title.lower())
-            if dedup_key in dedup:
-                continue
-            dedup[dedup_key] = normalize_entry({
+        try:
+            ranges = list(_ranges(ev, *times))
+        except (KeyError, ValueError, OverflowError):
+            raise ValueError("timetable_ics_invalid") from None
+        for first, last, start, end, dates in ranges:
+            row = normalize_entry({
                 "title": title,
                 "course_scope": course_scope,
-                "weekday": wd,
-                "start_time": start_str,
-                "end_time": end_str,
-                "location": location,
-                "note": desc if desc and desc != title else "",
+                "weekday": first.isoweekday(),
+                "start_time": start.strftime("%H:%M"),
+                "end_time": end.strftime("%H:%M"),
+                "location": _unescape_ics(ev.get("LOCATION")),
+                "note": desc if desc != title else "",
                 "source": "ics",
             })
+            row.update(dates, start_date=first.isoformat())
+            if last:
+                row["end_date"] = last.isoformat()
+            dedup.setdefault(_dated_slot(row), row)
             if len(dedup) > MAX_ENTRIES:
                 raise ValueError("timetable_limit_reached")
 
@@ -246,11 +341,29 @@ def save_entry(wb, body):
         next_rows = []
         for r in rows:
             if isinstance(r, dict) and r.get("id") == entry["id"]:
+                for key in ("teacher", "note"):
+                    if key not in body:
+                        entry[key] = r.get(key, "")
+                if all(r.get(k) == v for k, v in entry.items() if k != "source"):
+                    return {"ok": True, "entry": r, "count": len(rows)}
+                entry["source"] = "manual"
+                if r.get("start_date"):
+                    delta = dt.timedelta(days=entry["weekday"] - r["weekday"])
+                    for key in ("start_date", "end_date"):
+                        if key in r:
+                            entry[key] = (dt.date.fromisoformat(r[key]) + delta).isoformat()
+                    if "excluded_dates" in r:
+                        entry["excluded_dates"] = [(dt.date.fromisoformat(d) + delta).isoformat()
+                                                   for d in r["excluded_dates"]]
+                    if "interval_weeks" in r:
+                        entry["interval_weeks"] = r["interval_weeks"]
                 next_rows.append(entry)
                 updated = True
             elif isinstance(r, dict):
                 next_rows.append(r)
         if not updated:
+            if body.get("id"):
+                raise ValueError("timetable_invalid_entry")
             if len(next_rows) >= MAX_ENTRIES:
                 raise ValueError("timetable_limit_reached")
             next_rows.append(entry)
@@ -273,7 +386,7 @@ def delete_entry(wb, entry_id):
 
 
 def import_ics(wb, ics_text, courses=None, replace_ics=False):
-    parsed = parse_ics_timetable(ics_text, courses=courses)
+    parsed = parse_ics_timetable(ics_text, courses=courses, replace_ics=replace_ics)
     if not parsed:
         raise ValueError("timetable_ics_empty")
     with wb.lock:
@@ -281,16 +394,12 @@ def import_ics(wb, ics_text, courses=None, replace_ics=False):
         if not isinstance(rows, list):
             rows = []
         base = [r for r in rows if isinstance(r, dict) and (not replace_ics or r.get("source") != "ics")]
-        existing_keys = {
-            (int(r.get("weekday", 0)), str(r.get("start_time", "")), str(r.get("end_time", "")), str(r.get("title", "")).lower())
-            for r in base
-        }
+        weekly = {_slot(r) for r in base if not r.get("start_date")}
+        existing = {_dated_slot(r) for r in base if r.get("start_date")}
         added = 0
         for item in parsed:
-            k = (item["weekday"], item["start_time"], item["end_time"], item["title"].lower())
-            if k not in existing_keys:
+            if _slot(item) not in weekly and _dated_slot(item) not in existing:
                 base.append(item)
-                existing_keys.add(k)
                 added += 1
         if len(base) > MAX_ENTRIES:
             raise ValueError("timetable_limit_reached")

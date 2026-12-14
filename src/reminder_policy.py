@@ -76,7 +76,9 @@ def preview(rows, policy, *, now):
                 state = row.get('canvas_submission_value')
                 if not confirmed or state not in ('unsubmitted', 'submitted', 'graded', 'pending_review', 'excused'):
                     reasons.append('submission_unknown')
-                elif policy['exclude_submitted'] and (state in ('submitted', 'graded', 'pending_review', 'excused') or row.get('canvas_submission') == '本轮确认：已豁免'):
+                elif policy['exclude_submitted'] and (
+                        state == 'excused' or row.get('canvas_submission') == '本轮确认：已豁免' or
+                        state in ('submitted', 'graded', 'pending_review') and not row.get('submission_outstanding')):
                     reasons.append('submitted')
                 # No deadline authority activation/probe in this slice. A personal
                 # target stays personal, even when a cached authority flag is true.
