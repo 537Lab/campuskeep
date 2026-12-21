@@ -11,9 +11,9 @@ The supported release is a macOS 14+ source installation with Python 3.9–3.12.
 - Permissions (403/404) are separated from unexpected faults; diagnostic output allows only fixed codes. Account discovery stops after failed profile authentication. The workbench displays source-generation age and an explicit first-run state rather than inventing freshness from an absent/recent failed run.
 - The installer preserves app rollback copies/config/data and guards legacy scheduled writers. Manual installation does not register jobs. Core operation has no optional package/provider dependency. Optional native source compilation is tested separately from granting system permissions.
 - Source tests cover pagination, redirects/auth isolation, failed-list retention, raw-observation transactions, file version/checksum preservation, source freshness, schema protection, backup, loopback access control and local install rollback. Optional provider tests use fake binaries/responses rather than depending on a personal installation.
-- MIT license, third-party notices, bilingual core setup/privacy/recovery guidance and security reporting instructions are present.
+- MITNC-1.0 license, third-party notices, bilingual core setup/privacy/recovery guidance and security reporting instructions are present.
 
-已准备稳定凭证查找、脱敏诊断、分阶段只读验收、metadata 隔离/恢复、权限限制分类、真实来源时间 UI、可回滚安装、合成回归测试、MIT 与第三方说明、双语核心使用/隐私/故障指南。真实验收内容不进入 Git。
+已准备稳定凭证查找、脱敏诊断、分阶段只读验收、metadata 隔离/恢复、权限限制分类、真实来源时间 UI、可回滚安装、合成回归测试、MITNC-1.0 与第三方说明、双语核心使用/隐私/故障指南。真实验收内容不进入 Git。
 
 ## Prepare a public tree / 准备公开树
 

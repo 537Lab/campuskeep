@@ -5,7 +5,7 @@ LibreOffice, pypdf, MLX Whisper, model weights, downloaded course files, or
 recordings. Those optional components are installed separately and retain
 their own licenses. Check each upstream license before redistribution.
 
-The MIT license applies to CampusKeep's own source code, not to Canvas course
+The MITNC-1.0 license applies to CampusKeep's own source code, not to Canvas course
 materials, university content, other students' information, or recordings that
 users may collect with it. Users retain custody of legally obtained copies;
 they do not receive intellectual-property rights or new platform access.

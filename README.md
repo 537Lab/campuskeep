@@ -91,3 +91,9 @@ python build_windows.py
 ```
 
 </details>
+
+---
+
+## 许可证
+
+本项目采用 [`MITNC-1.0`（MIT + NO CLAUDE License）](LICENSE) 许可证。
