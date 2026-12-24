@@ -108,6 +108,31 @@ def observation_updates(rows, states, native):
     return changes
 
 
+def _managed_alarm_epochs(state):
+    desired_state = state.get('native_desired') if isinstance(state, dict) else None
+    if not isinstance(desired_state, dict):
+        return None
+    raw = desired_state.get('alarm_epochs')
+    if not isinstance(raw, list):
+        return None
+    return sorted({float(v) for v in raw if finite(v)})
+
+
+def _needs_pause_alarms(native_alarms, managed_epochs):
+    if not native_alarms:
+        return False
+    if managed_epochs is None:
+        return True
+    return any(any(abs(a - m) < 2.0 for m in managed_epochs) for a in native_alarms if finite(a))
+
+
+def _pause_payload(key, managed_epochs):
+    payload = {'key': key, 'alarms_only': True, 'allow_create': False, 'alarm_epochs': [], 'update_alarms': True}
+    if managed_epochs is not None:
+        payload['managed_alarm_epochs'] = managed_epochs
+    return payload
+
+
 def build(root, current=None, *, now, cutoff=None):
     cutoff = now if cutoff is None else cutoff
     prefs = preferences.snapshot()
@@ -145,8 +170,12 @@ def build(root, current=None, *, now, cutoff=None):
         elif (available and n and n['alarms'] and not USER_EXCLUSIONS.intersection(reasons)
               and ({'submitted', 'local_done', 'disabled', 'archived', 'no_target', 'expired'}.intersection(reasons)
                    or row['kind'] != 'manual' and {'source_unknown', 'submission_unknown', 'date_unknown', 'inactive'}.intersection(reasons))):
-            action = 'pause_alarms'; payload = {'key': key, 'alarms_only': True, 'allow_create': False, 'alarm_epochs': [], 'update_alarms': True}
-            reasons.append('existing_source_alarms_only')
+            managed_epochs = _managed_alarm_epochs(state)
+            if _needs_pause_alarms(n['alarms'], managed_epochs):
+                action = 'pause_alarms'; payload = _pause_payload(key, managed_epochs)
+                reasons.append('existing_source_alarms_only')
+            else:
+                action = 'leave'; reasons.append('user_alarms_only')
         actions.append(dict(decision, action=action, reasons=reasons))
         if payload: payloads.append(payload)
     # A missing index is not deletion. Existing managed source rows may only
@@ -159,11 +188,12 @@ def build(root, current=None, *, now, cutoff=None):
             identity = local.course_id({'key': key})
             # Exact user course exclusions never reach any writer input.
             kind = 'notice_followup' if key.startswith('notice/') else 'canvas'
-            pause = bool(n['alarms']) and identity not in excluded_ids and kind in prefs['values']['types']
+            managed_epochs = _managed_alarm_epochs(states.get(key, {}))
+            pause = _needs_pause_alarms(n['alarms'], managed_epochs) and identity not in excluded_ids and kind in prefs['values']['types']
             actions.append({'key': key, 'included': False, 'kind': 'retained_source', 'source_trust': 'UNKNOWN',
                             'submission_trust': 'UNKNOWN', 'action': 'pause_alarms' if pause else 'leave',
                             'reasons': ['cached_source_task_unavailable']})
-            if pause: payloads.append({'key': key, 'alarms_only': True, 'allow_create': False, 'alarm_epochs': [], 'update_alarms': True})
+            if pause: payloads.append(_pause_payload(key, managed_epochs))
     actions.sort(key=lambda a: a['key'])
     payloads.sort(key=lambda p: p['key'])
     counts = {name: sum(a['action'] == name for a in actions) for name in ('create', 'update', 'leave', 'delete', 'skip', 'pause_alarms', 'upsert')}

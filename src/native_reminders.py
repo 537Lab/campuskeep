@@ -120,7 +120,11 @@ class Bridge:
                 key = wanted['key']; n = native.get(key)
                 expected = [v for v in wanted['alarm_epochs'] if v > time.time()]
                 actual = [v for v in n['alarms'] if v > time.time()] if n else []
-                matched = n and len(expected) == len(actual) and all(any(abs(x - y) < 2 for y in actual) for x in expected)
+                if wanted.get('alarms_only') and isinstance(wanted.get('managed_alarm_epochs'), list):
+                    managed_future = [v for v in wanted['managed_alarm_epochs'] if v > time.time()]
+                    matched = bool(n) and not any(any(abs(m - a) < 2 for a in actual) for m in managed_future)
+                else:
+                    matched = n and len(expected) == len(actual) and all(any(abs(x - y) < 2 for y in actual) for x in expected)
                 if matched and not wanted.get('alarms_only'):
                     matched = n['completed'] == wanted['completed'] and same_due(n.get('due_epoch'), wanted['due_epoch'])
                 if not matched: mismatches.append(key); continue

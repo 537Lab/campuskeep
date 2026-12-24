@@ -949,15 +949,17 @@ def _reclaim_orphan_writer(root_path, lock_fd=None):
             return False
     if old_pid <= 1 or old_pid == os.getpid():
         return False
-    # 若原宿主父进程依然存活，说明另一正常实例正在运行或正在启动，绝不抢占
-    if old_ppid > 1:
-        try:
-            os.kill(old_ppid, 0)
-            return False
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            return False
+    # 仅当记录了真实宿主父进程 (>1) 且该父进程已消失时才视作孤儿；
+    # ppid <= 1（例如 launchd 托管的正常 LaunchAgent 常驻服务）绝不允许抢杀。
+    if old_ppid <= 1:
+        return False
+    try:
+        os.kill(old_ppid, 0)
+        return False
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return False
     if not _is_campuskeep_writer_process(old_pid):
         return False
     # 确认旧进程仍存活且确属当前用户 CampusKeep 服务后发送 SIGTERM 释放锁

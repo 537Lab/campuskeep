@@ -144,7 +144,7 @@ if mode == "apply" {
         }
     }
     if tasks.count > 300 { emit(["status": "too_many_tasks"]); exit(5) }
-    var alarmConflictKeys: [String] = []
+    var preservedUserAlarmKeys: [String] = []
     var indistinguishableConflictKeys: [String] = []
     var hasPendingSaves = false
     for task in tasks {
@@ -162,15 +162,16 @@ if mode == "apply" {
                     return !managedEpochs.contains { abs($0 - date.timeIntervalSince1970) < 2.0 }
                 }
                 if remaining.count == currentAlarms.count {
-                    indistinguishableConflictKeys.append(key)
+                    // Only user-added alarms remain; managed alarms are already cleared.
+                    preservedUserAlarmKeys.append(key)
                     continue
                 }
                 reminder.alarms = remaining
-                if !remaining.isEmpty { alarmConflictKeys.append(key) }
+                if !remaining.isEmpty { preservedUserAlarmKeys.append(key) }
                 do { try store.save(reminder, commit: false); hasPendingSaves = true }
                 catch { emit(["status": "reminder_save_failed"]); exit(5) }
             } else {
-                // Without managed timestamps, existing alarms cannot be distinguished from user-added alarms.
+                // Without managed timestamps, skip only this row rather than rolling back unrelated writes.
                 indistinguishableConflictKeys.append(key)
             }
             continue
@@ -203,19 +204,12 @@ if mode == "apply" {
         do { try store.save(reminder, commit: false); hasPendingSaves = true }
         catch { emit(["status": "reminder_save_failed"]); exit(5) }
     }
-    if !indistinguishableConflictKeys.isEmpty {
-        store.reset()
-        emit(["status": "pause_alarms_conflict", "reason": "indistinguishable_alarms_preserved",
-              "conflict_keys": (indistinguishableConflictKeys + alarmConflictKeys).sorted()])
-        exit(5)
-    }
     if hasPendingSaves {
         do { try store.commit() }
         catch { emit(["status": "commit_failed"]); exit(5) }
-    }
-    if !alarmConflictKeys.isEmpty {
-        emit(["status": "pause_alarms_conflict", "reason": "user_alarms_preserved",
-              "conflict_keys": alarmConflictKeys.sorted()])
+    } else if !indistinguishableConflictKeys.isEmpty {
+        emit(["status": "pause_alarms_conflict", "reason": "indistinguishable_alarms_preserved",
+              "conflict_keys": indistinguishableConflictKeys.sorted()])
         exit(5)
     }
     guard let updated = fetchManaged() else { emit(["status": "verify_read_timeout"]); exit(4) }

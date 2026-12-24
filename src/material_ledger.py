@@ -65,6 +65,11 @@ def _course(root, downloads, changes, objects):
 
     for fid, rev, path, checksum in downloads:
         item = revisions[fid, rev]
+        raw_path = Path(path)
+        if raw_path.is_absolute() and '..' not in raw_path.parts and not raw_path.is_relative_to(root):
+            # 迁移存放位置或备份恢复后，旧版下载记录可能仍指向旧目录；绝不跨目录读取，仅标为旧位置待核对。
+            issues['missing_local_copy'].append(dict(item, reason='outside_current_root'))
+            continue
         actual = _local_hash(root, path)
         if actual is None:
             issues['missing_local_copy'].append(dict(item, reason='path_missing'))
@@ -183,7 +188,11 @@ def render_ledger_markdown(ledger) -> str:
             for item in course['local_hash_drift']:
                 lines.append(f"- {_label(item)} · {_revision(item)} → 本地 {item['actual_hash8']}")
         for item in course['missing_local_copy']:
-            reason = '下载路径已不存在' if item['reason'] == 'path_missing' else '上次可见的版本尚未下载'
+            reason_map = {
+                'path_missing': '下载路径已不存在',
+                'outside_current_root': '记录位于旧存放目录，未跨目录核对',
+            }
+            reason = reason_map.get(item['reason'], '上次可见的版本尚未下载')
             lines.append(f'- {_label(item)} · {reason} · {_revision(item)}')
     return '\n'.join(lines).rstrip() + '\n'
 
