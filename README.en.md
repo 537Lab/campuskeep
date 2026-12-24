@@ -28,6 +28,11 @@ A free, open-source, local-first academic workspace for university students usin
    - Defaults to **On Launch + Every 2 Hours** (customizable to 30 / 60 / 120 / 240 min, On Launch, or Manual), plus offline semester archives and `.ics` calendar export.
    - **Non-intrusive In-App Updates**: Choose between *Auto-Check & Notify (Recommended)*, *Auto-Download & Prompt to Restart*, or *Manual Check Only*, verified with SHA-256 + code signature and automatic rollback.
    - **True Neutral Obsidian Dark Mode & Customizable Calm Course Colors** — zero harsh warning-red defaults, all settings preserved across upgrades.
+6. **Exam Rule Authority, Submission Guard & One-Click A4 Cheat Sheet**
+   - **Official Exam & Grading Rules**: Aggregates exam schedules, open/closed-book policies, calculator/A4 rules, and weights from course sources, surfacing conflicting versions explicitly.
+   - **Pre-Submission Guard**: Flags paired main vs. backup portals alongside allowed file extensions and naming rules to prevent wrong-portal uploads.
+   - **Material Change & Local Drift Ledger**: On-demand audit per course for suspected silent replacements, local hash drift, and missing local copies without slowing startup.
+   - **One-Click A4 Cheat Sheet Export (`.md`)**: Exports official exam rules, submission guards, recent announcements, and material drift into a structured Markdown cheat sheet draft.
 
 ---
 

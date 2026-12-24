@@ -51,7 +51,7 @@ if mode == "notification_status" { notificationStatus() }
 if mode == "verify-local-service" {
     let service=LocalService()
     var done=false;var accepted=false
-    service.connect(allowStart:false) { good,_ in accepted=good;done=true }
+    service.connect(allowStart:false, readOnly:true) { good,_ in accepted=good;done=true }
     let deadline=Date().addingTimeInterval(8)
     while !done && Date()<deadline {RunLoop.current.run(until:Date().addingTimeInterval(0.02))}
     emit(["status":accepted ? "verified":"unavailable","diagnostic":done ? service.diagnostic:"verification_timeout","port":DesktopProfile.port,"no_background":true])
@@ -144,6 +144,9 @@ if mode == "apply" {
         }
     }
     if tasks.count > 300 { emit(["status": "too_many_tasks"]); exit(5) }
+    var alarmConflictKeys: [String] = []
+    var indistinguishableConflictKeys: [String] = []
+    var hasPendingSaves = false
     for task in tasks {
         guard let key = task["key"] as? String, !key.contains("\n") else { continue }
         let existing = byKey[key]
@@ -151,9 +154,25 @@ if mode == "apply" {
         // Never create or overwrite personal/native fields from an old cache.
         if task["alarms_only"] as? Bool == true {
             guard let reminder = existing else { continue }
-            reminder.alarms = []
-            do { try store.save(reminder, commit: false) }
-            catch { emit(["status": "reminder_save_failed"]); exit(5) }
+            let currentAlarms = reminder.alarms ?? []
+            guard !currentAlarms.isEmpty else { continue }
+            if let managedEpochs = task["managed_alarm_epochs"] as? [Double] {
+                let remaining = currentAlarms.filter { alarm in
+                    guard alarm.structuredLocation == nil, let date = alarm.absoluteDate else { return true }
+                    return !managedEpochs.contains { abs($0 - date.timeIntervalSince1970) < 2.0 }
+                }
+                if remaining.count == currentAlarms.count {
+                    indistinguishableConflictKeys.append(key)
+                    continue
+                }
+                reminder.alarms = remaining
+                if !remaining.isEmpty { alarmConflictKeys.append(key) }
+                do { try store.save(reminder, commit: false); hasPendingSaves = true }
+                catch { emit(["status": "reminder_save_failed"]); exit(5) }
+            } else {
+                // Without managed timestamps, existing alarms cannot be distinguished from user-added alarms.
+                indistinguishableConflictKeys.append(key)
+            }
             continue
         }
         guard let title = task["title"] as? String else { continue }
@@ -181,11 +200,24 @@ if mode == "apply" {
                 .filter { $0 > Date().timeIntervalSince1970 }
                 .map { EKAlarm(absoluteDate: Date(timeIntervalSince1970: $0)) }
         }
-        do { try store.save(reminder, commit: false) }
+        do { try store.save(reminder, commit: false); hasPendingSaves = true }
         catch { emit(["status": "reminder_save_failed"]); exit(5) }
     }
-    do { try store.commit() }
-    catch { emit(["status": "commit_failed"]); exit(5) }
+    if !indistinguishableConflictKeys.isEmpty {
+        store.reset()
+        emit(["status": "pause_alarms_conflict", "reason": "indistinguishable_alarms_preserved",
+              "conflict_keys": (indistinguishableConflictKeys + alarmConflictKeys).sorted()])
+        exit(5)
+    }
+    if hasPendingSaves {
+        do { try store.commit() }
+        catch { emit(["status": "commit_failed"]); exit(5) }
+    }
+    if !alarmConflictKeys.isEmpty {
+        emit(["status": "pause_alarms_conflict", "reason": "user_alarms_preserved",
+              "conflict_keys": alarmConflictKeys.sorted()])
+        exit(5)
+    }
     guard let updated = fetchManaged() else { emit(["status": "verify_read_timeout"]); exit(4) }
     reminders = updated
 }

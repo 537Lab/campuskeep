@@ -135,7 +135,7 @@ final class LocalService {
         // Config may be atomically replaced; only its location/ownership is bound.
         return s
     }
-    func verifiedManifest(verifyBundleSignature:Bool = true) throws -> ServiceManifest {
+    func verifiedManifest(verifyBundleSignature:Bool = true, readOnly:Bool = false) throws -> ServiceManifest {
         guard let url=Bundle.main.url(forResource:"ServiceManifest",withExtension:"json") else { try fail("trusted_manifest_missing") }
         if verifyBundleSignature {
             let check=Process();check.executableURL=URL(fileURLWithPath:"/usr/bin/codesign")
@@ -168,9 +168,22 @@ final class LocalService {
             }
             let homeCanonical=URL(fileURLWithPath:Self.canonicalPath(DesktopProfile.userHome.path))
             let defaultPrivateRoot=homeCanonical.appendingPathComponent("Library/Application Support/CampusKeep/"+directory)
-            try channelLock(defaultPrivateRoot)
-            let targetPrivateRoot=try resolveCustomPrivateRoot(defaultPrivateRoot)
-            let canonicalPrivateRoot=try initializeChannel(targetPrivateRoot)
+            let canonicalPrivateRoot:URL
+            if readOnly {
+                let targetPrivateRoot=try resolveCustomPrivateRoot(defaultPrivateRoot)
+                canonicalPrivateRoot=URL(fileURLWithPath:Self.canonicalPath(targetPrivateRoot.path))
+                let extVol=isExternalVolume(canonicalPrivateRoot.path)
+                guard FileManager.default.fileExists(atPath:canonicalPrivateRoot.path) else {try fail("service_unavailable")}
+                _=try securePath(canonicalPrivateRoot.path,directory:true,allowExternalVolume:extVol)
+                let marker=canonicalPrivateRoot.appendingPathComponent("channel.json")
+                _=try securePath(marker.path,directory:false,allowExternalVolume:extVol)
+                let chIdentity=try JSONSerialization.jsonObject(with:Data(contentsOf:marker)) as? [String:Any]
+                guard chIdentity?["channel"] as? String == DesktopProfile.channel,chIdentity?["version"] as? Int == 1 else {try fail("channel_identity_mismatch")}
+            } else {
+                try channelLock(defaultPrivateRoot)
+                let targetPrivateRoot=try resolveCustomPrivateRoot(defaultPrivateRoot)
+                canonicalPrivateRoot=try initializeChannel(targetPrivateRoot)
+            }
             let root=Self.canonicalPath(canonicalPrivateRoot.appendingPathComponent("data").path)
             let config=Self.canonicalPath(canonicalPrivateRoot.appendingPathComponent("config.json").path)
             let identity=try securePath(root,directory:true,allowExternalVolume:true)
@@ -376,9 +389,32 @@ final class LocalService {
             DispatchQueue.main.async { completion(good,absent,pending) }
         }.resume()
     }
+    private func channelRuntimePort(_ m:ServiceManifest) throws -> Int {
+        let runtimeURL=URL(fileURLWithPath:m.config_path).deletingLastPathComponent().appendingPathComponent("logs/runtime.json")
+        guard FileManager.default.fileExists(atPath:runtimeURL.path) else {try fail("service_unavailable")}
+        let extVol=isExternalVolume(runtimeURL.path)
+        _=try securePath(runtimeURL.path,directory:false,mutable:true,allowExternalVolume:extVol)
+        let raw=try Data(contentsOf:runtimeURL)
+        guard raw.count <= 65536,
+              let obj=try JSONSerialization.jsonObject(with:raw) as? [String:Any],
+              let port=obj["port"] as? Int,(1...65535).contains(port) else {try fail("service_unavailable")}
+        guard obj["root_identity"] as? String == m.root_identity else {try fail("root_config_identity_mismatch")}
+        guard obj["resources"] as? String == m.code_resources_sha256 else {try fail("foreign_or_unverified_service")}
+        return port
+    }
     private func applicationLock(_ m:ServiceManifest) throws {
-        if lockFD >= 0 { return }
-        let fd=open(m.root+"/.native-application.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_NONBLOCK,0o600)
+        let lockPath=m.root+"/.native-application.lock"
+        if lockFD >= 0 {
+            var held=stat()
+            var target=stat()
+            let matches=fstat(lockFD,&held)==0 && lstat(lockPath,&target)==0 &&
+                (target.st_mode & S_IFMT)==S_IFREG &&
+                held.st_dev==target.st_dev && held.st_ino==target.st_ino
+            if matches {return}
+            close(lockFD);lockFD = -1
+            try fail("application_lock_root_changed")
+        }
+        let fd=open(lockPath,O_RDWR|O_CREAT|O_NOFOLLOW|O_NONBLOCK,0o600)
         guard fd >= 0 else {try fail("application_lock_unavailable")}
         var s=stat()
         guard fstat(fd,&s)==0,s.st_uid==getuid(),s.st_mode & S_IFMT == S_IFREG,s.st_nlink==1,s.st_mode & 0o077==0,
@@ -386,19 +422,26 @@ final class LocalService {
         _=fcntl(fd,F_SETFD,FD_CLOEXEC);lockFD=fd
     }
     private let verifyQueue = DispatchQueue(label: "io.campuskeep.localservice.verify", qos: .userInitiated)
-    func connect(allowStart:Bool, completion:@escaping (Bool,String)->Void) {
+    func connect(allowStart:Bool, readOnly:Bool = false, completion:@escaping (Bool,String)->Void) {
         guard !stopped else {completion(false,"service_stopped");return}
         if busy {waiting.append(completion);startRequested = startRequested || allowStart;return}
+        let verifyOnly = readOnly && !allowStart
         startRequested=allowStart
         busy=true
         // 将 codesign 验证与文件清单哈希放到后台串行队列，避免阻塞主线程 UI 及超时保护定时器
         verifyQueue.async { [weak self] in
             guard let self=self else {return}
-            let manifestResult: Result<ServiceManifest, Error>
+            let manifestResult: Result<(ServiceManifest, Int?), Error>
             do {
-                let m = try self.verifiedManifest()
-                try self.applicationLock(m)
-                manifestResult = .success(m)
+                let m = try self.verifiedManifest(readOnly: verifyOnly)
+                let discoveredPort: Int?
+                if verifyOnly {
+                    discoveredPort = m.version == 2 ? try self.channelRuntimePort(m) : nil
+                } else {
+                    try self.applicationLock(m)
+                    discoveredPort = nil
+                }
+                manifestResult = .success((m, discoveredPort))
             } catch {
                 manifestResult = .failure(error)
             }
@@ -407,7 +450,10 @@ final class LocalService {
                 switch manifestResult {
                 case .failure(let error):
                     self.finish(false,(error as NSError).localizedDescription,completion)
-                case .success(let m):
+                case .success(let (m, discoveredPort)):
+                    if let port = discoveredPort {
+                        DesktopProfile.port = port
+                    }
                     let connected: (Bool,Bool,Bool)->Void = { [weak self] good,absent,_ in
                         guard let self=self,!self.stopped else {return}
                         if good {self.finish(true,"verified_existing_service",completion);return}
@@ -452,15 +498,16 @@ final class LocalService {
                             self.recordChild(p,"launch_requested")
                             try p.run()
                             try? listener?.close()
+                            let launchedPID = p.processIdentifier
                             self.recordChild(p,"child_started")
-                            self.waitReady(m,startedAt:Date(),deadline:Date().addingTimeInterval(DesktopProfile.offlineRC ? 35 : 25),completion:completion)
+                            self.waitReady(m,process:p,pid:launchedPID,startedAt:Date(),deadline:Date().addingTimeInterval(DesktopProfile.offlineRC ? 35 : 25),completion:completion)
                         } catch {
                             if let p=self.child {self.recordChild(p,"launch_failed")}
                             let detail = (error as NSError).localizedDescription
                             self.finish(false, detail.isEmpty ? "owned_service_start_failed" : detail, completion)
                         }
                     }
-                    if m.version==2 && self.child?.isRunning != true {connected(false,true,false)}
+                    if !verifyOnly && m.version==2 && self.child?.isRunning != true {connected(false,true,false)}
                     else {self.probe(m,completion:connected)}
                 }
             }
@@ -471,25 +518,30 @@ final class LocalService {
         completion(good,code)
         for callback in callbacks {callback(good,code)}
     }
-    private func waitReady(_ m:ServiceManifest,startedAt:Date,deadline:Date,completion:@escaping (Bool,String)->Void) {
+    private func waitReady(_ m:ServiceManifest,process:Process,pid:Int32,startedAt:Date,deadline:Date,completion:@escaping (Bool,String)->Void) {
         guard !stopped else {return}
         probe(m) { [weak self] good,absent,pending in
             guard let self=self,!self.stopped else {return}
-            if good {
-                if let child=self.child {self.recordChild(child,"ready")}
+            let sameLiveProcess = self.child === process && process.isRunning && process.processIdentifier == pid
+            if good && sameLiveProcess {
+                self.recordChild(process,"ready")
                 self.finish(true,"verified_owned_service",completion);return
+            }
+            if good && !sameLiveProcess {
+                self.recordChild(process,"readiness_process_changed",exited:true)
+                self.terminateOwned();self.finish(false,"owned_service_readiness_failed",completion);return
             }
             // Binding precedes Store initialization. A transport timeout or a
             // lagging OS listener snapshot is pending only for this direct owned
             // child. No page loads until the unchanged full trust check passes.
             // A reachable endpoint with a foreign identity still fails immediately.
-            guard Self.shouldWaitForOwnedReadiness(running:self.child?.isRunning==true,beforeDeadline:Date()<deadline,
+            guard Self.shouldWaitForOwnedReadiness(running:sameLiveProcess,beforeDeadline:Date()<deadline,
                     absent:absent,pending:pending,offlineRC:DesktopProfile.offlineRC) else {
-                if let p=self.child {self.recordChild(p,"readiness_failed",exited:true)}
+                self.recordChild(process,"readiness_failed",exited:true)
                 self.terminateOwned();self.finish(false,"owned_service_readiness_failed",completion);return
             }
             let interval:Double = Date().timeIntervalSince(startedAt) < 3.0 ? 0.08 : 0.2
-            DispatchQueue.main.asyncAfter(deadline:.now()+interval) {self.waitReady(m,startedAt:startedAt,deadline:deadline,completion:completion)}
+            DispatchQueue.main.asyncAfter(deadline:.now()+interval) {self.waitReady(m,process:process,pid:pid,startedAt:startedAt,deadline:deadline,completion:completion)}
         }
     }
     private func terminateOwned() {

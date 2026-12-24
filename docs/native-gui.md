@@ -8,9 +8,9 @@ Opening CampusKeep.app validates its signed manifest, full source/resource inven
 
 Connection is checked every15 seconds and on wake. Existing pages survive loss; existing refresh/retry buttons can reconnect through a constrained main-frame/local-origin native bridge. Red close keeps the service and window closed until explicit reopen. Normal quit stops only the owned child, never an adopted trusted external service. Locks coordinate cooperating writers only.
 
-本机安装与真实GUI限定验收见[P0报告](migration/p0-double-click-20261010/acceptance.md)，回退见[回退说明](migration/p0-double-click-20261010/rollback.md)。正常App不初始化EventKit，不请求通知权限；自启不做Canvas/GPT/Reminders同步。正式UI保持默认，Rev2仍`?ux=preview`。真实休眠唤醒、退出登录尚未验收；本机CLT Python非可移植自包含runtime，stdlib/dylibs未逐项签入manifest。
+本机安装与真实GUI限定验收见内部 P0 报告（`docs/migration/p0-double-click-20261010/acceptance.md`，未随公开仓库分发），回退见内部回退说明（`docs/migration/p0-double-click-20261010/rollback.md`，未随公开仓库分发）。正常App不初始化EventKit，不请求通知权限；自启不做Canvas/GPT/Reminders同步。正式UI保持默认，Rev2仍`?ux=preview`。真实休眠唤醒、退出登录尚未验收；本机CLT Python非可移植自包含runtime，stdlib/dylibs未逐项签入manifest。
 
-See the[P0 acceptance](migration/p0-double-click-20261010/acceptance.md) and[source-only rollback](migration/p0-double-click-20261010/rollback.md). Normal launch does not initialize EventKit, request notification permission or run provider sync. Formal UI remains default and Rev2 stays opt-in. Actual sleep/login remain untested; the local CLT framework is not a portable bundled runtime, and its stdlib/dylibs are not individually sealed.
+See the internal P0 acceptance report (`docs/migration/p0-double-click-20261010/acceptance.md`, excluded from the public repository) and source-only rollback notes (`docs/migration/p0-double-click-20261010/rollback.md`, excluded from the public repository). Normal launch does not initialize EventKit, request notification permission or run provider sync. Formal UI remains default and Rev2 stays opt-in. Actual sleep/login remain untested; the local CLT framework is not a portable bundled runtime, and its stdlib/dylibs are not individually sealed.
 
 ## 历史临时 GUI 回归 / Historical temporary GUI regression
 

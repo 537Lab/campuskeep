@@ -144,6 +144,7 @@ final class NativeNotificationCoordinator {
     }
     func disable() {
         preferenceGeneration += 1;generation += 1;desired=[];defaults.set(false,forKey:enabledKey)
+        self.testRequested=false
         // The explicit three-second test must not wait for an async inventory/poll.
         center.remove([testID]);center.removeDelivered([testID])
         let revision=preferenceGeneration
