@@ -2683,3 +2683,229 @@ html[data-theme="dark"] .wizard-step-pill.is-active {
   .wizard-extras { grid-template-columns: 1fr; }
   .wizard-theme-row { flex-direction: column; align-items: flex-start; }
 }
+
+/* ==================== 今晚先做什么（纯本地分层行动卡） ==================== */
+#tonight-priority-slot {
+  margin-bottom: 14px;
+}
+
+.tonight-card {
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-md);
+  background: var(--ck-card-bg);
+  box-shadow: var(--ck-shadow-xs);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tonight-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tonight-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tonight-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ck-ink);
+}
+
+.tonight-offline-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ck-muted);
+  background: var(--ck-subtle-bg);
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-pill);
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+
+.tonight-sync-meta {
+  font-size: 12px;
+  color: var(--ck-muted);
+  white-space: nowrap;
+}
+
+.tonight-list,
+.tonight-attention-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tonight-item,
+.tonight-attention-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--ck-radius-sm);
+  border: 1px solid var(--ck-line);
+  background: var(--ck-subtle-bg);
+}
+
+.tonight-item.tonight-tier-1 {
+  border-left: 3px solid var(--ck-danger);
+  border-color: var(--ck-danger-border);
+  background: var(--ck-danger-soft);
+}
+
+.tonight-item.tonight-tier-2 {
+  border-left: 3px solid var(--ck-amber);
+  border-color: var(--ck-amber-border);
+  background: var(--ck-amber-soft);
+}
+
+.tonight-item.tonight-tier-3 {
+  border-left: 3px solid var(--ck-plan);
+  border-color: var(--ck-plan-border);
+  background: var(--ck-plan-soft);
+}
+
+.tonight-item-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tonight-item-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tonight-tier-badge {
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: var(--ck-radius-pill);
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+
+.tonight-tier-badge.is-tier-1 {
+  background: var(--ck-danger-soft);
+  color: var(--ck-danger);
+  border: 1px solid var(--ck-danger-border);
+}
+
+.tonight-tier-badge.is-tier-2 {
+  background: var(--ck-amber-soft);
+  color: var(--ck-amber);
+  border: 1px solid var(--ck-amber-border);
+}
+
+.tonight-tier-badge.is-tier-3 {
+  background: var(--ck-plan-soft);
+  color: var(--ck-plan);
+  border: 1px solid var(--ck-plan-border);
+}
+
+.tonight-tier-badge.is-attention {
+  background: var(--ck-card-bg);
+  color: var(--ck-muted);
+  border: 1px solid var(--ck-line-strong);
+}
+
+.tonight-course-chip {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ck-ink-2);
+  background: var(--ck-card-bg);
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-xs);
+  padding: 1px 6px;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tonight-item-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ck-ink);
+  word-break: break-word;
+}
+
+.tonight-due {
+  font-size: 12px;
+  color: var(--ck-muted);
+  white-space: nowrap;
+}
+
+.tonight-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.tonight-reason-tag {
+  font-size: 11.5px;
+  color: var(--ck-ink-2);
+  background: var(--ck-card-bg);
+  border: 1px solid var(--ck-line);
+  border-radius: var(--ck-radius-xs);
+  padding: 2px 7px;
+  line-height: 1.35;
+}
+
+.tonight-action-btn {
+  flex: none;
+  align-self: center;
+  white-space: nowrap;
+}
+
+.tonight-empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ck-muted);
+}
+
+.tonight-attention {
+  border-top: 1px solid var(--ck-line);
+  padding-top: 8px;
+}
+
+.tonight-attention-summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ck-muted);
+  user-select: none;
+}
+
+.tonight-attention-summary:hover {
+  color: var(--ck-ink);
+}
+
+.tonight-attention-list {
+  margin-top: 8px;
+}
+
+@media (max-width: 640px) {
+  .tonight-item,
+  .tonight-attention-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .tonight-action-btn {
+    align-self: flex-start;
+  }
+}

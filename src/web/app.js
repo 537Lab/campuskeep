@@ -1774,6 +1774,165 @@
     </section>`;
   }
 
+  function navigateTonightItem(item, btn) {
+    if (!item || typeof item !== 'object') return;
+    const targetView = item.target_view;
+    const targetKey = String(item.target_key || '');
+    if (targetView === 'tasks' && targetKey && tasks().some((t) => t.key === targetKey)) {
+      openTask(targetKey, btn);
+      return;
+    }
+    if (targetView === 'materials' && targetKey) {
+      navigateTo(`course?id=${encodeURIComponent(targetKey)}&tab=files`, () => {
+        materialLedgerExpanded.add(targetKey);
+      });
+      loadMaterialLedger(targetKey);
+      return;
+    }
+    if (targetView === 'courses' && targetKey) {
+      navigateTo(`course?id=${encodeURIComponent(targetKey)}`);
+      return;
+    }
+    navigateTo('due');
+  }
+
+  function buildTonightRowEl(item, isAttention) {
+    const row = document.createElement('article');
+    const tierNum = item?.tier === 1 || item?.tier === 2 || item?.tier === 3 ? item.tier : 0;
+    row.className = isAttention ? 'tonight-attention-item' : `tonight-item tonight-tier-${tierNum}`;
+    row.setAttribute('data-tonight-key', String(item?.key || ''));
+
+    const main = document.createElement('div');
+    main.className = 'tonight-item-main';
+
+    const topLine = document.createElement('div');
+    topLine.className = 'tonight-item-head';
+
+    const badge = document.createElement('span');
+    badge.className = isAttention ? 'tonight-tier-badge is-attention' : `tonight-tier-badge is-tier-${tierNum}`;
+    badge.textContent = String(item?.tier_label || (isAttention ? '待确认' : '优先级'));
+    topLine.appendChild(badge);
+
+    if (item?.course_name) {
+      const courseChip = document.createElement('span');
+      courseChip.className = 'tonight-course-chip';
+      courseChip.textContent = String(item.course_name);
+      topLine.appendChild(courseChip);
+    }
+
+    const titleEl = document.createElement('strong');
+    titleEl.className = 'tonight-item-title';
+    titleEl.textContent = String(item?.title || '未命名事项');
+    topLine.appendChild(titleEl);
+
+    if (item?.due_at || item?.due_epoch != null) {
+      const dueEl = document.createElement('span');
+      dueEl.className = 'tonight-due';
+      const dueSrc = item.due_at || item.due_epoch;
+      dueEl.textContent = fmtDate(dueSrc);
+      topLine.appendChild(dueEl);
+    }
+
+    main.appendChild(topLine);
+
+    const reasons = Array.isArray(item?.reasons) ? item.reasons : [];
+    if (reasons.length) {
+      const reasonsWrap = document.createElement('div');
+      reasonsWrap.className = 'tonight-reasons';
+      for (const reason of reasons) {
+        if (!reason) continue;
+        const tag = document.createElement('span');
+        tag.className = 'tonight-reason-tag';
+        tag.textContent = String(reason);
+        reasonsWrap.appendChild(tag);
+      }
+      main.appendChild(reasonsWrap);
+    }
+
+    row.appendChild(main);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-xs btn-soft tonight-action-btn';
+    btn.textContent = String(item?.action_label || '查看');
+    btn.setAttribute('data-tonight-jump', String(item?.key || ''));
+    btn.addEventListener('click', (ev) => {
+      ev?.stopPropagation?.();
+      navigateTonightItem(item, btn);
+    });
+    row.appendChild(btn);
+
+    return row;
+  }
+
+  function mountTonightPriorityCard() {
+    const slot = $('#tonight-priority-slot');
+    if (!slot) return;
+    while (slot.firstChild) slot.removeChild(slot.firstChild);
+    const tp = S?.tonight_priority;
+    if (!tp || typeof tp !== 'object') {
+      slot.hidden = true;
+      return;
+    }
+    const topItems = Array.isArray(tp.top_items) ? tp.top_items.slice(0, 3) : [];
+    const attentionItems = Array.isArray(tp.needs_attention) ? tp.needs_attention : [];
+    slot.hidden = false;
+
+    const card = document.createElement('div');
+    card.className = 'tonight-card';
+
+    const head = document.createElement('div');
+    head.className = 'tonight-head';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'tonight-title-wrap';
+    const heading = document.createElement('h2');
+    heading.className = 'tonight-title';
+    heading.textContent = '今晚先做什么';
+    const offlinePill = document.createElement('span');
+    offlinePill.className = 'tonight-offline-pill';
+    offlinePill.textContent = '纯本地分层 · 零联网';
+    titleWrap.appendChild(heading);
+    titleWrap.appendChild(offlinePill);
+
+    const meta = document.createElement('span');
+    meta.className = 'tonight-sync-meta';
+    meta.textContent = tp.last_sync_at ? `上次同步 ${fmtDate(tp.last_sync_at)}` : '同步时间未知（离线本地记录）';
+
+    head.appendChild(titleWrap);
+    head.appendChild(meta);
+    card.appendChild(head);
+
+    if (topItems.length) {
+      const list = document.createElement('div');
+      list.className = 'tonight-list';
+      for (const item of topItems) list.appendChild(buildTonightRowEl(item, false));
+      card.appendChild(list);
+    } else {
+      const empty = document.createElement('p');
+      empty.className = 'tonight-empty';
+      empty.textContent = '48 小时与 7 天内暂无待处理紧急事项。';
+      card.appendChild(empty);
+    }
+
+    if (attentionItems.length) {
+      const details = document.createElement('details');
+      details.className = 'tonight-attention';
+      const summary = document.createElement('summary');
+      summary.className = 'tonight-attention-summary';
+      summary.textContent = `待确认（已过期未交 / 无截止日期） · ${attentionItems.length} 项`;
+      details.appendChild(summary);
+
+      const attList = document.createElement('div');
+      attList.className = 'tonight-attention-list';
+      for (const item of attentionItems) attList.appendChild(buildTonightRowEl(item, true));
+      details.appendChild(attList);
+      card.appendChild(details);
+    }
+
+    slot.appendChild(card);
+  }
+
   function renderDuePage() {
     const q = dueSearch.trim().toLowerCase();
     const filtered = tasks().filter((t) => {
@@ -1845,6 +2004,7 @@
         ${renderStaleSyncBanner()}
         ${renderOnboardingBanner()}
         ${renderUndoBanner()}
+        <section id="tonight-priority-slot" aria-label="今晚先做什么"></section>
         <section class="summary-strip" aria-label="关键统计">
           ${summaryHtml}
         </section>
@@ -4061,6 +4221,7 @@
     </div>` : '';
     if (banner && !startupRenderFailed) banner.innerHTML = '';
     if (content) content.innerHTML = `<div class="page">${updBannerHtml}${view.html}</div>`;
+    if (routeState.page === 'due') mountTonightPriorityCard();
     if (timetableLeft) $('.tt-board').scrollLeft = timetableLeft;
 
     // 启动后延迟 3 秒，仅在用户策略允许（auto_check / auto_install）时静默检测一次新版本；manual 策略绝不自动联网

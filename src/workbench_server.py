@@ -29,6 +29,7 @@ from change_feed import feed
 from news_timeline import build_timeline
 from exam_authority import build_exam_authority
 from submission_guard import build_submission_guards, check_submission_candidate
+from tonight_priority import build_tonight_priority
 from assignment_workflow import project as project_assignment_workflow
 from study_briefs import Worker,enrich,automatic_target
 from power_state import lid_state
@@ -268,10 +269,26 @@ class Workbench:
         cards = build_exam_authority(indexed + history)
         courses = [dict(c, exam_authority=cards.get(c.get('scope'), [])) for c in index.get('courses', [])]
         project_assignment_workflow(self.root,items,tasks,news,timeline,canvas_url(),files)
+        health = {k:load(self.root/(k+'.json')) for k in ['RUN_RESULT','LAST_COMPLETED_RUN','SOURCE_GENERATION','CLOUD_RESULT','SCHEDULE_STATE','SYNC_PROGRESS','NOTIFICATION_STATUS','RETRY_STATE']}
+        last_sync_at = (
+            (health.get('LAST_COMPLETED_RUN') or {}).get('at')
+            or (health.get('RUN_RESULT') or {}).get('at')
+            or (health.get('RUN_RESULT') or {}).get('completed_at')
+            or None
+        )
+        ledger = None
+        if (self.root / 'history.sqlite3').is_file():
+            try:
+                from material_ledger import build_material_ledger
+                ledger = build_material_ledger(self.root)
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                ledger = None
+        tonight_priority = build_tonight_priority(tasks, courses, material_ledger=ledger, now=wall, last_sync_at=last_sync_at)
         result = {'source_index_status':index_status,'local_files':files.view(),'news_status':news_status,'news_timeline':timeline,'tasks':tasks,'news':news,'announcements':announcements,
                 'candidates':self.store.candidates(),'decks':index.get('decks',[]),'courses':courses,
                 'lectures':recordings['rows'],'lecture_error':recordings['error'],'lecture_state':recordings['state'],'jobs':self.jobs(),'now':iso(time.time()),
-                'health':{k:load(self.root/(k+'.json')) for k in ['RUN_RESULT','LAST_COMPLETED_RUN','SOURCE_GENERATION','CLOUD_RESULT','SCHEDULE_STATE','SYNC_PROGRESS','NOTIFICATION_STATUS','RETRY_STATE']},
+                'tonight_priority':tonight_priority,
+                'health':health,
                 'offline_replay':load(self.root/'OFFLINE_REPLAY.json'),
                 'source_health':index.get('source_health',[]),'trust_coverage':coverage(index.get('source_health',[]),completed_source_generation(self.root),stale_hours=STALE_HOURS),'native_available':Path(self.bridge.binary).is_file(),'reminders':self.store.setting('reminders_status',{}),'desktop':self.store.setting('desktop_status',{}),'desktop_native':self.store.setting('desktop_native_status',{}),
                 'background_error':self.store.setting('background_error'),'token':self.token,'version':1,
