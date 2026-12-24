@@ -135,16 +135,16 @@ def feed(root,runs=None,days=30,connection=None):
             event['submission_confirmation']=dict((indexed or {}).get('submission_confirmation') or default)
         return event
 
-    with contextlib.nullcontext(connection) if connection is not None else sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True) as c:
+    with contextlib.nullcontext(connection) if connection is not None else contextlib.closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as c:
         # Assign recurrence identities against all history so narrowing the
         # display window cannot turn a new edit into an old acknowledged ID.
         rows=c.execute('select run,scope,kind,id,event,before,after from changes order by rowid')
-        cutoff=time.time()-days*86400 if not runs else None
+        cutoff=time.time()-days*86400 if runs is None else None
         out={};first_runs={}
         for run,*row in rows:
             event=project(*row,origin=origin)
             if event:event['id']=_event_id(event,run,first_runs)
-            if runs:
+            if runs is not None:
                 if run not in runs:continue
             elif epoch(run) is None or epoch(run)<cutoff:continue
             if event and event['id'] not in out:

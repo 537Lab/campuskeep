@@ -256,11 +256,12 @@ def _mlx_runner(model: Path) -> Callable:
         import mlx_whisper
         import numpy as np
 
+        language = (language or "").strip().lower()
         samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
         return mlx_whisper.transcribe(
             samples,
             path_or_hf_repo=str(model),
-            language=language or None,
+            language=None if language in {"", "auto", "none"} else language,
             task="transcribe",
             initial_prompt=prompt,
             verbose=None,

@@ -47,7 +47,7 @@ class ChannelSetup(unittest.TestCase):
                     credentials.save(self.wb,self.config,{'action':'canvas_credential','token':token})
 
     def test_explicit_existing_connection_reference_uses_metadata_only(self):
-        with patch('keychain_setup.inspect_credential',return_value={'status':'present'}) as inspect:
+        with patch('keychain_setup.inspect_credential',return_value={'status':'present','origin':self.config['canvas_url']}) as inspect:
             with self.assertRaisesRegex(ValueError,'consent_required'):
                 credentials.reuse(self.wb,self.config,{'action':'reuse_canvas_connection'})
             result=credentials.reuse(self.wb,self.config,{'action':'reuse_canvas_connection','confirm':True})

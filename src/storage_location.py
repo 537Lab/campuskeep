@@ -9,7 +9,9 @@ import time
 import uuid
 from pathlib import Path
 
+from data_lifecycle import _download_manifest, _hash, _write, guard_database
 from platform_compat import atomic_replace_with_retry, default_base_dir, safe_chmod
+from settings import expand_user_path
 
 POINTER_FILENAME = "storage-location.json"
 WIN_PORTABLE_POINTER = "campuskeep-base-dir.txt"
@@ -205,6 +207,12 @@ def _is_forbidden_system_path(target: Path) -> bool:
     return False
 
 
+def _has_storage_database(target):
+    return any(os.path.lexists(target / "data" / (name + suffix))
+               for name in ("history.sqlite3", "workbench.sqlite3")
+               for suffix in ("", "-wal", "-shm", "-journal"))
+
+
 def validate_and_normalize_target(raw_path, current_base: Path):
     """校验并规范化用户选择的新存储目录：先拦截系统敏感路径；若选盘根或已有其他无关文件的目录，自动使用其下 CampusKeep 子目录。"""
     text = str(raw_path or "").strip().strip('"').strip("'")
@@ -237,7 +245,7 @@ def validate_and_normalize_target(raw_path, current_base: Path):
         has_ck_marker = (
             (target / "config.json").is_file()
             or (target / "channel.json").is_file()
-            or (target / "data" / "workbench.sqlite3").is_file()
+            or _has_storage_database(target)
         )
         if not has_ck_marker and "campuskeep" not in target.name.lower():
             try:
@@ -336,6 +344,8 @@ def _copy_sqlite_consistent(src: Path, dst: Path):
     dst_conn = sqlite3.connect(str(tmp_dst))
     try:
         src_conn.backup(dst_conn)
+        if dst_conn.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise ValueError("storage_database_integrity_failed")
     except Exception:
         dst_conn.close()
         src_conn.close()
@@ -369,12 +379,34 @@ def _copy_tree_safe(src: Path, dst: Path):
                 shutil.copy2(str(item), str(target))
 
 
+def _relocate_downloads(source, target):
+    db = target / "data/history.sqlite3"
+    if not db.exists():
+        return
+    # Only rebind versions verified against source metadata and original bytes.
+    rows = _download_manifest(source, source / "data")
+    with _write(db) as conn:
+        guard_database(conn, "history")
+        conn.execute("BEGIN IMMEDIATE")
+        for row in rows:
+            if row["classification"] != "VERIFIED_MAPPING":
+                continue
+            copied = target / row["relative_path"]
+            if copied.stat().st_size != row["bytes"] or _hash(copied) != row["sha256"]:
+                raise ValueError("storage_download_hash_mismatch")
+            updated = conn.execute(
+                "UPDATE downloads SET path=? WHERE scope=? AND id=? AND version=? AND path=? AND hash=?",
+                (str(copied), row["scope"], row["id"], row["version"], row["original_path"], row["sha256"]))
+            if updated.rowcount != 1:
+                raise ValueError("storage_download_identity_conflict")
+
+
 def relocate_storage(wb, raw_target, migrate_existing=True, write_scope_ctx=None):
     """校验新路径、按需安全迁移已有数据与课件（保留旧目录作备份），并持久化存储位置指针。"""
     current_base = Path(wb.root).parent
     target = validate_and_normalize_target(raw_target, current_base)
     # 迁移模式下拒绝覆盖已包含另一套数据库的非空目标目录（防止误毁已有数据）
-    if migrate_existing and (target / "data" / "workbench.sqlite3").is_file():
+    if migrate_existing and _has_storage_database(target):
         raise ValueError("storage_target_has_existing_data")
 
     used_bytes = _dir_size_bounded(Path(wb.root), use_cache=False) if migrate_existing else 0
@@ -405,21 +437,24 @@ def relocate_storage(wb, raw_target, migrate_existing=True, write_scope_ctx=None
 
         if migrate_existing:
             with wb.lock:
-                for sub in ("data", "recordings", "credentials"):
+                for sub in ("data", "recordings", "credentials", "preferences"):
                     src_sub = current_base / sub
                     if src_sub.is_dir():
                         _copy_tree_safe(src_sub, target / sub)
-                for fn in ("channel.json",):
+                _relocate_downloads(current_base, target)
+                for fn in ("channel.json", "ui_preferences.json", "reminder_policy.json"):
                     src_f = current_base / fn
                     if src_f.is_file():
                         shutil.copy2(str(src_f), str(target / fn))
                         safe_chmod(target / fn, 0o600)
-                # 复制并重写 config.json 里的 data_root / recordings_root 为新路径
+                # 只重定位随应用迁移的录音目录，保留用户选择的外部目录。
                 src_cfg = current_base / "config.json"
                 if src_cfg.is_file():
                     cfg = json.loads(src_cfg.read_text(encoding="utf-8"))
                     cfg["data_root"] = str(target / "data")
-                    cfg["recordings_root"] = str(target / "recordings")
+                    recordings = cfg.get("recordings_root")
+                    if not recordings or expand_user_path(recordings).resolve() == (current_base / "recordings").resolve():
+                        cfg["recordings_root"] = str(target / "recordings")
                     _write_json_safe(target / "config.json", cfg)
             # 确认目录骨架完整
             for sub in ("data", "logs", "tmp", "preferences", "recordings"):

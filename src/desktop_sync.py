@@ -201,9 +201,11 @@ class DesktopSync:
                     replay._validate_payload(entry, payload)
                     if family in FAMILIES:
                         for row in payload:
-                            if row.get('html_url') and urlsplit(row['html_url']).netloc != urlsplit(
-                                    'https://canvas.example.invalid' if mode == 'mock' else self.config['canvas_url']).netloc:
-                                raise ValueError('source_origin_mismatch')
+                            if row.get('html_url'):
+                                parsed = urlsplit(row['html_url'])
+                                origin = 'https://canvas.example.invalid' if mode == 'mock' else self.config['canvas_url']
+                                if parsed.scheme != 'https' or parsed.netloc != urlsplit(origin).netloc:
+                                    raise ValueError('source_origin_mismatch')
                     entries.append((entry, payload))
             with self.wb.lock:
                 store = Store(self.wb.root)
@@ -334,7 +336,6 @@ class DesktopSync:
         state = self.state()
         state['mode'] = mode
         run_id = 'desktop-' + uuid.uuid4().hex
-        checkpoint = None
         results = dict(state.get('course_results', {}))
         for cid in courses:
             results[str(cid)] = {**results.get(str(cid), {}), 'code': self.label(cid), 'status': 'waiting',
@@ -354,12 +355,7 @@ class DesktopSync:
                 state.update(status='success', finished_at=now(), courses=len(batches),
                              message='示例同步完成；真实课程缓存保持原样。')
                 return
-            from c1_live import DesktopReadClient
-            from sync_checkpoint import Checkpoint
             client = client or self.read_client(budget=140, max_pages=10)
-            checkpoint = Checkpoint(self.wb.root, run_id)
-            for cid in courses:
-                checkpoint.invalidate('course_' + str(cid))
             profile = client.get('/api/v1/users/self/profile')['data']
             self.check_principal(profile.get('id'))
             if type(profile) is not dict or type(profile.get('id')) is not int:
@@ -454,7 +450,6 @@ class DesktopSync:
                                     'principal_id':profile['id']}}
                     change_info = self.apply_batches([batch], run_id, mode, observations=observations,
                                        complete=True, provenance=provenance, rebuild_portal=False)
-                    checkpoint.complete_scope('course_' + str(cid), {'source': 'DESKTOP_LIVE', 'run': run_id}, [])
                     result.update(change_info.get(cid,{}))
                     if 'assignment_groups' in batch:
                         result.update(grading_warning=None, grading_observed_at=observations[cid, 'assignment_groups'])
@@ -462,7 +457,6 @@ class DesktopSync:
                                   assignments=len(batch['assignments']), announcements=len(batch['announcements']),
                                   message='作业与公告已完整更新。')
                 except Exception as save_err:
-                    checkpoint.invalidate('course_' + str(cid))
                     err_code = str(save_err) if isinstance(save_err, ValueError) else type(save_err).__name__
                     result.update(status='failed', retryable=False, failure_code=err_code[:80],
                                   message='这门课程暂时未能保存，上次数据和个人进度已保留。')
@@ -501,7 +495,6 @@ class DesktopSync:
                 with self.wb.lock:
                     build(self.wb.root)
                     self.wb.feed_cache = (None, [])
-            checkpoint.finish()
             finished = now()
             pages_complete = len(success) == len(courses) and not grading_warning and state['failure_code'] != 'calendar_read_failed'
             complete = pages_complete and not calendar_warning
@@ -523,10 +516,6 @@ class DesktopSync:
             if not state['retryable'] and (getattr(client,'terminal',False) or str(error) in ('canvas_auth_failed','credential_unavailable','canvas_rate_limited','account_changed')):
                 state['automatic_stop']='连接需要确认，请检查凭据或 Canvas 状态后重新启用自动同步。'
             message = self.failure(error)
-            if checkpoint:
-                for cid in courses:
-                    if results[str(cid)]['status'] != 'success':
-                        checkpoint.invalidate('course_' + str(cid))
             for cid in courses:
                 result = results[str(cid)]
                 if result['status'] not in ('success', 'failed'):

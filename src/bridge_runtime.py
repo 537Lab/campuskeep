@@ -1,6 +1,8 @@
 """Optional, non-deleting rclone transport; no cloud credentials in this project."""
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,6 +13,11 @@ from urllib.request import getproxies
 from platform_compat import atomic_replace_with_retry, safe_chmod, safe_http_proxies
 from power_state import Deferred, ensure_awake
 import settings
+
+
+def validate_remote(remote):
+    if not isinstance(remote, str) or not re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*:[^\r\n\x00]*", remote):
+        raise ValueError("cloud_remote_invalid")
 
 
 def _binary():
@@ -38,7 +45,9 @@ def _environment():
         env["RCLONE_CONFIG"] = str(settings.expand_user_path(config_file))
     if cloud.get("encrypted_config"):
         helper = Path(__file__).with_name("rclone_password.py")
-        env["RCLONE_PASSWORD_COMMAND"] = '/usr/bin/python3 "' + str(helper) + '"'
+        command = [sys.executable, str(helper)]
+        env["RCLONE_PASSWORD_COMMAND"] = (subprocess.list2cmdline(command) if sys.platform == "win32"
+                                          else " ".join(shlex.quote(arg) for arg in command))
     proxies = safe_http_proxies("https://www.googleapis.com") or {}
     if not proxies:
         for scheme, url in getproxies().items():
@@ -81,6 +90,10 @@ def _progress(stderr, operation):
 def run(args, timeout=1800, profile=None):
     """Run one rclone command, terminating it when the laptop suspends."""
     del profile  # retained for compatibility with the original adapter API
+    if args[0] in ("lsf", "mkdir", "about"):
+        validate_remote(args[1])
+    elif args[0] in ("copy", "check", "copyto"):
+        validate_remote(args[2])
     ensure_awake()
     watched = args[0] in ("copy", "check")
     command = [_binary(), *args]

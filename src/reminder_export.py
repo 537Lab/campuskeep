@@ -119,7 +119,6 @@ def build(root, current=None, *, now, cutoff=None):
         except ValueError as error: native_error = str(error)
     actions = []; payloads = []; imports = {}
     available = view['available'] and prefs['values'] is not None and native_error is None
-    if available and native_status == 'CURRENT_SNAPSHOT': imports = observation_updates(rows, states, native)
     for row, decision in sorted(zip(rows, view['items']), key=lambda pair: pair[0]['key']):
         key = row['key']; n = native.get(key); state = states.get(key, {})
         action = 'skip'; reasons = list(decision['reasons']); payload = None
@@ -131,7 +130,8 @@ def build(root, current=None, *, now, cutoff=None):
         if decision['included'] and 'expired' not in reasons:
             if not available: reasons.append('plan_unavailable')
             elif native_status != 'CURRENT_SNAPSHOT': action = 'upsert'; reasons.append('native_snapshot_required')
-            elif key in imports:
+            elif changes := observation_updates([row], states, native):
+                imports.update(changes)
                 action = 'leave'; reasons.append('native_observation_requires_replan')
             elif state.get('native_missing') or state.get('native_id') and not n:
                 action = 'leave'; reasons.append('native_removed_no_recreate')

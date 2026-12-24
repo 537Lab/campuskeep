@@ -25,30 +25,36 @@ def _escape_applescript(text):
     return str(text or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")[:180]
 
 
+def _clean_toast_text(text):
+    return str(text or "").replace("\x00", "").replace("\r", " ").replace("\n", " ")[:180]
+
+
 def send_os_notification(title, body, *, launch_guard=None):
     """发送系统原生桌面通知（macOS 交由 Swift 宿主 UNUserNotificationCenter 发送应用级通知，避免脚本图标；Windows 使用 Toast）。"""
-    safe_title = _escape_applescript(title or "CampusKeep")
-    safe_body = _escape_applescript(body or "")
     if sys.platform == "darwin":
         # macOS 原生应用内统一通过 Swift 宿主 UNUserNotificationCenter 投递应用通知（带 CampusKeep 图标），
         # 不再调用 osascript（否则系统通知会显示脚本编辑器图标）。
         return True
     if sys.platform == "win32":
         try:
+            # 不可信文本一律经环境变量传入，绝不拼入 PowerShell 脚本（阻断弯引号 ‘ ’ ‚ ‛ 等定界符注入）
+            toast_title = _clean_toast_text(title or "CampusKeep")
+            toast_body = _clean_toast_text(body or "")
             ps = (
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
                 "$t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
                 "$n = $t.GetElementsByTagName('text');"
-                f"$n.Item(0).AppendChild($t.CreateTextNode('{safe_title.replace(chr(39), '')}')) > $null;"
-                f"$n.Item(1).AppendChild($t.CreateTextNode('{safe_body.replace(chr(39), '')}')) > $null;"
+                "$n.Item(0).AppendChild($t.CreateTextNode($env:CK_NOTIFY_TITLE)) > $null;"
+                "$n.Item(1).AppendChild($t.CreateTextNode($env:CK_NOTIFY_BODY)) > $null;"
                 "$toast = [Windows.UI.Notifications.ToastNotification]::new($t);"
                 "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('CampusKeep').Show($toast);"
             )
             from platform_compat import windows_system_exe
             argv = [windows_system_exe("powershell.exe"), "-NoProfile", "-Command", ps]
+            run_env = dict(os.environ, CK_NOTIFY_TITLE=toast_title, CK_NOTIFY_BODY=toast_body)
             guard = launch_guard(argv) if callable(launch_guard) else nullcontext()
             with guard:
-                res = subprocess.run(argv, timeout=8, check=False, capture_output=True)
+                res = subprocess.run(argv, timeout=8, check=False, capture_output=True, env=run_env)
             return res.returncode == 0
         except Exception:
             return False

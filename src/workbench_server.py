@@ -27,6 +27,8 @@ from classroom_library import Library
 from native_reminders import Bridge
 from change_feed import feed
 from news_timeline import build_timeline
+from exam_authority import build_exam_authority
+from submission_guard import build_submission_guards, check_submission_candidate
 from assignment_workflow import project as project_assignment_workflow
 from study_briefs import Worker,enrich,automatic_target
 from power_state import lid_state
@@ -39,7 +41,7 @@ import reminder_preferences
 import reminder_policy
 import reminder_local_candidates
 from local_files import Catalog, history_snapshot
-from study_portal import completed_source_generation, STALE_HOURS
+from study_portal import completed_source_generation, STALE_HOURS, plain
 from settings import APP_BUNDLE_NAME, APP_EXECUTABLE_NAME, config_path, data_root, load_config, user_home, canvas_url
 def _web_root():
     if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
@@ -56,6 +58,42 @@ RUNNING_PYTHON_SHA=hashlib.sha256(Path(sys.executable).resolve().read_bytes()).h
 
 def default_native_binary():
     return user_home()/'Applications'/APP_BUNDLE_NAME/'Contents'/'MacOS'/APP_EXECUTABLE_NAME
+
+def exam_history(connection, items):
+    """Read Canvas events and earlier assignment/notice revisions with endpoint timestamps."""
+    records = []
+    for scope, kind, oid, body, seen in connection.execute(
+            "SELECT scope,kind,id,body,last_seen FROM objects "
+            "WHERE kind IN ('calendar','calendar_events') AND state IN ('visible','locked')"):
+        event = json.loads(body)
+        if not isinstance(event, dict) or not isinstance(event.get('title'), str):
+            raise ValueError('calendar_event_invalid')
+        context = event.get('context_code') or scope
+        if not isinstance(context, str) or not context.startswith('course_') or scope not in ('account', context):
+            continue
+        fields = {k: event[k] for k in ('title','start_at','end_at','location_name','updated_at')
+                  if isinstance(event.get(k), str)}
+        records.append(dict(fields, scope=context, kind=kind, key=f'{scope}/{kind}/{oid}',
+                            last_seen=seen, text=plain(event.get('description'))))
+    if connection.execute("SELECT name FROM sqlite_master WHERE name='observation_times'").fetchone():
+        for scope, kind, oid, body, seen in connection.execute("""
+                SELECT c.scope,c.kind,c.id,c.after,o.observed_at
+                FROM changes c JOIN observation_times o USING(run,scope,kind)
+                JOIN (SELECT scope,kind,id,max(rowid) AS latest FROM changes
+                      WHERE kind IN ('announcements','assignments') AND after IS NOT NULL
+                      GROUP BY scope,kind,id) USING(scope,kind,id)
+                WHERE c.rowid < latest AND c.after IS NOT NULL
+                ORDER BY c.rowid"""):
+            key = f'{scope}/{kind}/{oid}'
+            if key not in items:
+                continue
+            old = json.loads(body)
+            title = old.get('title') or old.get('name')
+            text = plain(old.get('message', old.get('description')))
+            if isinstance(title, str):
+                records.append(dict(scope=scope, kind=kind, key=key, title=title, text=text,
+                                    last_seen=seen, historical=True))
+    return records
 
 class Workbench:
     def __init__(self,root,recordings,binary):
@@ -194,10 +232,12 @@ class Workbench:
         news=[dict(n,**{k:by_source[n['source']][k] for k in ('policy','brief','action_steps','content_hash','brief_retry','key')}) if n.get('source') in by_source else enrich(self.root,n,priorities.get(n['key']),checks.get(n['key'])) for n in source_news]
         announcements=[i for i in items.values() if i['kind']=='announcements']
         timeline=[]
+        history=[]
         if news_status['status']=='AVAILABLE':
             try:
                 with history_snapshot(self.root) as connection:
                     timeline=build_timeline(connection,announcements,news,set(self.store.setting('seen_news',[])))
+                    history=exam_history(connection, items)
             except (sqlite3.Error,OSError,ValueError,KeyError,TypeError):
                 news_status={'status':'UNAVAILABLE','note':'时间索引暂时不可读取，数量与时间未知；来源和个人数据保留。 / Timeline unavailable; source and personal data retained.'}
         # 同一 Workbench 进程内若 history.sqlite3（含 WAL）未变且在 300 秒窗口内，复用只读 Catalog 快照，避免操作按钮触发重复全盘 lstat
@@ -220,9 +260,16 @@ class Workbench:
         for row in items.values():row['local_files']=files.association(row['key'],row)
         for row in news:row['local_files']=files.association(row.get('key'),items.get(row.get('key')))
         for row in timeline:row['local_files']=files.association(row.get('key'),items.get(row.get('key')))
+        indexed = index.get('items', [])
+        guards = build_submission_guards(i for i in indexed if i['kind'] == 'assignments')
+        for task in tasks:
+            if task['key'] in guards:
+                task['submission_guard'] = guards[task['key']]
+        cards = build_exam_authority(indexed + history)
+        courses = [dict(c, exam_authority=cards.get(c.get('scope'), [])) for c in index.get('courses', [])]
         project_assignment_workflow(self.root,items,tasks,news,timeline,canvas_url(),files)
         result = {'source_index_status':index_status,'local_files':files.view(),'news_status':news_status,'news_timeline':timeline,'tasks':tasks,'news':news,'announcements':announcements,
-                'candidates':self.store.candidates(),'decks':index.get('decks',[]),'courses':index.get('courses',[]),
+                'candidates':self.store.candidates(),'decks':index.get('decks',[]),'courses':courses,
                 'lectures':recordings['rows'],'lecture_error':recordings['error'],'lecture_state':recordings['state'],'jobs':self.jobs(),'now':iso(time.time()),
                 'health':{k:load(self.root/(k+'.json')) for k in ['RUN_RESULT','LAST_COMPLETED_RUN','SOURCE_GENERATION','CLOUD_RESULT','SCHEDULE_STATE','SYNC_PROGRESS','NOTIFICATION_STATUS','RETRY_STATE']},
                 'offline_replay':load(self.root/'OFFLINE_REPLAY.json'),
@@ -298,8 +345,9 @@ class Workbench:
             if name=='pause':
                 row=self.library.get(key)
                 if row.get('output'):(Path(row['output'])/'暂停.json').write_text(json.dumps({'reason':'user_paused','at':iso(time.time())}),encoding='utf-8')
-                for job in self.jobs():
-                    if job['kind']=='transcribe' and job['target']==key and job['status'] in ('queued','running','deferred'):self.job_state(job['id'],'paused')
+                with self.store.db() as c:
+                    c.execute("""update jobs set status='paused',updated=?,result='{}'
+                                 where kind='transcribe' and target=? and status in ('queued','running','deferred')""",(time.time(),key))
                 if self.job and self.job['target']==key and self.process:self.process.terminate()
                 return {'ok':True}
             if name in ('authorize', 'reminders_plan'):return self.bridge.plan()
@@ -340,8 +388,9 @@ class Workbench:
         last_native=last_notify=last_briefs_publish=0
         self.briefs.start()
         # Only jobs owned by this queue are resumed after a server restart.
-        for j in self.jobs():
-            if j['status']=='running':self.job_state(j['id'],'deferred',{'reason':'server_restarted'})
+        with self.store.db() as c:
+            c.execute("update jobs set status='deferred',updated=?,result=? where status='running'",
+                      (time.time(),json.dumps({'reason':'server_restarted'})))
         while not self.closed:
             try:
                 self.step()
@@ -364,7 +413,8 @@ class Workbench:
                     if self.job['kind']=='transcribe' and lid_state()=='closed':self.process.terminate();self.job_state(self.job['id'],'deferred',{'reason':'lid_closed'})
                     return
                 job=self.job;code=self.process.returncode
-                state=next(j for j in self.jobs() if j['id']==job['id'])['status']
+                with self.store.db() as c:
+                    state=c.execute('select status from jobs where id=?',(job['id'],)).fetchone()[0]
                 if state not in ('paused','deferred'):
                     result={'exit_code':code}
                     if job['kind']=='publish' and code==0:
@@ -390,9 +440,13 @@ class Workbench:
                     self.job_state(job['id'],'done' if code==0 else ('paused' if code==77 else ('deferred' if code in (75,76) else 'failed')),result)
                 self.process=None;self.job=None;self.library.cache.clear()
             if lid_state()=='closed':return
-            jobs=[j for j in self.jobs() if j['status']=='queued' or j['status']=='deferred' and time.time()-j['updated']>60]
-            if not jobs:return
-            job=jobs[-1]
+            with self.store.db() as c:
+                c.row_factory=sqlite3.Row
+                row=c.execute("""select id,kind,target,updated from jobs
+                                 where status='queued' or (status='deferred' and updated<?)
+                                 order by created asc limit 1""",(time.time()-60,)).fetchone()
+            if row is None:return
+            job=dict(row)
             if job['kind']=='authorize':
                 # Retained legacy queue jobs cannot install/apply implicitly.
                 self.job_state(job['id'],'failed',{'status':'reviewed_plan_required'});return
@@ -579,7 +633,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():return self.reply(403,{'error':'invalid_host'})
         q=urllib.parse.urlsplit(self.path);args=urllib.parse.parse_qs(q.query);wb=self.server.wb
-        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/ping','/api/identity','/api/state','/api/live-status','/api/preferences','/api/settings','/api/calendar.ics'):
+        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/ping','/api/identity','/api/state','/api/live-status','/api/preferences','/api/settings','/api/calendar.ics','/api/material-ledger'):
             return self.reply(403,{'error':'rc_offline_operation_disabled'})
         try:
             if q.path=='/api/calendar.ics':
@@ -601,6 +655,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if q.path=='/api/integration-settings':return self.reply(200,wb.integrations.snapshot())
             if q.path=='/api/preferences':return self.reply(200,ui_preferences.snapshot())
             if q.path=='/api/settings':return self.reply(200,wb.settings_overview())
+            if q.path=='/api/material-ledger':
+                course=(args.get('course') or [None])[0]
+                if course is not None and not re.fullmatch(r'course_[1-9][0-9]{0,19}', course):
+                    return self.reply(400,{'error':'invalid_course_scope'})
+                from material_ledger import build_material_ledger
+                return self.reply(200, build_material_ledger(wb.root, course_scope=course))
             if q.path.startswith('/docs/'):
                 page=documentation_page(q.path[len('/docs/'):],Path(__file__).parent)
                 return self.reply(404,{'error':'not_found'}) if page is None else self.reply(200,page,'text/html; charset=utf-8')
@@ -612,57 +672,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if cache_lock is None:
                     cache_lock = threading.Lock()
                     self.server._state_response_lock = cache_lock
-                with cache_lock:
-                    epoch_before = getattr(self.server, '_state_epoch', 0)
                 fingerprint_fn = (getattr(wb, '_state_response_fingerprint', None)
                                   or getattr(wb, '_overview_fingerprint', None))
-                fp_before = fingerprint_fn() if callable(fingerprint_fn) else None
                 view = 'compact' if (args.get('view') or [''])[0] == 'compact' else 'full'
-                with cache_lock:
-                    cache = getattr(self.server, '_state_response_cache', None)
-                    if cache is None:
-                        cache = OrderedDict()
-                        self.server._state_response_cache = cache
-                    stale_epoch = getattr(self.server, '_state_epoch', 0) != epoch_before
-                    cache_key = (epoch_before, fp_before, view)
-                    cached = cache.get(cache_key) if fp_before and not stale_epoch else None
-                    # Memory state and time-dependent projections can change
-                    # without touching any of the fingerprinted source files.
-                    wall = time.time()
-                    entry = (cached[1] if cached is not None and time.monotonic() - cached[0] < 1
-                             and cached[2] <= wall < cached[3] else None)
+                for attempt in range(3):
+                    with cache_lock:
+                        epoch_before = getattr(self.server, '_state_epoch', 0)
+                    fp_before = fingerprint_fn() if callable(fingerprint_fn) else None
+                    with cache_lock:
+                        cache = getattr(self.server, '_state_response_cache', None)
+                        if cache is None:
+                            cache = OrderedDict()
+                            self.server._state_response_cache = cache
+                        stale_epoch = getattr(self.server, '_state_epoch', 0) != epoch_before
+                        cache_key = (epoch_before, fp_before, view)
+                        cached = cache.get(cache_key) if fp_before and not stale_epoch else None
+                        # Memory state and time-dependent projections can change
+                        # without touching any of the fingerprinted source files.
+                        wall = time.time()
+                        entry = (cached[1] if cached is not None and time.monotonic() - cached[0] < 1
+                                 and cached[2] <= wall < cached[3] else None)
+                        if entry is not None:
+                            cache.move_to_end(cache_key)
+                            self.server._state_response_cache_hits = getattr(self.server, '_state_response_cache_hits', 0) + 1
+                    if stale_epoch and attempt < 2:
+                        continue
                     if entry is not None:
-                        cache.move_to_end(cache_key)
-                        self.server._state_response_cache_hits = getattr(self.server, '_state_response_cache_hits', 0) + 1
-                if stale_epoch:
-                    return self.do_GET()
-                if entry is not None:
-                    return self.reply_state(entry)
+                        return self.reply_state(entry)
 
-                view_data = wb.overview()
-                if view == 'compact':
-                    view_data = compact_state_view(view_data)
-                json_bytes = json.dumps(view_data, ensure_ascii=False).encode('utf-8')
-                gzip_bytes = None
-                if len(json_bytes) > 4096:
-                    import gzip
-                    gzip_bytes = gzip.compress(json_bytes, compresslevel=1)
-                etag = '"' + hashlib.sha256(json_bytes).hexdigest()[:16] + '"'
-                entry = (json_bytes, gzip_bytes, etag)
-                fp_after = fingerprint_fn() if callable(fingerprint_fn) else None
-                with cache_lock:
-                    epoch_after = getattr(self.server, '_state_epoch', 0)
-                    if (fp_before and fp_before == fp_after and epoch_before == epoch_after):
-                        expires = min(wall + 1, view_data.get('next_task_change_at') or float('inf'))
-                        cache[cache_key] = (time.monotonic(), entry, wall, expires)
-                        cache.move_to_end(cache_key)
-                        while len(cache) > 4:
-                            cache.popitem(last=False)
-                with cache_lock:
-                    stale_before_reply = getattr(self.server, '_state_epoch', 0) != epoch_before
-                if stale_before_reply:
-                    return self.do_GET()
-                return self.reply_state(entry)
+                    view_data = wb.overview()
+                    if view == 'compact':
+                        view_data = compact_state_view(view_data)
+                    json_bytes = json.dumps(view_data, ensure_ascii=False).encode('utf-8')
+                    gzip_bytes = None
+                    if len(json_bytes) > 4096:
+                        import gzip
+                        gzip_bytes = gzip.compress(json_bytes, compresslevel=1)
+                    etag = '"' + hashlib.sha256(json_bytes).hexdigest()[:16] + '"'
+                    entry = (json_bytes, gzip_bytes, etag)
+                    fp_after = fingerprint_fn() if callable(fingerprint_fn) else None
+                    with cache_lock:
+                        epoch_after = getattr(self.server, '_state_epoch', 0)
+                        if (fp_before and fp_before == fp_after and epoch_before == epoch_after):
+                            expires = min(wall + 1, view_data.get('next_task_change_at') or float('inf'))
+                            cache[cache_key] = (time.monotonic(), entry, wall, expires)
+                            cache.move_to_end(cache_key)
+                            while len(cache) > 4:
+                                cache.popitem(last=False)
+                        stale_before_reply = getattr(self.server, '_state_epoch', 0) != epoch_before
+                    if stale_before_reply and attempt < 2:
+                        continue
+                    return self.reply_state(entry)
             if q.path=='/api/lecture':return self.reply(200,wb.library.analyze(args['id'][0]))
             if q.path=='/media':
                 if OFFLINE_RC:return self.reply(403,{'error':'rc_offline_operation_disabled'})
@@ -753,12 +813,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.path!='/api/action':return self.reply(404,{'error':'not_found'})
             raw_body=self.rfile.read(length)
             body=json.loads(raw_body)
+            if not isinstance(body, dict):
+                raise ValueError('invalid_action_body')
             if isinstance(body,dict) and body.get('action')=='timetable_import_ics':
                 ics_val=body.get('ics_text','')
                 if not isinstance(ics_val,str) or len(ics_val.encode('utf-8'))>1048576:
                     raise ValueError('request_size')
             elif length>100000:
                 raise ValueError('request_size')
+            if isinstance(body, dict) and body.get('action') == 'check_submission_candidate':
+                name, size = body.get('filename'), body.get('size_bytes')
+                if not isinstance(name, str) or not name or type(size) is not int or size < 0:
+                    raise ValueError('invalid_file_metadata')
+                index, _ = source_index(self.server.wb.root/'assistant_shared/STUDY_INDEX.json')
+                task = next((i for i in index.get('items', []) if i['kind'] == 'assignments' and i['key'] == body.get('key')), None)
+                if task is None:
+                    raise ValueError('source_not_found')
+                return self.reply(200, check_submission_candidate(task, name, size))
             try:
                 result = self.server.wb.action(body)
             finally:
@@ -816,22 +887,48 @@ def service_identity(root,no_background):
             'root_identity':path_identity(root),'config_identity':path_identity(config_path()),
             'no_background':bool(no_background)}
 
-def _reclaim_orphan_writer(root_path):
+def _is_campuskeep_writer_process(pid):
+    """确认目标 PID 仍属于 CampusKeep workbench_server，防止 PID 复用误杀无关进程。"""
+    try:
+        proc = subprocess.run(
+            ['ps', '-o', 'command=', '-p', str(pid)],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        cmd = (proc.stdout or '').strip()
+        return proc.returncode == 0 and 'workbench_server' in cmd
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _reclaim_orphan_writer(root_path, lock_fd=None):
     """若上次桌面宿主异常退出留下孤儿后台进程占锁，安全回收同用户孤儿进程以便恢复启动。"""
     if sys.platform == 'win32':
         return False
-    rt_path = Path(root_path).parent / 'logs' / 'runtime.json'
-    if not rt_path.is_file():
-        return False
-    try:
-        rt = json.loads(rt_path.read_text(encoding='utf-8'))
-        old_pid = int(rt.get('pid') or 0)
-        old_ppid = int(rt.get('parent_pid') or 0)
-    except Exception:
-        return False
+    old_pid = 0
+    old_ppid = 0
+    if lock_fd is not None:
+        try:
+            raw_lock = os.pread(lock_fd, 128, 0).decode('utf-8', 'ignore').strip()
+            parts = raw_lock.split(':')
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                old_pid, old_ppid = int(parts[0]), int(parts[1])
+        except OSError:
+            pass
+    if old_pid <= 1:
+        rt_path = Path(root_path).parent / 'logs' / 'runtime.json'
+        if not rt_path.is_file():
+            return False
+        try:
+            rt = json.loads(rt_path.read_text(encoding='utf-8'))
+            if rt.get('root_identity') != path_identity(root_path):
+                return False
+            old_pid = int(rt.get('pid') or 0)
+            old_ppid = int(rt.get('parent_pid') or 0)
+        except Exception:
+            return False
     if old_pid <= 1 or old_pid == os.getpid():
         return False
-    # 若原宿主父进程依然存活，说明另一正常实例正在运行，绝不抢占
+    # 若原宿主父进程依然存活，说明另一正常实例正在运行或正在启动，绝不抢占
     if old_ppid > 1:
         try:
             os.kill(old_ppid, 0)
@@ -840,7 +937,9 @@ def _reclaim_orphan_writer(root_path):
             pass
         except PermissionError:
             return False
-    # 确认旧进程仍存活且属当前用户后发送 SIGTERM 释放锁
+    if not _is_campuskeep_writer_process(old_pid):
+        return False
+    # 确认旧进程仍存活且确属当前用户 CampusKeep 服务后发送 SIGTERM 释放锁
     try:
         os.kill(old_pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError, OSError):
@@ -914,11 +1013,17 @@ def writer_lease(root):
             raise ValueError('unsafe_workbench_writer_lock')
         try:lock_file(handle,exclusive=True,nonblocking=True)
         except BlockingIOError:
-            if _reclaim_orphan_writer(root):
+            if _reclaim_orphan_writer(root, lock_fd=handle):
                 try:lock_file(handle,exclusive=True,nonblocking=True)
                 except BlockingIOError:raise RuntimeError('workbench_writer_already_running') from None
             else:
                 raise RuntimeError('workbench_writer_already_running') from None
+        try:
+            os.ftruncate(handle, 0)
+            os.lseek(handle, 0, os.SEEK_SET)
+            os.write(handle, f"{os.getpid()}:{os.getppid()}\n".encode('ascii'))
+        except OSError:
+            pass
         yield
     finally:
         if handle is not None:os.close(handle)

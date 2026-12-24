@@ -18,7 +18,7 @@ import re
 import sqlite3
 import stat
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 SOURCE_SPECS = (
     ('campuskeep', '原 CampusKeep / Original CampusKeep', 'Library/Application Support/CampusKeep/data'),
@@ -65,11 +65,15 @@ def _path(value):
     return path
 
 
-def _ro(path):
+def _check_db_file(path):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError('legacy_unsafe_file')
-    db = sqlite3.connect('file:' + quote(str(path)) + '?mode=ro', uri=True, timeout=10)
+
+
+def _ro(path):
+    _check_db_file(path)
+    db = sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=10)
     db.execute('PRAGMA query_only=ON')
     return db
 
@@ -249,9 +253,9 @@ class LegacyImporter:
             raise ValueError('legacy_target_is_source')
 
     def _save(self, name, value):
-        self.private.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.private.is_symlink():
+        if self.private.resolve() != self.private:
             raise ValueError('legacy_symlink_path')
+        self.private.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.private / name
         if path.is_symlink():
             raise ValueError('legacy_symlink_path')
@@ -374,6 +378,7 @@ class LegacyImporter:
         if any(r['status'] not in ('safe-new', 'conflict') for r in selected.values()):
             raise ValueError('legacy_unidentified_or_present')
         receipt_id = _digest([snapshot_id, actions])
+        _check_db_file(_path(self.path))
         with closing(sqlite3.connect(self.path, timeout=20)) as db:
             db.execute('BEGIN IMMEDIATE')
             exists = db.execute("SELECT name FROM sqlite_master WHERE name='legacy_import_receipts'").fetchone()
@@ -444,6 +449,7 @@ class LegacyImporter:
     def undo(self, receipt_id):
         if not re.fullmatch('[a-f0-9]{64}', str(receipt_id)):
             raise ValueError('legacy_invalid_receipt')
+        _check_db_file(_path(self.path))
         with closing(sqlite3.connect(self.path, timeout=20)) as db:
             db.execute('BEGIN IMMEDIATE')
             _schema(db, 'legacy_import_receipts', ('id', 'body'))

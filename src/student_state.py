@@ -124,44 +124,59 @@ def observations(root, origin):
                 binding = db.execute('select run,snapshot_hash,raw_index from assignment_bindings where scope=? and kind=? and id=? and object_hash=? order by rowid desc limit 1', (scope,'assignments',oid,digest)).fetchone()
                 if not binding: continue
                 run, snapshot, index = binding
+                if not isinstance(scope, str) or not scope.startswith('course_') or not scope[7:].isdigit():
+                    continue
+                if not isinstance(snapshot, str) or len(snapshot) != 64 or any(c not in '0123456789abcdef' for c in snapshot):
+                    continue
                 identity = (run,scope,snapshot)
                 if identity not in proofs:
                     proof = {'valid':False}
                     proofs[identity]=proof
-                    evidence = db.execute('select body from rc2_source_evidence where run=? and scope=?',(run,scope)).fetchone()
-                    observation = db.execute('select t.observed_at,o.snapshot_hash,c.complete from observation_times t join observations o using(run,scope,kind) join observation_coverage c using(run,scope,kind) where t.run=? and t.scope=? and t.kind=?',(run,scope,'assignments')).fetchone()
-                    if not evidence or not observation or observation[1]!=snapshot or observation[2]!=1: continue
                     try:
-                        evidence=json.loads(evidence[0])
-                    except (ValueError, TypeError):
-                        record['reason']='unreadable_requester_evidence'; continue
-                    contract=evidence.get('assignment_contract',{})
-                    principal=evidence.get('authenticated_profile_id')
-                    if not (contract.get('version')=='rc52' and contract.get('submission_included') is True
-                            and contract.get('override_assignment_dates') is True and contract.get('principal_stable') is True
-                            and type(principal) is int and contract.get('principal_id')==principal
-                            and int(scope[7:]) in evidence.get('confirmed_courses',[])): continue
-                    receipts=evidence.get('requests',[])
-                    profiles=[r for r in receipts if urlsplit(r.get('url','')).path=='/api/v1/users/self/profile']
-                    relevant=[r for r in receipts if urlsplit(r.get('url','')).path==f'/api/v1/courses/{scope[7:]}/assignments']
-                    if len(profiles)!=2 or not relevant: continue
-                    urls=[urlsplit(r.get('url','')) for r in profiles+relevant]
-                    expected=urlsplit(origin)
-                    if any((u.scheme,u.netloc)!=(expected.scheme,expected.netloc) for u in urls): continue
-                    query=parse_qs(urlsplit(relevant[0]['url']).query)
-                    if query.get('override_assignment_dates')!=['true'] or 'submission' not in query.get('include[]',[]): continue
-                    if any(r.get('status')!=200 or not isinstance(r.get('sha256'),str) for r in profiles+relevant): continue
-                    at=epoch(observation[0]); pre=epoch(profiles[0].get('observed_at')); post=epoch(profiles[-1].get('observed_at'))
-                    if at is None or pre is None or post is None or not pre<=at<=post: continue
-                    path=Path(root)/'raw'/scope/'assignments'/(snapshot+'.json')
-                    try:
-                        snapshot_bytes=path.read_bytes()
-                        payload=json.loads(snapshot_bytes)
-                    except (OSError, ValueError):
-                        record['reason']='unreadable_assignment_snapshot'; continue
-                    if hashlib.sha256(snapshot_bytes).hexdigest()!=snapshot: continue
-                    if not isinstance(payload,list): continue
-                    proof.update(valid=True, payload=payload, principal=principal, observed_at=observation[0], run=run)
+                        evidence_row = db.execute('select body from rc2_source_evidence where run=? and scope=?',(run,scope)).fetchone()
+                        observation = db.execute('select t.observed_at,o.snapshot_hash,c.complete from observation_times t join observations o using(run,scope,kind) join observation_coverage c using(run,scope,kind) where t.run=? and t.scope=? and t.kind=?',(run,scope,'assignments')).fetchone()
+                        if not evidence_row or not observation or observation[1]!=snapshot or observation[2]!=1: continue
+                        try:
+                            evidence=json.loads(evidence_row[0])
+                        except (ValueError, TypeError):
+                            record['reason']='unreadable_requester_evidence'; continue
+                        if not isinstance(evidence, dict):
+                            record['reason']='unreadable_requester_evidence'; continue
+                        contract=evidence.get('assignment_contract')
+                        confirmed_courses=evidence.get('confirmed_courses')
+                        principal=evidence.get('authenticated_profile_id')
+                        if not (isinstance(contract, dict) and isinstance(confirmed_courses, list)
+                                and contract.get('version')=='rc52' and contract.get('submission_included') is True
+                                and contract.get('override_assignment_dates') is True and contract.get('principal_stable') is True
+                                and type(principal) is int and contract.get('principal_id')==principal
+                                and int(scope[7:]) in confirmed_courses): continue
+                        receipts=evidence.get('requests')
+                        if not isinstance(receipts, list): continue
+                        valid_receipts=[r for r in receipts if isinstance(r, dict) and isinstance(r.get('url'), str)]
+                        profiles=[r for r in valid_receipts if urlsplit(r['url']).path=='/api/v1/users/self/profile']
+                        relevant=[r for r in valid_receipts if urlsplit(r['url']).path==f'/api/v1/courses/{scope[7:]}/assignments']
+                        if len(profiles)!=2 or not relevant: continue
+                        urls=[urlsplit(r['url']) for r in profiles+relevant]
+                        expected=urlsplit(origin)
+                        if any((u.scheme,u.netloc)!=(expected.scheme,expected.netloc) for u in urls): continue
+                        query=parse_qs(urlsplit(relevant[0]['url']).query)
+                        if query.get('override_assignment_dates')!=['true'] or 'submission' not in query.get('include[]',[]): continue
+                        if any(r.get('status')!=200 or not isinstance(r.get('sha256'),str) for r in profiles+relevant): continue
+                        at=epoch(observation[0]); pre=epoch(profiles[0].get('observed_at')); post=epoch(profiles[-1].get('observed_at'))
+                        if at is None or pre is None or post is None or not pre<=at<=post: continue
+                        path=Path(root)/'raw'/scope/'assignments'/(snapshot+'.json')
+                        try:
+                            if path.is_symlink() or not path.resolve().is_relative_to((Path(root)/'raw').resolve()):
+                                record['reason']='unreadable_assignment_snapshot'; continue
+                            snapshot_bytes=path.read_bytes()
+                            payload=json.loads(snapshot_bytes)
+                        except (OSError, ValueError):
+                            record['reason']='unreadable_assignment_snapshot'; continue
+                        if hashlib.sha256(snapshot_bytes).hexdigest()!=snapshot: continue
+                        if not isinstance(payload,list): continue
+                        proof.update(valid=True, payload=payload, principal=principal, observed_at=observation[0], run=run)
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
+                        continue
                 proof=proofs[identity]
                 if not proof['valid'] or proof['observed_at']!=seen: continue
                 payload=proof['payload']
@@ -172,12 +187,14 @@ def observations(root, origin):
         pass
     try:
         sync=json.loads((Path(root)/'DESKTOP_SYNC.json').read_text(encoding="utf-8"))
-        results=sync.get('course_results',{})
-        for key,record in records.items():
-            latest=results.get(key.split('/')[0][7:],{})
-            record['refresh_incomplete']=bool(latest.get('status') in ('failed','waiting','reading','collected')
-                and (epoch(sync.get('started_at')) or 0)>(epoch(record.get('observed_at')) or 0))
-    except (OSError,ValueError,TypeError):
+        results=sync.get('course_results') if isinstance(sync, dict) else None
+        if isinstance(results, dict):
+            for key,record in records.items():
+                latest=results.get(key.split('/')[0][7:])
+                if not isinstance(latest, dict): continue
+                record['refresh_incomplete']=bool(latest.get('status') in ('failed','waiting','reading','collected')
+                    and (epoch(sync.get('started_at')) or 0)>(epoch(record.get('observed_at')) or 0))
+    except (OSError,ValueError,TypeError,AttributeError):
         pass
     return records
 

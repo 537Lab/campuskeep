@@ -137,7 +137,8 @@ def source(root, key):
     if not match:
         raise ValueError('ai_source_unavailable')
     try:
-        with closing(sqlite3.connect('file:' + str(Path(root)/'history.sqlite3') + '?mode=ro', uri=True)) as db:
+        uri = Path(root).resolve().joinpath('history.sqlite3').as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
             row = db.execute('select body,hash,last_seen from objects where scope=? and kind=? and id=?', match.groups()).fetchone()
         if not row or len(row[0]) > 1048576 or hashlib.sha256(row[0].encode()).hexdigest() != row[1]:
             raise ValueError('ai_source_unavailable')
@@ -337,10 +338,14 @@ class Organizer:
         self.batch_lock = threading.Lock()
         self.batch_state = {'status': 'idle', 'done': 0, 'total': 0, 'succeeded': 0, 'failed': 0, 'message': ''}
         self.oauth = OAuthManager(wb.root)
+        self._settings_generation = 0
 
-    def _activate_oauth_provider(self, provider):
+    def _activate_oauth_provider(self, provider, generation=None):
         meta = OAUTH_PROVIDERS[provider]
-        with self.wb.lock:
+        with self.exclusive(), self.wb.lock:
+            # OAuthManager already stored the login. Respect later settings changes.
+            if generation is not None and generation != self._settings_generation:
+                return
             saved = self.wb.store.setting(SETTINGS_KEY, {})
             config = {k: copy.deepcopy(saved.get(k, default)) for k, default in DEFAULTS.items()}
             config['enabled'] = True
@@ -352,6 +357,7 @@ class Organizer:
             config['connection'] = {'status': 'untested'}
             config['_credential_service'] = service(config)
             self.wb.store.set_setting(SETTINGS_KEY, config)
+            self._settings_generation += 1
 
     def oauth_start(self, body):
         if body.get('consent') is not True:
@@ -360,10 +366,12 @@ class Organizer:
         region = str(body.get('region') or 'global')
         if region not in ('global', 'cn'):
             region = 'global'
+        with self.wb.lock:
+            generation = self._settings_generation
         res = self.oauth.start_login(
             provider,
             region=region,
-            on_complete=lambda p, _rec: self._activate_oauth_provider(p),
+            on_complete=lambda p, _rec: self._activate_oauth_provider(p, generation),
         )
         return {'ok': True, 'ai_settings': self.snapshot(), 'oauth': res['oauth']}
 
@@ -381,13 +389,14 @@ class Organizer:
 
     def oauth_disconnect(self, body):
         provider = str(body.get('provider') or '')
-        res = self.oauth.disconnect(provider)
-        with self.wb.lock:
+        with self.exclusive(), self.wb.lock:
+            res = self.oauth.disconnect(provider)
             saved = self.wb.store.setting(SETTINGS_KEY, {})
             if saved.get('provider') == provider:
                 saved['enabled'] = False
                 saved['connection'] = {'status': 'untested'}
                 self.wb.store.set_setting(SETTINGS_KEY, saved)
+            self._settings_generation += 1
         return {'ok': True, 'ai_settings': self.snapshot(), 'oauth': res['oauth']}
 
     def batch_snapshot(self):
@@ -493,6 +502,7 @@ class Organizer:
                 config['connection'] = {'status': 'untested'}
             config['_credential_service'] = service(config)
             self.wb.store.set_setting(SETTINGS_KEY, config)
+            self._settings_generation += 1
         return {'ok': True, 'ai_settings': self.snapshot()}
 
     def secret(self, config):
@@ -516,7 +526,7 @@ class Organizer:
             config = self.snapshot()
             if not config['enabled']:
                 raise ValueError('ai_disabled')
-            # 若测试请求携带表单刚选中的模型/思考强度/加速模式，优先按用户最新选择测试并落盘
+            # 仅在连接测试成功后保存表单中的试用选项。
             req_model = str(body.get('model') or '').strip()
             if req_model and len(req_model) <= 200 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/@+-]*', req_model):
                 config['model'] = req_model
@@ -555,9 +565,12 @@ class Organizer:
                     config['credential_status'] = 'present'
             except Exception as error:
                 connection = {'status': 'failed', 'at': now(), 'message': self.error(error)}
-            config['connection'] = connection
-            config['_credential_service'] = service(config)
             with self.wb.lock:
+                if connection['status'] == 'failed':
+                    config = self.wb.store.setting(SETTINGS_KEY, {})
+                else:
+                    config['_credential_service'] = service(config)
+                config['connection'] = connection
                 self.wb.store.set_setting(SETTINGS_KEY, config)
         return {'ok': connection['status'] != 'failed', 'ai_settings': self.snapshot()}
 
@@ -767,9 +780,10 @@ class Organizer:
                 if cached['status'] == 'ready':
                     result = dict(cached, refresh_error=self.error(error))
             with self.wb.lock:
-                scopes = self.wb.store.setting(SCOPE_KEY, {})
-                scopes[item['key']] = item['selection']
-                self.wb.store.set_setting(SCOPE_KEY, scopes)
+                if result['status'] == 'ready' and not result.get('refresh_error'):
+                    scopes = self.wb.store.setting(SCOPE_KEY, {})
+                    scopes[item['key']] = item['selection']
+                    self.wb.store.set_setting(SCOPE_KEY, scopes)
                 cache = self.wb.store.setting(CACHE_KEY, {})
                 cache[identity] = result
                 # Bounded derived cache only; never touches original source or personal state.
@@ -801,7 +815,8 @@ class Organizer:
                 cached_failures = 0
                 with self.wb.lock:
                     selected_pdfs = self.wb.store.setting(SCOPE_KEY, {})
-                with closing(sqlite3.connect('file:' + str(Path(self.wb.root) / 'history.sqlite3') + '?mode=ro', uri=True)) as db:
+                uri = Path(self.wb.root).resolve().joinpath('history.sqlite3').as_uri() + '?mode=ro'
+                with closing(sqlite3.connect(uri, uri=True)) as db:
                     placeholders = ','.join('?' for _ in kinds)
                     rows = db.execute(
                         f'select scope, kind, id from objects where kind in ({placeholders}) order by last_seen desc limit 80',

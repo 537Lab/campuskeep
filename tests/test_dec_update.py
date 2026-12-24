@@ -170,7 +170,7 @@ class UpdateRegressions(unittest.TestCase):
         opener = mock.Mock()
         missing = urllib.error.HTTPError('https://github.com/synthetic-checksum', 404, 'Not Found', {}, None)
         self.addCleanup(missing.close)
-        opener.open.side_effect = [response, missing]
+        opener.open.side_effect = [response, missing, missing]
         with mock.patch.object(app_updater.sys, 'platform', 'win32'), \
                 mock.patch('platform_compat.safe_proxy_handler', return_value=None), \
                 mock.patch.object(app_updater.urllib.request, 'build_opener', return_value=opener):
@@ -244,8 +244,8 @@ printf '%s\n' "$(cat "$2/version.txt")" >> """ + str(opened) + '\n'
             command.chmod(0o700)
             script = script.replace('/usr/bin/' + name, str(command))
         if failure == 'backup':
-            # Only the target-to-backup rename fails; the real target remains intact.
-            script = script.replace('if ! mv "$TARGET" "$BACKUP"; then', 'if ! false; then')
+            # Only the target-to-backup swap fails; the real target remains intact.
+            script = script.replace('swap_apps() {', 'swap_apps() {\n  return 1')
         path = self.root / 'apply.sh'
         path.write_text(script)
         result = subprocess.run(['/bin/sh', str(path)], capture_output=True, text=True, timeout=8)

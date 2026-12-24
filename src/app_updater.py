@@ -6,7 +6,7 @@
    - 'auto_install'：检测到新版本后后台自动下载校验，就绪后提示一键重启替换；
    - 'manual'：纯手动，仅用户点击「检查更新」时联网，绝不后台检测。
 2. 仅信任固定官方 GitHub 仓库（537Lab/campuskeep）的 HTTPS Release 资产，
-   强制进行 SHA-256 校验（如 Release 提供 SHA256SUMS.txt）、完整资源结构核验与 macOS codesign 验签。
+   强制进行 SHA-256 校验（如 Release 提供 SHA256SUMS.txt 或 SHA256SUMS）、完整资源结构核验与 macOS codesign 验签。
 3. 原子备份替换 + 失败自动回滚：替换失败时立即恢复旧版，且绝不触碰用户独立数据目录与系统钥匙串。
 """
 import hashlib
@@ -30,6 +30,7 @@ import settings
 
 GITHUB_REPO = "537Lab/campuskeep"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+CHECKSUM_NAMES = ("SHA256SUMS.txt", "SHA256SUMS")
 ALLOWED_DOWNLOAD_PREFIXES = (
     f"https://github.com/{GITHUB_REPO}/releases/download/",
     "https://objects.githubusercontent.com/",
@@ -240,8 +241,11 @@ def build_macos_apply_script(target_app, staged_app, host_pid, service_pid, clea
     t = shlex.quote(str(target_app))
     s = shlex.quote(str(staged_app))
     c = shlex.quote(str(cleanup_dir))
-    backup = shlex.quote(f"{target_app}.backup.{os.getpid()}")
-    new_stage = shlex.quote(f"{target_app}.new.{os.getpid()}")
+    backup_path = Path(f"{target_app}.backup.{os.getpid()}")
+    python = Path(sys.executable)
+    # 交换后仍从旧包运行回滚，避免依赖启动失败的新版运行时。
+    rollback_python = (backup_path / python.relative_to(target_app)
+                       if python.is_relative_to(target_app) else python)
     log_path = shlex.quote(str(Path(cleanup_dir).parent / f"apply_update_{os.getpid()}.log"))
     ports = []
     for port in readiness_ports or ():
@@ -270,8 +274,7 @@ def build_macos_apply_script(target_app, staged_app, host_pid, service_pid, clea
 set -u
 TARGET={t}
 STAGED={s}
-BACKUP={backup}
-NEW_STAGE={new_stage}
+BACKUP={shlex.quote(str(backup_path))}
 CLEANUP={c}
 LOG={log_path}
 HOST_PID={int(host_pid)}
@@ -309,13 +312,24 @@ wait_for_service() {{
   done
 }}
 
+swap_apps() {{
+  "$1" -I -B -S -c '
+import ctypes, os, sys
+RENAME_SWAP = 0x00000002
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.renamex_np(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), RENAME_SWAP):
+    err = ctypes.get_errno()
+    raise OSError(err, os.strerror(err))
+' "$TARGET" "$BACKUP" 2>> "$LOG"
+}}
+
 restore_old_app() {{
   reason=$1
   write_log "$reason; restoring old application from $BACKUP"
   /usr/bin/pkill -TERM -f "$TARGET/Contents/MacOS/CampusKeep" 2>/dev/null || true
   sleep 0.5
-  rm -rf "$TARGET"
-  if mv "$BACKUP" "$TARGET"; then
+  if swap_apps {shlex.quote(str(rollback_python))}; then
+    rm -rf "$BACKUP"
     /usr/bin/open -n "$TARGET" >/dev/null 2>&1 || true
     write_log "rollback restored old application; backup contents returned to target"
     return 0
@@ -352,27 +366,20 @@ if [ "$SVC_PID" -gt 1 ] && kill -0 "$SVC_PID" 2>/dev/null; then
 fi
 sleep 0.5
 
-# 2. 先复制到同卷临时 .app.new，再用极短原子 mv 切换，断电也不会留下残缺 .app
-rm -rf "$NEW_STAGE"
+# 2. 同卷暂存新版，原子交换后该位置即为旧包备份。
 if [ -e "$BACKUP" ] || [ -L "$BACKUP" ]; then
   write_log "previous backup exists at $BACKUP; manual recovery required"
   exit 1
 fi
-if ! /usr/bin/ditto "$STAGED" "$NEW_STAGE"; then
+if ! /usr/bin/ditto "$STAGED" "$BACKUP"; then
   write_log "staged application copy failed"
-  rm -rf "$NEW_STAGE"
+  rm -rf "$BACKUP"
   /usr/bin/open -n "$TARGET" >/dev/null 2>&1 || true
   exit 1
 fi
-/usr/bin/xattr -dr com.apple.quarantine "$NEW_STAGE" 2>/dev/null || true
+/usr/bin/xattr -dr com.apple.quarantine "$BACKUP" 2>/dev/null || true
 
-if ! mv "$TARGET" "$BACKUP"; then
-  write_log "could not move current application to backup"
-  rm -rf "$NEW_STAGE"
-  /usr/bin/open -n "$TARGET" >/dev/null 2>&1 || true
-  exit 1
-fi
-if mv "$NEW_STAGE" "$TARGET"; then
+if swap_apps {shlex.quote(str(python))}; then
   if /usr/bin/open -n "$TARGET"; then
     write_log "launched updated application; checking local service readiness"
     if ! wait_for_service; then
@@ -387,7 +394,10 @@ if mv "$NEW_STAGE" "$TARGET"; then
     if restore_old_app "new application launch failed"; then exit 1; else exit 2; fi
   fi
 else
-  if restore_old_app "atomic application swap failed"; then exit 1; else exit 2; fi
+  write_log "atomic application swap failed; removing staged copy and keeping original"
+  rm -rf "$BACKUP"
+  /usr/bin/open -n "$TARGET" >/dev/null 2>&1 || true
+  exit 1
 fi
 """
 
@@ -431,7 +441,6 @@ $readinessEnabled = ${str(readiness_enabled).lower()}
 $readinessTimeoutSeconds = {ready_timeout}
 $targetPid = {int(current_pid)}
 $movedUnits = @()
-$backupCreated = $false
 
 function Write-Log($msg) {{
   try {{ Add-Content -LiteralPath $logPath -Value ("[" + (Get-Date -Format 's') + "] " + $msg) -Encoding UTF8 }} catch {{}}
@@ -480,7 +489,7 @@ function Assert-RestoreCopy($source, $destination) {{
   if ($original.PSIsContainer -ne $copied.PSIsContainer) {{ throw "rollback copy type mismatch: $source" }}
   if (-not $original.PSIsContainer) {{
     if ($original.Length -ne $copied.Length -or
-        (Get-RestoreDigest $source) -ne
+        (Get-RestoreDigest $source) -cne
         (Get-RestoreDigest $destination)) {{
       throw "rollback copy content mismatch: $source"
     }}
@@ -545,6 +554,41 @@ function Test-NewInstanceReady($process) {{
   return $false
 }}
 
+# 所有占用空间的复制都在移走旧版之前完成，包括回滚后须独立保留的旧版副本。
+$newStage = "$target.new.$([Guid]::NewGuid().ToString('N'))"
+$restoreStage = Join-Path $newStage 'restore'
+$failedStage = Join-Path $newStage 'failed'
+$newInternal = Join-Path $newStage '_internal'
+$newExe = Join-Path $newStage $exeName
+if (Test-Path -LiteralPath $backup) {{
+  Write-Log "previous backup exists at $backup; manual recovery required"
+  exit 2
+}}
+try {{
+  $createdStage = New-Item -ItemType Directory -Path $newStage
+  & robocopy $stagedInternal $newInternal /E /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+  if ($LASTEXITCODE -ge 8) {{ throw "staging _internal failed with exit code $LASTEXITCODE" }}
+  Copy-Item -LiteralPath $stagedExe -Destination $newExe -ErrorAction Stop
+  Assert-RestoreCopy $stagedInternal $newInternal
+  Assert-RestoreCopy $stagedExe $newExe
+
+  New-Item -ItemType Directory -Path $restoreStage, $failedStage | Out-Null
+  foreach ($unit in @('_internal', $exeName)) {{
+    $savedUnit = Join-Path $target $unit
+    if (Test-Path -LiteralPath $savedUnit) {{
+      $restoreUnit = Join-Path $restoreStage $unit
+      Copy-Item -LiteralPath $savedUnit -Destination $restoreUnit -Recurse -Force -ErrorAction Stop
+      Assert-RestoreCopy $savedUnit $restoreUnit
+    }}
+  }}
+  New-Item -ItemType Directory -Path $backup | Out-Null
+}} catch {{
+  Write-Log ("staging failed; targets untouched: " + $_.Exception.Message)
+  if ($createdStage) {{ Remove-Item -LiteralPath $newStage -Recurse -Force -ErrorAction SilentlyContinue }}
+  Start-Process -FilePath $targetExe -WorkingDirectory $target
+  exit 1
+}}
+
 function Invoke-Rollback($reason) {{
   function Write-RollbackIncomplete($detail) {{
     Write-Log "rollback_incomplete: $detail; backup=$backup; recovery materials retained; launch suppressed"
@@ -576,9 +620,9 @@ function Invoke-Rollback($reason) {{
     }}
   }}
   Write-Log ("$reason; rolling back from $backup")
-  if (-not $backupCreated -or -not (Test-Path -LiteralPath $backup)) {{
+  if (-not (Test-Path -LiteralPath $backup)) {{
     Write-Log "transaction backup unavailable at $backup; preserving recovery materials"
-    Write-RollbackIncomplete 'transaction backup unavailable or not owned'
+    Write-RollbackIncomplete 'transaction backup unavailable'
     return $false
   }}
   if ($movedUnits.Count -eq 0) {{
@@ -593,32 +637,7 @@ function Invoke-Rollback($reason) {{
         throw "rollback backup missing for $unit"
       }}
     }}
-    # 1. 与目标、备份同卷的独立暂存区；复制和逐字节校验全部完成前不动目标。
-    $stageId = [Guid]::NewGuid().ToString('N')
-    $restoreStage = "$backup.restore.$stageId"
-    $failedStage = "$backup.failed.$stageId"
-    New-Item -ItemType Directory -Path $restoreStage -ErrorAction Stop | Out-Null
-    New-Item -ItemType Directory -Path $failedStage -ErrorAction Stop | Out-Null
-    Write-Log "rollback staging at $restoreStage; displaced targets at $failedStage"
-    $stageReady = $true
-    foreach ($unit in $movedUnits) {{
-      $savedUnit = Join-Path $backup $unit
-      $restoreUnit = Join-Path $restoreStage $unit
-      try {{
-        Copy-Item -LiteralPath $savedUnit -Destination $restoreUnit -Recurse -Force -ErrorAction Stop
-        Assert-RestoreCopy $savedUnit $restoreUnit
-      }} catch {{
-        $stageReady = $false
-        Write-Log ("rollback error staging unit " + $unit + ": " + $_.Exception.Message)
-      }}
-    }}
-    if (-not $stageReady) {{
-      Write-Log "rollback staging failed; targets untouched; backup and stages retained"
-      Write-RollbackIncomplete 'rollback staging failed; targets untouched'
-      return $false
-    }}
-
-    # 2. 已存在的文件用内核单步替换；目录用同卷重命名，失败仍继续其余单元。
+    # 已存在的文件用内核单步替换；目录用同卷重命名，失败仍继续其余单元。
     $restored = $true
     foreach ($unit in $movedUnits) {{
       $targetUnit = Join-Path $target $unit
@@ -661,14 +680,8 @@ function Invoke-Rollback($reason) {{
       return $false
     }}
 
-    # 3. 所有单元换入成功后才清理临时区；回滚绝不删除或消耗 backup。
-    foreach ($stage in @($failedStage, $restoreStage)) {{
-      try {{ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop }} catch {{
-        $restored = $false
-        Write-Log ("rollback error cleaning stage " + $stage + ": " + $_.Exception.Message)
-      }}
-    }}
-    if (-not $restored) {{
+    # 所有单元换入成功后才清理临时区，保留独立备份。
+    try {{ Remove-Item -LiteralPath $newStage -Recurse -Force -ErrorAction Stop }} catch {{
       Write-RollbackIncomplete 'stage cleanup failed'
       return $false
     }}
@@ -685,12 +698,6 @@ function Invoke-Rollback($reason) {{
 }}
 
 try {{
-  if (Test-Path -LiteralPath $backup) {{
-    throw "previous backup exists at $backup; manual recovery required"
-  }}
-  New-Item -ItemType Directory -Path $backup | Out-Null
-  $backupCreated = $true
-
   # 1. 仅原子移走受管单元（CampusKeep.exe 与 _internal），保留同级 campuskeep-base-dir.txt 及用户数据，彻底消除新旧 DLL 混版
   if (Test-Path -LiteralPath $targetInternal) {{
     Move-Item -LiteralPath $targetInternal -Destination $backupInternal -Force
@@ -701,19 +708,9 @@ try {{
     $movedUnits += $exeName
   }}
 
-  # 2. 复制已校验的新版受管单元到位
-  & robocopy $stagedInternal $targetInternal /E /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-  if ($LASTEXITCODE -ge 8) {{
-    $ok = Invoke-Rollback "apply _internal failed with exit code $LASTEXITCODE"
-    if (-not $ok) {{ exit 2 }}
-    exit 1
-  }}
-  Copy-Item -LiteralPath $stagedExe -Destination $targetExe -Force
-  if (-not (Test-Path -LiteralPath $targetExe)) {{
-    $ok = Invoke-Rollback "new exe missing at $targetExe"
-    if (-not $ok) {{ exit 2 }}
-    exit 1
-  }}
+  # 2. 同卷重命名已校验的新版，失败时直接换回提前备好的旧版。
+  [System.IO.Directory]::Move($newInternal, $targetInternal)
+  [System.IO.File]::Move($newExe, $targetExe)
 
   # 3. 先确认新进程短暂存活，再在生产调用中验收它自己的本地服务和版本身份。
   Write-Log "launching updated exe: $targetExe"
@@ -735,6 +732,7 @@ try {{
   }} else {{
     Write-Log "update succeeded new_pid=$($started.Id); application readiness not verified"
   }}
+  Remove-Item -LiteralPath $newStage -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $cleanup -Recurse -Force -ErrorAction SilentlyContinue
   try {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}
@@ -821,9 +819,9 @@ class AppUpdater:
         latest_ver = tag.lstrip("vV")
         asset_wanted = expected_asset_name()
         download_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_wanted}" if asset_wanted else None
-        checksum_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS.txt"
         expected_sha = None
-        if asset_wanted:
+        for name in CHECKSUM_NAMES if asset_wanted else ():
+            checksum_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{name}"
             try:
                 _validate_download_url(checksum_url)
                 creq = urllib.request.Request(checksum_url, headers={"User-Agent": f"CampusKeep/{settings.VERSION}"})
@@ -833,12 +831,14 @@ class AppUpdater:
                 expected_sha = sums.get(asset_wanted)
                 if not expected_sha:
                     raise RuntimeError("update_checksum_missing")
+                break
             except urllib.error.HTTPError as err:
                 if err.code != 404:
                     raise
+        safe_release_url = final_url if str(final_url).startswith("https://") else f"https://github.com/{GITHUB_REPO}/releases/latest"
         return {
             "latest_version": latest_ver,
-            "release_url": final_url,
+            "release_url": safe_release_url,
             "release_notes": "",
             "download_url": download_url,
             "total_bytes": 0,
@@ -864,7 +864,8 @@ class AppUpdater:
             raise
         tag = str(data.get("tag_name") or "").strip()
         latest_ver = tag.lstrip("vV")
-        release_url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest")
+        raw_release_url = str(data.get("html_url") or "")
+        release_url = raw_release_url if raw_release_url.startswith("https://") else f"https://github.com/{GITHUB_REPO}/releases/latest"
         notes = str(data.get("body") or "").strip()[:1200]
         asset_wanted = expected_asset_name()
         download_url = None
@@ -876,7 +877,7 @@ class AppUpdater:
             if asset_wanted and name == asset_wanted:
                 download_url = url
                 total_bytes = int(asset.get("size") or 0)
-            elif name in ("SHA256SUMS.txt", "SHA256SUMS"):
+            elif name in CHECKSUM_NAMES:
                 checksum_url = url
         expected_sha = None
         if checksum_url and asset_wanted:

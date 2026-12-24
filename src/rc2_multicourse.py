@@ -38,6 +38,16 @@ def endpoint(course, family):
     return f'/api/v1/courses/{course}/{suffix}'
 
 
+def _validate_course_rows(rows, course, origin):
+    netloc = urlsplit(origin).netloc
+    for row in rows:
+        g.require(str(row.get('course_id', '')) == str(course), 'course_identity_required')
+        if row.get('html_url'):
+            parsed = urlsplit(row['html_url'])
+            g.require(parsed.scheme == 'https' and parsed.netloc == netloc
+                      and parsed.username is None and parsed.password is None, 'source_origin_mismatch')
+
+
 @dataclass(frozen=True)
 class SyntheticResponse:
     url: str
@@ -320,12 +330,7 @@ class MulticourseSession(g.Session):
             g.require(type(value) is list, 'list_payload_required')
             rows.extend(value)
             replay._validate_payload({'scope': f'course_{course}', 'family': family}, rows)
-            for row in value:
-                g.require(str(row.get('course_id', '')) == str(course), 'course_identity_required')
-                if row.get('html_url'):
-                    parsed = urlsplit(row['html_url'])
-                    g.require(parsed.scheme == 'https' and parsed.netloc == urlsplit(base).netloc
-                              and not parsed.username and not parsed.password, 'source_origin_mismatch')
+            _validate_course_rows(value, course, self._auth.instance)
             receipts.append(receipt)
             url = self._next(response.link, url, base, page)
             if url is None:
@@ -385,6 +390,7 @@ class MulticourseSession(g.Session):
         store, checkpoint, active_scope = None, None, None
         lock_fd = os.open(self.data / 'OFFLINE_REPLAY.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         lock_file(lock_fd, exclusive=True, nonblocking=False)
+        previous_config = os.environ.get('CAMPUSKEEP_CONFIG')
         try:
             g.require(self._check() == self._snapshot, 'authorization_state_changed')
             atomic(self.data / 'OFFLINE_REPLAY.json', packed(dict(result, mode='offline_replay',
@@ -459,6 +465,10 @@ class MulticourseSession(g.Session):
                 # admission reservation still prevents restart or more requests.
                 result['status_publication'] = 'failed'
         finally:
+            if previous_config is None:
+                os.environ.pop('CAMPUSKEEP_CONFIG', None)
+            else:
+                os.environ['CAMPUSKEEP_CONFIG'] = previous_config
             os.close(lock_fd)
             if store is not None:
                 store.db.close()
@@ -672,6 +682,7 @@ class LiveMulticourseSession(LiveSession):
                 for family in FAMILIES:
                     rows, observed, receipts = self._pages(endpoint(cid, family), f'r{round_number}/{cid}/{family}')
                     replay._validate_payload({'scope': 'course_' + str(cid), 'family': family}, rows)
+                    _validate_course_rows(rows, cid, self._auth.instance)
                     batch[family] = rows
                     observations[(cid, family)] = observed
                 batches.append(batch)

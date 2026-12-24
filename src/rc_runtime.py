@@ -27,7 +27,7 @@ DEMO = False
 
 
 def _safe_cloud_folder(folder_value):
-    """校验用户显式配置的本地云盘镜像目录，拒绝系统目录或用户家目录根路径。"""
+    """校验用户显式配置的本地云盘镜像目录，拒绝系统目录、敏感子树、应用私有目录或用户家目录根路径。"""
     if not isinstance(folder_value, str) or not folder_value.strip():
         raise ValueError("cloud_folder_unavailable")
     raw = Path(folder_value.strip()).expanduser()
@@ -35,9 +35,16 @@ def _safe_cloud_folder(folder_value):
         raise ValueError("cloud_folder_unavailable")
     resolved = raw.resolve()
     home = Path.home().resolve()
-    forbidden = {
+    exact_forbidden = {
         Path("/").resolve(),
         home,
+        Path("/Users"),
+        Path("/var"),
+        Path("/private/var"),
+        Path("/tmp"),
+        Path("/private/tmp"),
+    }
+    subtree_forbidden = [
         Path("/System"),
         Path("/Library"),
         Path("/Applications"),
@@ -45,11 +52,28 @@ def _safe_cloud_folder(folder_value):
         Path("/bin"),
         Path("/sbin"),
         Path("/etc"),
-        Path("/var"),
         Path("/private/etc"),
-        Path("/Users"),
-    }
-    if resolved in forbidden or len(resolved.parts) < 3:
+        Path("/var/db"),
+        Path("/var/root"),
+        Path("/var/run"),
+        Path("/var/log"),
+        Path("/private/var/db"),
+        Path("/private/var/root"),
+        Path("/private/var/run"),
+        Path("/private/var/log"),
+        home / ".ssh",
+        home / ".gnupg",
+        home / ".aws",
+        home / "Library" / "LaunchAgents",
+        home / "Library" / "Keychains",
+    ]
+    try:
+        import settings as _settings
+        subtree_forbidden.append(Path(_settings.base_dir()).expanduser().resolve())
+    except Exception:
+        pass
+    if (resolved in exact_forbidden or len(resolved.parts) < 3
+            or any(resolved == f or resolved.is_relative_to(f) for f in subtree_forbidden)):
         raise ValueError("cloud_folder_unavailable")
     # 目标目录不存在时，仅当其直接父目录已存在且安全才允许后续自动创建该末级子目录
     if not resolved.exists() and not resolved.parent.is_dir():
@@ -216,15 +240,33 @@ def detect_active_cloud_provider(cfg, private_root=None):
         return ""
     type_map = {"drive": "google_drive", "onedrive": "onedrive", "dropbox": "dropbox", "box": "box"}
     candidates = []
-    if cfg.get("rclone_config"):
-        candidates.append(Path(str(cfg["rclone_config"])).expanduser())
-    if private_root is not None:
-        candidates.append(Path(private_root) / "private" / "rclone.conf")
     try:
         from settings import user_home
         home = user_home()
     except Exception:
         home = Path.home()
+    allowed_conf_roots = [(home / ".config" / "rclone").resolve()]
+    if private_root is not None:
+        allowed_conf_roots.append(Path(private_root).resolve())
+    if cfg.get("rclone_config"):
+        try:
+            custom_conf = Path(str(cfg["rclone_config"])).expanduser().resolve()
+            blocked_conf_roots = (
+                Path("/etc"), Path("/private/etc"), Path("/System"), Path("/Library"),
+                home / ".ssh", home / ".gnupg", home / ".aws",
+            )
+            in_allowed = any(custom_conf.is_relative_to(r) for r in allowed_conf_roots)
+            is_named_rclone_conf = (
+                custom_conf.name == "rclone.conf"
+                and not any(custom_conf.is_relative_to(b) for b in blocked_conf_roots)
+            )
+            if in_allowed or is_named_rclone_conf:
+                candidates.append(custom_conf)
+        except OSError:
+            pass
+    if private_root is not None:
+        candidates.append(Path(private_root) / "rclone.conf")
+        candidates.append(Path(private_root) / "private" / "rclone.conf")
     candidates.append(home / ".config" / "rclone" / "rclone.conf")
     section_header = f"[{remote_name}]"
     for conf_path in candidates:
@@ -247,38 +289,6 @@ def detect_active_cloud_provider(cfg, private_root=None):
                             return mapped
         except OSError:
             continue
-    # 针对加密 rclone 配置（如包装脚本），通过进程内缓存执行一次只读 listremotes --long（仅输出 remote 名与类型，不含任何凭据）
-    rclone_bin = str(cfg.get("rclone_bin") or "").strip()
-    if rclone_bin:
-        cache_key = (rclone_bin, str(cfg.get("rclone_config") or ""), remote_name)
-        if cache_key in _RCLONE_PROVIDER_CACHE:
-            return _RCLONE_PROVIDER_CACHE[cache_key]
-        detected = ""
-        try:
-            bin_path = Path(rclone_bin).expanduser()
-            if bin_path.is_file() and os.access(bin_path, os.X_OK):
-                cmd = [str(bin_path), "listremotes", "--long"]
-                if cfg.get("rclone_config"):
-                    cmd[1:1] = ["--config", str(Path(str(cfg["rclone_config"])).expanduser())]
-                prev_bin = getattr(_launch, "cloud_rclone_bin", None)
-                _launch.cloud_rclone_bin = str(bin_path)
-                try:
-                    proc = subprocess.run(cmd, input="", capture_output=True, text=True, timeout=5, check=False)
-                finally:
-                    _launch.cloud_rclone_bin = prev_bin
-                if proc.returncode == 0:
-                    prefix = f"{remote_name}:"
-                    for raw_line in (proc.stdout or "").splitlines():
-                        line = raw_line.strip()
-                        if line.startswith(prefix):
-                            rtype = line[len(prefix):].strip().split()[0].lower() if line[len(prefix):].strip() else ""
-                            detected = type_map.get(rtype, "")
-                            break
-        except Exception:
-            detected = ""
-        _RCLONE_PROVIDER_CACHE[cache_key] = detected
-        if detected:
-            return detected
     low = remote_full.lower()
     for hint, pid in (("gdrive", "google_drive"), ("drive", "google_drive"), ("onedrive", "onedrive"), ("dropbox", "dropbox"), ("box", "box")):
         if hint in low:
@@ -329,8 +339,17 @@ def check_launch(executable, argv):
     capability = getattr(_launch, "capability", None)
     if getattr(_launch, "cloud_rclone_bin", None):
         allowed_bin = str(Path(_launch.cloud_rclone_bin).resolve())
-        if executable and str(Path(executable).resolve()) == allowed_bin and isinstance(argv, (list, tuple)) and argv and str(Path(argv[0]).resolve()) == allowed_bin:
-            return
+        if executable and str(Path(executable).resolve()) == allowed_bin and isinstance(argv, (list, tuple)) and len(argv) >= 2 and str(Path(argv[0]).resolve()) == allowed_bin:
+            if any(isinstance(a, str) and (a == "--password-command" or a.startswith("--password-command=") or a == "--rc" or a.startswith("--rc-")) for a in argv[1:]):
+                raise PermissionError("rc_process_disabled")
+            idx = 1
+            while idx + 1 < len(argv) and argv[idx] in ("--config",):
+                idx += 2
+            subcmd = argv[idx] if idx < len(argv) else ""
+            if subcmd in ("lsf", "copy", "check", "copyto", "mkdir", "listremotes", "version", "about"):
+                return
+            if subcmd == "config" and idx + 1 < len(argv) and argv[idx + 1] == "create":
+                return
     if getattr(_launch, "updater_codesign_target", None):
         expected_target = str(Path(_launch.updater_codesign_target).resolve())
         if executable == "/usr/bin/codesign" and tuple(argv) == ("/usr/bin/codesign", "--verify", "--deep", "--strict", str(_launch.updater_codesign_target)):
@@ -874,7 +893,7 @@ def configure(wb):
         if cfg.get('type') == 'rclone' and not cfg.get('remote'):
             raise ValueError('cloud_remote_missing')
         with cloud_guard:
-            if cloud_runtime['status'] == 'running':
+            if cloud_runtime['status'] == 'running' or cloud_runtime.get('storage_relocating'):
                 raise ValueError('sync_already_running')
             cloud_runtime.update(status='running', message='正在同步本地课件到云盘…', started_at=int(time.time()), finished_at=None)
         def worker():
@@ -1229,8 +1248,8 @@ def configure(wb):
                 return {'ok':True,'result':{k:result.get(k) for k in ('receipt_id','status','changed','repeated')}}
         if name == 'requirements_review':
             with wb.lock:
-                wb.assignment_intelligence.project(wb.overview())
-            return wb.assignment_intelligence.action(body)
+                view = wb.assignment_intelligence.project(wb.overview())
+                return wb.assignment_intelligence.action(body, view=view)
         if name == 'ai_settings': return wb.ai_organizer.save(body)
         if name == 'ai_test': return wb.ai_organizer.test(body)
         if name == 'ai_preview': return wb.ai_organizer.preview(body)
@@ -1321,6 +1340,22 @@ def configure(wb):
                 cfg['auto_upload'] = ctype in ('folder', 'rclone')
             if ctype == 'folder':
                 _safe_cloud_folder(cfg.get('folder'))
+            if ctype == 'rclone' or 'remote' in cfg:
+                from bridge_runtime import validate_remote
+                validate_remote(cfg.get('remote'))
+            if cfg.get('rclone_bin'):
+                binary = Path(cfg['rclone_bin']).expanduser()
+                resolved = binary.resolve()
+                standard = {Path('/usr/bin/rclone'), Path('/usr/local/bin/rclone'), Path('/opt/homebrew/bin/rclone')}
+                if sys.platform == 'win32':
+                    pf = os.environ.get('ProgramFiles')
+                    standard = {Path(pf) / 'rclone' / 'rclone.exe'} if pf else set()
+                if resolved.is_relative_to(wb.root.parent.resolve()):
+                    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+                        raise ValueError('cloud_rclone_bin_invalid')
+                    cfg['rclone_bin'] = str(resolved)
+                elif binary not in standard or resolved.name != binary.name:
+                    raise ValueError('cloud_rclone_bin_invalid')
             with wb.lock:
                 wb.store.set_setting('cloud_sync_config', cfg)
             if ctype == 'disabled':
@@ -1355,17 +1390,25 @@ def configure(wb):
             chosen = pick_folder_native(initial_dir=str(Path(wb.root).parent), launch_guard_setter=_set_launch_guard)
             return {'ok': True, 'path': chosen, 'cancelled': chosen is None}
         if name == 'set_storage_location':
-            if (desktop.state().get('status') == 'running'
-                    or files.state().get('status') == 'running'
-                    or download.state().get('status') == 'running'):
-                raise ValueError('storage_busy_sync_running')
-            from storage_location import relocate_storage
-            return relocate_storage(
-                wb,
-                body.get('target_dir'),
-                migrate_existing=bool(body.get('migrate_existing', True)),
-                write_scope_ctx=allow_storage_write,
-            )
+            with cloud_guard:
+                if (desktop.state().get('status') == 'running'
+                        or files.state().get('status') == 'running'
+                        or download.state().get('status') == 'running'
+                        or cloud_runtime.get('status') == 'running'
+                        or cloud_runtime.get('storage_relocating')):
+                    raise ValueError('storage_busy_sync_running')
+                cloud_runtime['storage_relocating'] = True
+            try:
+                from storage_location import relocate_storage
+                return relocate_storage(
+                    wb,
+                    body.get('target_dir'),
+                    migrate_existing=bool(body.get('migrate_existing', True)),
+                    write_scope_ctx=allow_storage_write,
+                )
+            finally:
+                with cloud_guard:
+                    cloud_runtime['storage_relocating'] = False
         if name == 'restart_app_for_storage':
             from storage_location import schedule_restart_for_storage
             return schedule_restart_for_storage(wb, launch_guard_setter=_set_launch_guard)

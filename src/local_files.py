@@ -15,6 +15,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+import platform_compat
 from reminder_local_candidates import safe_tree
 from history_snapshot import history_snapshot
 from sync import canvas_file_references, CanvasFileLinkParser
@@ -194,6 +195,9 @@ def exact_course_scope(key,item):
 def checked_path(root,row,verified_dirs=None,expected_size=None):
     root=Path(root).absolute();path=Path(row['path'])
     if not path.is_absolute() or '..' in path.parts:raise ValueError('local_file_unsafe')
+    try:parts=path.relative_to(root).parts
+    except ValueError:raise ValueError('local_file_unsafe') from None
+    if len(parts)!=6 or parts[:3]!=('courses',row['scope'],'files') or parts[3]!=row['id'] or parts[4]!=row['version'] or parts[5] in ('','.','..') or not SCOPE.fullmatch(row['scope']) or not ID.fullmatch(row['id']) or not HEX.fullmatch(row['version']):raise ValueError('local_file_unsafe')
     if verified_dirs is None:
         if not safe_tree(root) or not safe_tree(path):raise ValueError('local_file_unsafe')
     else:
@@ -203,16 +207,12 @@ def checked_path(root,row,verified_dirs=None,expected_size=None):
         # 仅在单次 Catalog._load() 内去重相同父目录的 symlink 检查，每份目标文件仍单独 lstat 核验
         cur=path.parent
         to_check=[]
-        while cur!=root and cur not in verified_dirs:
+        while cur not in verified_dirs:
             to_check.append(cur)
-            if cur.parent==cur:break
             cur=cur.parent
-        for d in to_check:
-            if not safe_tree(d) if d==to_check[-1] and cur!=root else d.is_symlink():raise ValueError('local_file_unsafe')
+        for d in reversed(to_check):
+            if platform_compat.is_reparse_or_symlink(d):raise ValueError('local_file_unsafe')
             verified_dirs.add(d)
-    try:parts=path.relative_to(root).parts
-    except ValueError:raise ValueError('local_file_unsafe') from None
-    if len(parts)!=6 or parts[:3]!=('courses',row['scope'],'files') or parts[3]!=row['id'] or parts[4]!=row['version'] or parts[5] in ('','.','..') or not SCOPE.fullmatch(row['scope']) or not ID.fullmatch(row['id']) or not HEX.fullmatch(row['version']):raise ValueError('local_file_unsafe')
     try:info=path.lstat()
     except FileNotFoundError:raise ValueError('local_file_missing') from None
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:raise ValueError('local_file_unsafe')

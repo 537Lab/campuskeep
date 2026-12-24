@@ -106,7 +106,13 @@ def _write(path):
         connection.close()
 
 
-def _database(path):
+def _is_course_download(rel):
+    return rel.parts[:2] == ('data', 'courses')
+
+
+def _database(path, root=None):
+    if root is not None and _is_course_download(path.relative_to(root)):
+        return False
     if path.suffix in ('.sqlite3', '.sqlite', '.db'):
         return True
     with path.open('rb') as stream:
@@ -114,14 +120,17 @@ def _database(path):
 
 
 def _excluded(path):
+    # Paths are relative to the private root, both before and after staging.
+    if _is_course_download(path):
+        return False
     return (any(x in SKIP_DIRS for x in path.parts) or path.name.endswith(('-wal', '-shm', '-journal', '.lock'))
             or path.name.startswith('.') or path.suffix == '.pyc')
 
 
-def _files(root):
-    _root(root)
+def _files(root, subdir='.'):
+    folder = _root(root / subdir)
     result = []
-    for path in sorted(root.rglob('*')):
+    for path in sorted(folder.rglob('*')):
         rel = path.relative_to(root)
         if _excluded(rel):
             continue
@@ -139,9 +148,12 @@ def _signature(private):
     for folder in (private / 'data', private / 'preferences', private / 'recordings'):
         if folder.exists():
             for p in sorted(folder.rglob('*')):
-                if p.is_file() and not p.name.endswith(('-shm', '.lock')):
+                rel = p.relative_to(private)
+                if _excluded(rel) and not (not _is_course_download(rel) and p.name.endswith(('-wal', '-journal'))):
+                    continue
+                if p.is_file():
                     s = _safe_file(p)
-                    result[str(p.relative_to(private))] = [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+                    result[str(rel)] = [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
     for name in ROOT_FILES:
         p = private / name
         if p.exists():
@@ -198,8 +210,8 @@ def _counts(path):
 
 def preflight(source_private):
     root, data, config = _source(source_private)
-    files = _files(data)
-    databases = {str(p.relative_to(root)): _counts(p) for p in files if _database(p)}
+    files = _files(root, 'data')
+    databases = {str(p.relative_to(root)): _counts(p) for p in files if _database(p, root)}
     for relative, info in databases.items():
         kind = Path(relative).stem
         if kind in SCHEMA_VERSIONS and info['user_version'] > SCHEMA_VERSIONS[kind]:
@@ -272,11 +284,11 @@ def backup(source_private, destination, *, allow_running=False):
                 folder = root / name
                 if not folder.exists():
                     continue
-                for source in _files(folder):
+                for source in _files(root, name):
                     relative = source.relative_to(root)
                     target = stage / relative
                     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    if _database(source):
+                    if _database(source, root):
                         # SQLite can create sidecars even for mode=ro. Open a
                         # private copy, including committed WAL or recovery data;
                         # the source signature below rejects concurrent changes.
@@ -335,8 +347,10 @@ def _verify_snapshot(snapshot):
         raise ValueError('lifecycle_snapshot_inventory_mismatch')
     if set(manifest['databases']) - expected:
         raise ValueError('lifecycle_snapshot_unsafe_manifest')
-    databases = {p.relative_to(snapshot).as_posix() for p in files if _database(p)}
-    if set(manifest['databases']) != databases:
+    databases = {p.relative_to(snapshot).as_posix() for p in files if _database(p, snapshot)}
+    # Older snapshots also inventoried SQLite course files. Verify those
+    # entries below, but only non-course databases must be declared.
+    if not databases.issubset(manifest['databases']):
         raise ValueError('lifecycle_snapshot_database_inventory_mismatch')
     for relative, info in manifest['databases'].items():
         if _counts(snapshot / relative) != info:
@@ -470,7 +484,8 @@ def restore(snapshot, new_private, channel, *, allow_test_root=False):
                    'settings_changes': settings, 'authority_switch': False, 'source_written': False,
                    'original_noncredential_config': manifest['config']}
         _json(stage / 'RESTORE.json', receipt)
-        databases = {str(p.relative_to(stage)): _counts(p) for p in _files(stage / 'data') if _database(p)}
+        files = _files(stage, 'data')
+        databases = {str(p.relative_to(stage)): _counts(p) for p in files if _database(p, stage)}
         stage.rename(target)
     return dict(receipt, target=str(target), databases=databases)
 

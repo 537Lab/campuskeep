@@ -34,8 +34,7 @@
     return code && rawName ? `${code} · ${rawName}` : (rawName || code || '课程');
   }
 
-  function taskMeta(t) {
-    const info = typeof window.CK?.classifyTask === 'function' ? window.CK.classifyTask(t) : null;
+  function taskMeta(t, info) {
     const course = cleanCode(t.course || '个人');
     if (info) {
       const dueStr = info.dueMs && typeof window.CK?.fmtDate === 'function' ? ` · ${window.CK.fmtDate(info.dueMs)}` : '';
@@ -71,12 +70,12 @@
         .filter((x) => x.info && (x.info.bucket === 'upcoming' || x.info.bucket === 'overdue'))
         .sort((a, b) => (a.info.dueMs ?? Infinity) - (b.info.dueMs ?? Infinity))
         .slice(0, 5);
-      for (const { t } of pendingTasks) {
+      for (const { t, info } of pendingTasks) {
         out.push({
           id: 'task:' + t.key,
           group: '近期作业',
           title: t.title || '未命名作业',
-          meta: taskMeta(t),
+          meta: taskMeta(t, info),
           kbd: '打开',
           run: () => window.CK.openTask(t.key),
         });
@@ -148,7 +147,7 @@
     const taskHits = [];
     for (const t of state.tasks || []) {
       const info = window.CK?.classifyTask?.(t);
-      const meta = taskMeta(t);
+      const meta = taskMeta(t, info);
       const hay = `${t.title || ''} ${meta}`.toLowerCase();
       if (!match(hay)) continue;
       const isPending = info && (info.bucket === 'upcoming' || info.bucket === 'overdue');
@@ -303,22 +302,19 @@
       return;
     }
     if (e.target !== dialog.querySelector('#cmdk-input')) return;
-    if (e.key === 'ArrowDown') {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      if (currentItems.length) {
-        activeIndex = (activeIndex + 1) % currentItems.length;
-        renderPaletteList(dialog);
-        dialog.querySelector('.cmdk-item.active')?.scrollIntoView({ block: 'nearest' });
-      }
-      return;
-    }
-    if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (currentItems.length) {
-        activeIndex = (activeIndex - 1 + currentItems.length) % currentItems.length;
-        renderPaletteList(dialog);
-        dialog.querySelector('.cmdk-item.active')?.scrollIntoView({ block: 'nearest' });
-      }
+      if (!currentItems.length) return;
+      const previous = dialog.querySelector('#cmdk-option-' + activeIndex);
+      previous.classList.remove('active');
+      previous.setAttribute('aria-selected', 'false');
+      const delta = e.key === 'ArrowDown' ? 1 : -1;
+      activeIndex = (activeIndex + delta + currentItems.length) % currentItems.length;
+      const next = dialog.querySelector('#cmdk-option-' + activeIndex);
+      next.classList.add('active');
+      next.setAttribute('aria-selected', 'true');
+      e.target.setAttribute('aria-activedescendant', next.id);
+      next.scrollIntoView({ block: 'nearest' });
       return;
     }
     if (e.key === 'Enter') {

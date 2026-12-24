@@ -139,7 +139,15 @@ def connect(root, writable=False):
     root=Path(root)
     path=root/'history.sqlite3';info=path.lstat()
     require(not root.is_symlink() and stat.S_ISREG(info.st_mode) and info.st_nlink==1,'unsafe_database')
-    return sqlite3.connect('file:'+str(path)+'?mode='+('rw' if writable else 'ro'),uri=True,timeout=20)
+    return sqlite3.connect(path.absolute().as_uri()+'?mode='+('rw' if writable else 'ro'),uri=True,timeout=20)
+
+
+def _evidence_freshness(evidence):
+    completed = instant(evidence.get('completed_at'))
+    pages = ((evidence.get('steps') or {}).get('assignment') or {}).get('pages') or []
+    responded = instant(pages[-1].get('responded_at')) if pages and isinstance(pages[-1], dict) else None
+    require(completed is not None and responded is not None, 'probe_clock')
+    return (completed, responded)
 
 
 def bootstrap_connect(root, writable=False):
@@ -189,6 +197,10 @@ def admit_bootstrap(root, receipt_path, course_id, assignment_id, expected_origi
             db.execute('CREATE TABLE IF NOT EXISTS isolated_probe_targets(origin TEXT,course_id TEXT,assignment_id TEXT,probe_id TEXT NOT NULL,PRIMARY KEY(origin,course_id,assignment_id))')
             old=db.execute('SELECT body,hash FROM isolated_probe_contexts WHERE probe_id=?',(evidence['probe_id'],)).fetchone()
             require(old is None or old==(packed(record),sha(record)), 'probe_id_reuse')
+            current=db.execute('SELECT c.probe_id,c.body FROM isolated_probe_targets t JOIN isolated_probe_contexts c USING(probe_id) WHERE t.origin=? AND t.course_id=? AND t.assignment_id=?',(origin(expected_origin),course,aid)).fetchone()
+            if current is not None and current[0] != evidence['probe_id']:
+                cur_ev = json.loads(current[1])['evidence']
+                require(_evidence_freshness(evidence) >= _evidence_freshness(cur_ev), 'probe_rollback_rejected')
             db.execute('INSERT OR IGNORE INTO isolated_probe_contexts VALUES(?,?,?)',(evidence['probe_id'],packed(record),sha(record)))
             db.execute('INSERT OR REPLACE INTO isolated_probe_targets VALUES(?,?,?,?)',(origin(expected_origin),course,aid,evidence['probe_id']))
     return {'status':'VERIFIED','scope':'designated_assignment_only','context_kind':'isolated',**result}
@@ -243,6 +255,10 @@ def admit(root, receipt_path, course_id, assignment_id, expected_origin, now=Non
             db.execute('CREATE TABLE IF NOT EXISTS probe_targets(scope TEXT,id TEXT,probe_id TEXT NOT NULL,PRIMARY KEY(scope,id))')
             old=db.execute('SELECT body,hash FROM probe_observations WHERE probe_id=?',(evidence['probe_id'],)).fetchone()
             require(old is None or old==(packed(record),sha(record)),'probe_id_reuse')
+            current=db.execute('SELECT o.probe_id,o.body FROM probe_targets t JOIN probe_observations o USING(probe_id) WHERE t.scope=? AND t.id=?',(link['scope'],aid)).fetchone()
+            if current is not None and current[0] != evidence['probe_id']:
+                cur_ev = json.loads(current[1])['evidence']
+                require(_evidence_freshness(evidence) >= _evidence_freshness(cur_ev), 'probe_rollback_rejected')
             db.execute('INSERT OR IGNORE INTO probe_observations VALUES(?,?,?)',(evidence['probe_id'],packed(record),sha(record)))
             db.execute('INSERT OR REPLACE INTO probe_targets VALUES(?,?,?)',(link['scope'],aid,evidence['probe_id']))
     return {'status':'VERIFIED','scope':'designated_assignment_only','normalized_hash':evidence['normalized_hash'],**result}

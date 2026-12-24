@@ -230,6 +230,7 @@ class DesktopDownload:
                     scope_counts[sc] = scope_counts.get(sc, 0) + 1
                 candidates.sort(key=lambda e: (scope_counts.get(e.get('scope') or '', 0), e.get('scope') or ''))
             entries = candidates[:self.MAX_BATCH_FILES]
+            remaining_count = len(candidates) - len(entries)
             if not entries:
                 return {'ok': True, 'status': 'available', 'total': 0}
             state = dict(
@@ -238,7 +239,8 @@ class DesktopDownload:
                 started_at=now(),
                 requests=0,
                 bytes=0,
-                batch={'total': len(entries), 'done': 0, 'failed': 0, 'current_name': entries[0]['name']},
+                batch={'total': len(entries), 'done': 0, 'failed': 0, 'current_name': entries[0]['name'],
+                       'remaining_count': remaining_count},
                 message=f'准备批量获取 {len(entries)} 份文件…',
             )
             for e in entries:
@@ -247,7 +249,7 @@ class DesktopDownload:
             self.save(state)
             self.thread = threading.Thread(target=self.run_batch, args=(entries,), daemon=True)
             self.thread.start()
-        return {'ok': True, 'status': 'running', 'total': len(entries)}
+        return {'ok': True, 'status': 'running', 'total': len(entries), 'remaining_count': remaining_count}
 
     def _download_single(self, entry, client, transport, principal, publish, deadline, verify_principal=True, *, batch=True):
         """使用既有客户端、PinnedTransport 与 SHA-256 校验安全下载单个文件。"""
@@ -425,6 +427,9 @@ class DesktopDownload:
         from c1_redirects import PinnedTransport
         state = self.state()
         state["status"] = "running"
+        batch = state.setdefault('batch', {})
+        batch.update(total=len(entries), done=0, failed=0, current_name='')
+        remaining_count = batch.get('remaining_count', 0)
         injected_client = client is not None
         done = 0; failed = 0; total_bytes = 0
         last_save_at = [0.0]
@@ -463,7 +468,7 @@ class DesktopDownload:
                 ):
                     rotate_client()
                 state['key'] = entry['key']
-                state['batch'] = {'total': len(entries), 'done': done, 'failed': failed, 'current_name': entry['name']}
+                batch['current_name'] = entry['name']
                 state.setdefault('files', {})[entry['key']] = {'status': 'running', 'message': f'正在获取 ({idx}/{len(entries)})'}
 
                 def publish(msg, _idx=idx):
@@ -506,31 +511,37 @@ class DesktopDownload:
                     print(f'[CampusKeep download_batch_error] type={type(last_err).__name__} code={code}', file=_sys.stderr, flush=True)
                     failed += 1
                     state['files'][entry['key']] = {'status': 'failed', 'message': self.failure(last_err)}
-                state['batch'] = {'total': len(entries), 'done': done, 'failed': failed, 'current_name': entry['name']}
+                batch.update(done=done, failed=failed)
                 safe_save(force=(idx % 5 == 0 or idx == len(entries) or not succeeded))
+            batch['current_name'] = ''
             if getattr(self.wb, 'closed', False):
                 state.update(
                     status='interrupted',
                     bytes=total_bytes,
                     finished_at=now(),
-                    batch={'total': len(entries), 'done': done, 'failed': failed, 'current_name': ''},
                     message=f'应用退出前已保存 {done} 份，下次打开可继续获取剩余课件。',
                 )
             else:
+                message = f'批量下载完成：成功 {done} 份'
+                if failed:
+                    message += f'，{failed} 份未获取'
+                if remaining_count:
+                    message += f'，还有 {remaining_count} 份未处理，可继续下载。'
+                elif not failed:
+                    message += '，已全部可离线打开。'
                 state.update(
-                    status='success' if failed == 0 else ('partial' if done > 0 else 'failed'),
+                    status='success' if not (failed or remaining_count) else ('partial' if done > 0 else 'failed'),
                     bytes=total_bytes,
                     finished_at=now(),
-                    batch={'total': len(entries), 'done': done, 'failed': failed, 'current_name': ''},
-                    message=f'批量下载完成：成功 {done} 份' + (f'，{failed} 份未获取' if failed else '，已全部可离线打开。'),
+                    message=message,
                 )
             safe_save(force=True)
         except Exception as err:
+            batch['current_name'] = ''
             state.update(
                 status='partial' if done > 0 else 'failed',
                 bytes=total_bytes,
                 finished_at=now(),
-                batch={'total': len(entries), 'done': done, 'failed': failed, 'current_name': ''},
                 message=f'已保存 {done} 份后中止：{self.failure(err)}' if done > 0 else self.failure(err),
             )
             safe_save(force=True)

@@ -146,6 +146,15 @@ class Store:
         new callers use both to recover a lost reply without repeating the edit.
         Receipts are never automatically evicted. Derived exports are not authority.
         """
+        summary,after=self._commit_task(body)
+        if after is None:return summary  # Replayed receipt.
+        # SQLite has committed. A failed Markdown export cannot undo that fact or
+        # invite a second write. The receipt remains available after process exit.
+        try:self.export_tasks()
+        except (OSError,ValueError,sqlite3.Error):
+            return dict(summary,warning='task_export_pending')
+        return summary
+    def _commit_task(self,body,*,record_undo=True):
         key,patch=body.get('key'),body.get('patch')
         operation_id=body['operation_id'] if 'operation_id' in body else uuid.uuid4().hex
         self.validate_task_operation(operation_id,key)
@@ -169,7 +178,7 @@ class Store:
                 receipt=json.loads(existing[0])
                 if receipt.get('fingerprint')!=fingerprint:
                     raise ValueError('task_operation_conflict')
-                return dict(receipt['summary'])
+                return dict(receipt['summary']),None
             current=next((t for t in self.tasks() if t['key']==key),None)
             if current is None:raise ValueError('task_not_found')
             row=db.execute('select body from task_state where key=?',(key,)).fetchone()
@@ -184,16 +193,13 @@ class Store:
                      'key':key,'undo_id':undo['id'],'personal_revision':self.personal_revision(after)}
             db.execute('insert or replace into task_state values(?,?,?)',(key,canonical_json(after),at))
             db.execute('insert into events values(?,?,?,?)',(at,'edit',key,canonical_json(after)))
-            db.execute('insert or replace into settings values(?,?)',('rc5_undo',canonical_json(undo)))
+            if record_undo:
+                db.execute('insert or replace into settings values(?,?)',('rc5_undo',canonical_json(undo)))
             db.execute('insert or replace into settings values(?,?)',('native_dirty','true'))
-            db.execute('insert into settings values(?,?)',(receipt_key,canonical_json({
-                'fingerprint':fingerprint,'summary':summary})))
-        # SQLite has committed. A failed Markdown export cannot undo that fact or
-        # invite a second write. The receipt remains available after process exit.
-        try:self.export_tasks()
-        except (OSError,ValueError,sqlite3.Error):
-            return dict(summary,warning='task_export_pending')
-        return summary
+            if record_undo:
+                db.execute('insert into settings values(?,?)',(receipt_key,canonical_json({
+                    'fingerprint':fingerprint,'summary':summary})))
+        return summary,after
     def tasks(self):
         data,_=source_index(self.root/'assistant_shared/STUDY_INDEX.json')
         generation=completed_generation(self.root)
@@ -333,10 +339,9 @@ class Store:
             return project_tasks(self.root,tasks,states,canvas_url(),now)
         return sorted(tasks,key=lambda t:({'schedule':0,'review':1,'undated':2,'done':3,'archived':4}[t['task_lane']],t['due_epoch'] if t['due_epoch'] is not None else float('inf'),t['key']))
     def edit_task(self,key,patch):
-        current=next((x for x in self.tasks() if x['key']==key),None)
-        if current is None:raise ValueError('task_not_found')
-        state=self.edited_task_state(current,self.task_states().get(key,{}),patch,time.time())
-        self.save_state(key,state);return state
+        before=self.task_states([key]).get(key)
+        _,state=self._commit_task({'key':key,'patch':patch,'expected_revision':self.personal_revision(before)},record_undo=False)
+        return state
     @staticmethod
     def edited_task_state(current,state,patch,at):
         """Validate a patch without writing or mutating its Undo baseline."""

@@ -126,11 +126,22 @@ class DesktopReadClient:
         except TimeoutError:
             self.failed_paths.add(path)
             raise ValueError('canvas_timeout') from None
+        except ssl.SSLError as error:
+            self.failed_paths.add(path)
+            if 'timed out' in str(error).lower():
+                raise ValueError('canvas_timeout') from None
+            self.terminal = True
+            raise ValueError('canvas_tls_failed') from None
         except OSError as error:
             self.failed_paths.add(path)
             reason = getattr(error, 'reason', None)
             if isinstance(reason, TimeoutError):
                 raise ValueError('canvas_timeout') from None
+            if isinstance(reason, ssl.SSLError):
+                if 'timed out' in str(reason).lower():
+                    raise ValueError('canvas_timeout') from None
+                self.terminal = True
+                raise ValueError('canvas_tls_failed') from None
             raise ValueError('canvas_network_failed') from None
         except Exception as error:
             self.terminal = True
@@ -311,6 +322,7 @@ for ONE course selected from the successful course response, never pagination.
                     self._requests += 1  # failed attempts consume budget too
                     self._used_endpoints.add(endpoint)
                     self._reserve_wire()
+                    gate.require(time.monotonic() < self._auth.expires_monotonic, 'authorization_expired')
                     return self._opener.open(req, timeout=10)
 
                 with canvas.API.request(self._api, url, boundary=dispatch) as response:

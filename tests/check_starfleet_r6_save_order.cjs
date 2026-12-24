@@ -165,7 +165,7 @@ async function main() {
     assert.equal(h.posts.length, 1);
     await reply(h);
     assert.equal(h.posts.length, 2);
-    assert.deepEqual(Object.keys(h.posts[1].patch).sort(), ['note', 'personal_due']);
+    assert.deepEqual(Object.keys(h.posts[1].patch), ['note']);
     await reply(h);
     assert.equal(task(h).status, 'done');
     noPersonalReminder(h);
@@ -384,8 +384,8 @@ async function main() {
         due.dispatchEvent(new Event('input', {bubbles: true}));
         await save(h);
         if (conflict) {
-          h.server.tasks[0].note = '服务器独立保存的笔记';
-          h.server.tasks[0].personal_due = 4070995200;
+          // 非重叠字段引起的版本递增允许安全自动重试；同字段冲突保护由 test_xmas_wave2_fixes 单独验证。
+          h.server.tasks[0].snooze_until = 4070995200;
           h.server.tasks[0].personal_revision = revision(7);
           await reply(h, h.pending[0], 'task_revision_conflict');
           assert.equal(h.posts[1].expected_revision, revision(7));
@@ -438,11 +438,12 @@ async function main() {
   await scenario('P1 冲突基线更新后重试成功仍保留保存值', async () => {
     const h = await setup();
     await edit(h); await save(h);
-    h.server.tasks[0].note = '其他窗口已保存';
+    h.server.tasks[0].personal_due = 4070995200;
     h.server.tasks[0].personal_revision = revision(5);
     await reply(h, h.pending[0], 'task_revision_conflict');
     await reply(h);
     assert.equal(task(h).note, editedNote);
+    assert.equal(task(h).personal_due, 4070995200);
     assert.equal(task(h).personal_revision, revision(6));
     await reopen(h, 'todo', editedNote);
     await h.window.CK.refresh(); await h.settle();
@@ -454,7 +455,7 @@ async function main() {
     h.server.tasks[0].status = 'done';
     h.server.tasks[0].personal_revision = revision(8);
     await reply(h, h.pending[0], 'task_revision_conflict');
-    await reply(h, h.pending[0], 'synthetic_retry_failed');
+    assert.equal(h.pending.length, 0, '同字段状态已由其他窗口更新时不再盲目重试');
     assert.equal(task(h).status, 'done', '必须采用新服务器状态，不能永远退回初始状态');
     formStatus(h, 'done'); listStatus(h, 'done'); noPersonalReminder(h);
     await reopen(h, 'done', '已保存笔记');

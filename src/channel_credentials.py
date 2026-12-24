@@ -76,6 +76,11 @@ def connection_ready(value, config):
     channel=config.get('app_channel')
     if channel not in CHANNELS:
         return True
+    # Old reuse markers recorded only the target, never the credential's origin.
+    if value.get('source_service') == TOKEN_SERVICE:
+        from assignment_provenance import origin
+        if not value.get('source_origin') or value['source_origin'] != origin(value.get('origin')):
+            return False
     return (value.get('service') == CHANNELS[channel]['bundle_id']+'.canvas-token'
             and value.get('origin') == config.get('canvas_url')
             and value.get('status') == 'saved'
@@ -96,16 +101,25 @@ def reuse(wb, config, body):
     """Explicit reference to the existing CampusKeep item; never copies a secret."""
     if (not configured_channel() or body != {'action':'reuse_canvas_connection','confirm':True}):
         raise ValueError('canvas_connection_consent_required')
-    from keychain_setup import inspect_credential
+    from assignment_provenance import origin
+    from keychain_setup import credential_origin, inspect_credential
     try:
-        present=inspect_credential(TOKEN_SERVICE).get('status') == 'present'
-    except Exception:
-        present=False
-    if not present:
+        metadata = inspect_credential(TOKEN_SERVICE)
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError('existing_canvas_connection_unavailable') from None
+    target = config.get('canvas_url')
+    if metadata.get('status') != 'present':
+        raise ValueError('existing_canvas_connection_unavailable')
+    try:
+        raw_origin = metadata['origin'] if 'origin' in metadata else credential_origin(TOKEN_SERVICE)
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError('existing_canvas_connection_unavailable') from None
+    source = origin(raw_origin)
+    if not source or source != origin(target):
         raise ValueError('existing_canvas_connection_unavailable')
     with wb.lock:
         wb.store.set_setting(SETTING, {'service':canvas_token_service(),
-            'source_service':TOKEN_SERVICE,'origin':config.get('canvas_url'),'status':'saved'})
+            'source_service':TOKEN_SERVICE,'source_origin':source,'origin':target,'status':'saved'})
     return {'ok':True,'connection':snapshot(wb,config),'network_requests':0}
 
 

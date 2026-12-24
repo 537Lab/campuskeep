@@ -181,16 +181,56 @@ def history_snapshot(root):
     if sys.platform == 'win32':
         from platform_compat import verify_safe_tree_windows
         safe_root = verify_safe_tree_windows(root)
+        deadline = time.monotonic() + SNAPSHOT_SECONDS
+
+        def signatures():
+            result = {}
+            for suffix in SUFFIXES:
+                path = verify_safe_tree_windows(safe_root / ('history.sqlite3' + suffix))
+                try:
+                    info = path.stat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError('local_history_unsafe')
+                result[path] = _signature(info)
+            return result
+
+        def digest(path):
+            with path.open('rb') as stream:
+                return _digest(stream.fileno(), deadline)
+
+        before = signatures()
+        src_db = safe_root / 'history.sqlite3'
+        if src_db not in before:
+            raise FileNotFoundError(str(src_db))
+        if sum(sig[4] for sig in before.values()) > MAX_SNAPSHOT_BYTES:
+            raise ValueError('local_history_size_limit')
+        journal = safe_root / 'history.sqlite3-journal'
+        if journal in before and before[journal][4]:
+            raise ValueError('local_history_busy')
         with tempfile.TemporaryDirectory(prefix='campuskeep-history-') as temp:
             dest = Path(temp) / 'history.sqlite3'
-            src_db = safe_root / 'history.sqlite3'
-            if not src_db.is_file():
-                raise FileNotFoundError(str(src_db))
-            shutil.copy2(src_db, dest)
-            for s in ('-wal', '-shm'):
-                extra = safe_root / ('history.sqlite3' + s)
-                if extra.is_file():
-                    shutil.copy2(extra, Path(temp) / ('history.sqlite3' + s))
+            try:
+                # Capture the whole generation before copying even the main DB.
+                hashes = {path: digest(path) for path in before}
+                if signatures() != before:
+                    raise ValueError('local_history_changed')
+                for path, expected in hashes.items():
+                    copied = dest.with_name(path.name)
+                    shutil.copy2(path, copied)
+                    if digest(copied) != expected:
+                        raise ValueError('local_history_changed')
+                if any(digest(path) != expected for path, expected in hashes.items()) or signatures() != before:
+                    raise ValueError('local_history_changed')
+            except FileNotFoundError:
+                raise ValueError('local_history_changed') from None
+            shm = dest.with_name('history.sqlite3-shm')
+            header = b''
+            if shm.exists():
+                with shm.open('rb') as stream:
+                    header = stream.read(96)
+            _validate_wal(dest.with_name('history.sqlite3-wal'), deadline, header)
             conn = sqlite3.connect(dest.as_uri() + '?mode=ro', uri=True, timeout=QUERY_SECONDS)
             try:
                 yield conn

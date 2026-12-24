@@ -81,7 +81,9 @@ class Library:
         if merged.get('segments'):return merged['segments']
         result=[]
         for path in sorted((run/'分段').glob('chunk_*.json')):
-            index=int(path.stem.rsplit('_',1)[1]);offset=index*900;start=max(0,offset-2)
+            m=re.fullmatch(r'chunk_(\d+)', path.stem)
+            if not m:continue
+            index=int(m.group(1));offset=index*900;start=max(0,offset-2)
             for s in load(path).get('segments',[]):
                 a=start+s['start'];b=start+s['end']
                 if offset<=(a+b)/2<offset+900:result.append({'start':a,'end':b,'text':s['text'].strip(),'chunk':index})
@@ -158,7 +160,8 @@ class Library:
         if cloud:
             entries=['# 已由用户导出的课堂文字包','原音保留本机；生成时间不代表上课日期。','']
             for packet in sorted((self.root/'assistant_shared/classroom').glob('*/GPT_LECTURE_START.md')):
-                title=packet.read_text(encoding='utf-8').splitlines()[0].lstrip('# ')
+                raw_lines=packet.read_text(encoding='utf-8').splitlines()
+                title=(raw_lines[0].lstrip('# ').strip() if raw_lines else '') or packet.parent.name
                 entries.append('- '+title+'：'+str(packet.relative_to(self.root/'assistant_shared')))
             (self.root/'assistant_shared/CLASSROOM_INDEX.md').write_text('\n'.join(entries),encoding='utf-8')
         return {'folder':str(folder),'cloud_queued':cloud,'parts':math.ceil(len(data['windows'])/10),

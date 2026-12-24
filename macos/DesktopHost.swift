@@ -110,10 +110,8 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
     private func beginReconnect(userInitiated: Bool) {
         guard !windowClosed else { return }
-        contentProcessRetryWork?.cancel(); contentProcessRetryWork=nil
-        contentProcessRecoveryInFlight=false; contentProcessRetryCount=0
         // Reopen/deep-link events can arrive during the same initial connection.
-        guard connectionDeadline == nil else { return }
+        guard connectionDeadline == nil, contentProcessRetryWork == nil else { return }
         connectionGeneration += 1; let generation = connectionGeneration
         finishConnection()
         showStatus("正在连接本地服务…", canRetry: false)
@@ -213,6 +211,10 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         connectionGeneration += 1
         serviceNeedsRefresh = true
         finishConnection()
+        if contentProcessRecoveryInFlight {
+            scheduleContentProcessRecovery()
+            return
+        }
         let effectiveCode = code.isEmpty ? localService.diagnostic : code
         let codeLine = effectiveCode.isEmpty || effectiveCode == "not_checked" ? "" : "\n诊断码 / Code: \(effectiveCode)"
         let addrLine = DesktopProfile.port > 0 ? "\n本机地址：http://127.0.0.1:\(DesktopProfile.port)/" : ""
@@ -385,7 +387,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         web.evaluateJavaScript(script)
     }
     @objc func addPersonalTask(_ sender: Any? = nil) {
-        web.evaluateJavaScript("document.querySelector('[data-action=new_task]')?.click()")
+        web.evaluateJavaScript("window.CK.openNewTask()")
     }
     @objc func openHelp(_ sender: Any? = nil) {
         guard !DesktopProfile.demo else {return}
@@ -476,6 +478,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         rememberCurrentRoute()
         windowClosed = true; connectionGeneration += 1; finishConnection()
         contentProcessRetryWork?.cancel(); contentProcessRetryWork=nil
+        contentProcessRecoveryInFlight=false
         web.stopLoading()
     }
     func applicationWillTerminate(_ notification: Notification) {
@@ -552,12 +555,19 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func application(_ app:NSApplication,open urls:[URL]) {
         if let u=urls.first, u.scheme==DesktopProfile.scheme { show((u.host ?? "tasks")+(u.query.map{"?"+$0} ?? "")) }
     }
+    private func shouldOpenExternal(_ url: URL, action: WKNavigationAction, allowReminderScheme: Bool = false) -> Bool {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if ["http", "https"].contains(scheme) && url.host == "127.0.0.1" { return false }
+        let manualSource = DesktopProfile.manualSyncRC && action.navigationType == .linkActivated && scheme == "https"
+        let allowedSchemes = allowReminderScheme ? ["https", "http", "x-apple-reminderkit"] : ["https", "http"]
+        return manualSource || (!DesktopProfile.offlineRC && allowedSchemes.contains(scheme))
+    }
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard navigationAction.targetFrame == nil, let url = navigationAction.request.url else { return nil }
         if url.scheme == "http", url.host == "127.0.0.1", url.port == DesktopProfile.port {
             webView.load(navigationAction.request)
-        } else if ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != "127.0.0.1" {
+        } else if shouldOpenExternal(url, action: navigationAction) {
             NSWorkspace.shared.open(url)
         }
         return nil
@@ -590,16 +600,14 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
     func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void) {
         guard let url=action.request.url else {decisionHandler(.cancel);return}
-        // 新窗口请求统一交给界面代理，避免外链重复打开或在此提前被取消。
+        // 新窗口请求统一交给界面代理，并与同帧保持一致的离线/手势/HTTPS 放行策略。
         if action.targetFrame == nil {
             let local = url.scheme == "http" && url.host == "127.0.0.1" && url.port == DesktopProfile.port
-            let external = ["http", "https"].contains(url.scheme?.lowercased() ?? "") && url.host != "127.0.0.1"
-            decisionHandler(local || external ? .allow : .cancel); return
+            decisionHandler(local || shouldOpenExternal(url, action: action) ? .allow : .cancel); return
         }
         if url.scheme=="http" && url.host=="127.0.0.1" && url.port==DesktopProfile.port {decisionHandler(.allow)}
         else {
-            let manualSource = DesktopProfile.manualSyncRC && action.navigationType == .linkActivated && url.scheme == "https"
-            if manualSource || (!DesktopProfile.offlineRC && ["https","http","x-apple-reminderkit"].contains(url.scheme ?? "")) {NSWorkspace.shared.open(url)}
+            if shouldOpenExternal(url, action: action, allowReminderScheme: true) {NSWorkspace.shared.open(url)}
             decisionHandler(.cancel)
         }
     }
@@ -652,8 +660,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if response.isForMainFrame, let http=response.response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
             decisionHandler(.cancel)
-            if contentProcessRecoveryInFlight { scheduleContentProcessRecovery() }
-            else { showConnectionError("http_status_\(http.statusCode)") }
+            showConnectionError("http_status_\(http.statusCode)")
             return
         }
         decisionHandler(.allow)
@@ -663,11 +670,6 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let failure=error as NSError
         // Closing the window or replacing a navigation deliberately cancels it.
         if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
-        if contentProcessRecoveryInFlight {
-            activeNavigation=nil
-            scheduleContentProcessRecovery()
-            return
-        }
         showConnectionError("navigation_\(failure.code)")
     }
     func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) {
@@ -691,6 +693,7 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
     private func scheduleContentProcessRecovery() {
         guard !windowClosed, contentProcessRecoveryInFlight else { return }
+        navigationFinished=false
         contentProcessRetryWork?.cancel(); contentProcessRetryWork=nil
         guard contentProcessRetryCount < maxContentProcessRetries else {
             contentProcessRecoveryInFlight=false
@@ -704,11 +707,8 @@ final class DesktopHost: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let work=DispatchWorkItem { [weak self] in
             guard let self=self,!self.windowClosed,self.connectionGeneration==generation,
                   self.contentProcessRecoveryInFlight else { return }
-            guard let url = URL(string: "http://127.0.0.1:\(DesktopProfile.port)/#\(self.route)") else {
-                self.scheduleContentProcessRecovery();return
-            }
-            self.loadedPort=DesktopProfile.port
-            self.activeNavigation=self.web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:10))
+            self.contentProcessRetryWork=nil
+            self.beginReconnect(userInitiated:false)
         }
         contentProcessRetryWork=work
         DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)

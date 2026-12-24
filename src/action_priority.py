@@ -36,19 +36,22 @@ def task_view(task, category, current, source_resolved, source_obligation):
     sub = task.get('canvas_status') or {}
     status = task.get('status', 'todo')
     manual = task.get('kind') == 'manual'
+    notice = task.get('kind') == 'notice_followup'
+    non_canvas = manual or notice
     state = sub.get('state', 'unknown')
     redo = sub.get('needs_resubmission') is True
     received = sub.get('received') is True or state == 'submitted'
-    verify = not manual and (state in ('unknown', 'external') or
-                             not current and not source_resolved)
+    verify = not non_canvas and (state in ('unknown', 'external') or
+                                 not current and not source_resolved)
     personal_remaining = status not in ('done', 'archived') and bool(
-        manual or state == 'no_online' or task.get('personal_due') is not None or
+        non_canvas or state == 'no_online' or task.get('personal_due') is not None or
         status in ('doing', 'waiting') or task.get('personal_progress_explicit'))
     historical = category == 'historical'
     primary = ('history' if historical else 'verify' if verify else
                'pending' if source_obligation or personal_remaining else 'all')
     archived_unresolved = status == 'archived' and (source_obligation or verify)
     if manual: label = '个人任务'
+    elif notice: label = '公告核对目标'
     elif redo: label = '要求重交' if current else '待核对 · 上次要求重交'
     elif state == 'excused': label = '已豁免'
     elif received: label = '已提交' if current else '已提交记录'
@@ -65,7 +68,7 @@ def task_view(task, category, current, source_resolved, source_obligation):
                 source_resolved=bool(source_resolved), received=received,
                 personal_remaining=personal_remaining, archived_unresolved=archived_unresolved,
                 canvas_label=label, legacy_group=legacy,
-                strike_title=bool(manual and status == 'done'))
+                strike_title=bool(non_canvas and status == 'done'))
 
 
 def project(task, clock, state=None):
@@ -84,10 +87,12 @@ def project(task, clock, state=None):
     # longer lends its date to source obligations or home urgency.
     active_target = personal_due if status not in ('done', 'archived') else None
     manual = task.get('kind') == 'manual'
-    personal = active_target is not None or manual
-    due = active_target if active_target is not None else _epoch(task.get('due_epoch')) if manual else _epoch(task.get('source_due'))
-    current = bool(sub.get('current')) if not manual else True
-    authoritative = manual or bool(task.get('deadline_authoritative'))
+    notice = task.get('kind') == 'notice_followup'
+    non_canvas = manual or notice
+    personal = active_target is not None or non_canvas
+    due = active_target if active_target is not None else _epoch(task.get('due_epoch')) if non_canvas else _epoch(task.get('source_due'))
+    current = bool(sub.get('current')) if not non_canvas else True
+    authoritative = non_canvas or bool(task.get('deadline_authoritative'))
     # Applicability proof survives cache ageing; freshness remains separate.
     due_usable = personal or authoritative
     if not due_usable:
@@ -117,10 +122,10 @@ def project(task, clock, state=None):
                      and (sub.get('state') == 'unsubmitted' or needs_redo)
                      and task.get('source_locked_for_user') is False and task.get('source_lock_known')
                      and not closed and not scheduled and attempts_open)
-    active_intent = manual or status in ('doing', 'waiting') or active_target is not None
+    active_intent = non_canvas or status in ('doing', 'waiting') or active_target is not None
     history_date = due if due is not None else lock if source_proven else None
     old = history_date is not None and clock - history_date > HISTORY_SECONDS
-    source_obligation = bool(not manual and current and not submitted and
+    source_obligation = bool(not non_canvas and current and not submitted and
                              (sub.get('state') == 'unsubmitted' or sub.get('missing') is True or needs_redo))
     history = old and not active_intent and sub.get('missing') is not True and not needs_redo and not source_obligation
     reasons = []
@@ -132,9 +137,9 @@ def project(task, clock, state=None):
     if status == 'archived':
         category = 'historical'; reasons.append('personal_archived')
         next_action = '需要继续时，从历史记录恢复'; next_action_kind = 'restore'
-    elif status == 'done' and not needs_redo and (manual or submitted or sub.get('state') == 'no_online'):
+    elif status == 'done' and not needs_redo and (non_canvas or submitted or sub.get('state') == 'no_online'):
         category = 'complete'; reasons.append('personal_done')
-        next_action = '个人已完成；可在 Canvas 核对提交结果' if not manual else '个人任务已完成'
+        next_action = '公告核对已完成' if notice else '个人任务已完成' if manual else '个人已完成；可在 Canvas 核对提交结果'
         next_action_kind = 'review_completion'
     elif submitted and not personal_remaining:
         category = 'complete'; reasons.append('source_' + sub['state'])
@@ -184,7 +189,7 @@ def project(task, clock, state=None):
     if sub.get('state') == 'no_online' and category not in ('complete', 'historical', 'closed'):
         reasons.append('no_online_submission_required')
         next_action = '查看线下或阅读要求，并自行记录完成进度'; next_action_kind = 'check_offline_work'
-    if not manual and not current:
+    if not non_canvas and not current:
         reasons.append('source_not_current')
         if status != 'archived' and not submitted and (not personal or needs_redo):
             next_action = '先查看要求与资料；提交前在 Canvas 核对当前状态'; next_action_kind = 'verify_source'
@@ -192,7 +197,7 @@ def project(task, clock, state=None):
             # a current submission obligation. Keep its original dates below.
             if not personal and category != 'historical':
                 category = 'actionable'
-    if not manual and sub.get('state') == 'unknown' and category not in ('complete', 'historical', 'closed'):
+    if not non_canvas and sub.get('state') == 'unknown' and category not in ('complete', 'historical', 'closed'):
         reasons.append('submission_unknown')
         if not personal:
             next_action = '查看作业要求；提交状态需在 Canvas 核对'; next_action_kind = 'verify_submission'
@@ -233,12 +238,12 @@ def project(task, clock, state=None):
     hidden = correction == 'hidden' or bool(state.get('hide_from_home', task.get('hide_from_home', False))) or (snooze is not None and snooze > clock)
     visible = category not in ('historical', 'complete') and not hidden
     label = LABELS[category]
-    if category == 'overdue' and personal: label = '个人目标已过'
+    if category == 'overdue' and personal: label = '公告核对已过目标' if notice else '个人目标已过'
     if category == 'actionable':
         label = ('尚未开放 · 可先准备' if timing == 'scheduled' else
                  ('未设个人目标' if personal else 'Canvas 无截止日期') if timing == 'no_deadline' else
                  '待安排 · 核对来源' if not current and not personal else '可提前安排')
-    if not manual and not current and status != 'archived':
+    if not non_canvas and not current and status != 'archived':
         if not personal and not submitted and category != 'historical': label = '待核对提交状态'
         for reason in ('source_due_near', 'source_due_elapsed', 'source_lock_elapsed', 'future_unlock'):
             reason_labels[reason] = '按最近保存日期：' + reason_labels[reason]

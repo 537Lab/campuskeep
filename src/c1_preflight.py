@@ -68,6 +68,20 @@ def directory(path, private=False):
     return (info.st_dev, info.st_ino)
 
 
+def _overlaps(parent, parent_id, roots):
+    """Compare each directory to the other's ancestors, including case aliases."""
+    def identity(path):
+        info = path.stat()
+        return info.st_dev, info.st_ino
+
+    ancestors = {parent_id, *(identity(p) for p in parent.parents)}
+    for root in roots:
+        root = Path(root).absolute()
+        if identity(root) in ancestors or any(identity(p) == parent_id for p in root.parents):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class ExecutionIdentity:
     """Explicit reviewed linked-worktree binding; never a canonical bypass."""
@@ -207,11 +221,10 @@ session. Collection/database writes have no path in the current admission.
         require(target.parent == parent and re.fullmatch('c1-private-[a-z0-9-]+', target.name),
                 'isolation_invalid')
         self._target_check(target)
-        require(not any(parent == p or parent.is_relative_to(p) or p.is_relative_to(parent)
-                        for p in (*protected, repo)), 'isolation_overlaps')
+        require(not _overlaps(parent, parent_id, (*protected, repo)), 'isolation_overlaps')
         require(not any(p.is_symlink() for root in protected for p in (root, *root.parents)),
                 'protected_alias')
-        require(Path(a.config).parent != parent and Path(a.manifest).parent != parent,
+        require(not parent.samefile(Path(a.config).parent) and not parent.samefile(Path(a.manifest).parent),
                 'isolation_inputs_overlap')
         return (repo_id, parent_id, digest(state_raw), digest(manifest_raw), digest(cfg_raw))
 
@@ -270,9 +283,7 @@ session. Collection/database writes have no path in the current admission.
                 # Even a bad/missing protected-root declaration must not reserve
                 # inside the actual configured formal data directory.
                 cfg_root = Path(json.loads(regular_bytes(a.config))['data_root'])
-                require(not any(parent == Path(p) or parent.is_relative_to(Path(p))
-                                or Path(p).is_relative_to(parent)
-                                for p in (*a.protected_roots, a.repo, str(cfg_root))),
+                require(not _overlaps(parent, parent_identity, (*a.protected_roots, a.repo, cfg_root)),
                         'reservation_overlaps')
                 # Pin the already checked directory, so path replacement cannot
                 # redirect the sole control write into a different data root.
@@ -306,6 +317,7 @@ session. Collection/database writes have no path in the current admission.
                 require(self._requests == 0, 'request_cap')
                 self._requests += 1
                 # Only in-memory dispatch. Immutable endpoint/snapshot; no reread config.
+                require(time.monotonic() < self._auth.expires_monotonic, 'authorization_expired')
                 status = self._transport._send('GET', PROFILE, 5)
                 require(type(status) is int and status == 200, 'authentication_stopped')
                 self._state = 'complete'

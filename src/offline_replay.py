@@ -16,10 +16,12 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from pathlib import Path
-import stat
+from urllib.parse import urlsplit
+
 from platform_compat import lock_file, unlock_file, verify_safe_tree_windows
 
 from sync import Store, atomic, clean, packed
@@ -68,7 +70,7 @@ def _private_path(root, path):
 def _read_json(path: Path, root=None):
     path = _private_path(root, path) if root is not None else Path(path)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
         with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -167,8 +169,12 @@ def _validate_payload(endpoint, payload):
                 raise ReplayError('cross_course_payload')
             url = row.get('html_url')
             if url:
-                path = re.sub(r'^[a-z]+://[^/]+', '', str(url))
-                if not path.startswith('/courses/' + scope.removeprefix('course_') + '/'):
+                try:
+                    parsed = urlsplit(str(url))
+                except ValueError as error:
+                    raise ReplayError('source_origin_mismatch') from error
+                if (parsed.scheme != 'https' or not parsed.hostname
+                        or not parsed.path.startswith('/courses/' + scope.removeprefix('course_') + '/')):
                     raise ReplayError('source_origin_mismatch')
         return
     if family == 'known_courses':
@@ -357,6 +363,11 @@ def _validate_root(root):
     data = _private_path(root, root / 'data')
     if not config_path.is_file() or not data.is_dir():
         raise ReplayError('rc_private_root_required')
+    if sys.platform == 'win32':
+        for path in (root, data, config_path):
+            verify_safe_tree_windows(path)
+    elif any(path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077 for path in (root, data, config_path)):
+        raise ReplayError('private_permissions_required')
     # The library entry also rejects pre-existing Store/derived-file aliases.
     # Audit coverage is process-wide only in the CLI; no hostile writer may swap
     # components after this scan.
@@ -366,8 +377,6 @@ def _validate_root(root):
     config = _read_json(config_path, root)
     if not isinstance(config, dict) or config.get('rc_offline') is not True or config.get('data_root') != str(data):
         raise ReplayError('rc_offline_root_required')
-    if any(path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077 for path in (root, data, config_path)):
-        raise ReplayError('private_permissions_required')
     return config_path, data
 
 

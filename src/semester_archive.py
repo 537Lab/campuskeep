@@ -507,9 +507,22 @@ a{{color:var(--accent);text-decoration:none;font-weight:600}}a:hover{{text-decor
 '''
 
 
+def _iter_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                yield k
+            yield from _iter_strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _iter_strings(item)
+
+
 def _assert_no_credentials_leaked(text_blobs):
-    """防御性自检：确保导出文本不含本地配置文件中的私密字段名或值。"""
-    pattern = re.compile(r'"(?:' + '|'.join(CREDENTIAL_KEYS) + r')"\\s*:', re.I)
+    """拒绝导出文本中的 JSON 凭据字段。"""
+    pattern = re.compile(r'"(?:' + '|'.join(CREDENTIAL_KEYS) + r')"\s*:', re.I)
     for blob in text_blobs:
         if pattern.search(blob):
             raise ValueError('archive_credential_leak_detected')
@@ -631,7 +644,9 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
                             lines.append('')
                     if has_content:
                         rel_note = Path('notes') / f'{_safe_filename(sc, "notes")}-notes.md'
-                        note_bytes = '\n'.join(lines).encode('utf-8')
+                        note_text = '\n'.join(lines)
+                        _assert_no_credentials_leaked([note_text])
+                        note_bytes = note_text.encode('utf-8')
                         (staging_dir / rel_note).write_bytes(note_bytes)
                         manifest_files.append({
                             'path': rel_note.as_posix(),
@@ -643,7 +658,7 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
             # 3. 写入自包含离线 HTML 阅读器
             dataset_for_render = dict(dataset, gaps=runtime_gaps)
             html_text = _render_offline_html(dataset_for_render, copied_map, exported_at, archive_id, include_notes)
-            _assert_no_credentials_leaked([html_text])
+            _assert_no_credentials_leaked([html.unescape(html_text)])
             html_bytes = html_text.encode('utf-8')
             (staging_dir / 'index.html').write_bytes(html_bytes)
             manifest_files.append({
@@ -670,7 +685,9 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
                 cov_lines.append('## 缺失与未打包清单')
                 for g in runtime_gaps:
                     cov_lines.append(f'- [{g.get("scope", "")}] {g.get("title", "")}：{g.get("detail", "")}')
-            cov_bytes = ('\n'.join(cov_lines) + '\n').encode('utf-8')
+            cov_text = '\n'.join(cov_lines) + '\n'
+            _assert_no_credentials_leaked([cov_text])
+            cov_bytes = cov_text.encode('utf-8')
             (staging_dir / 'COVERAGE.md').write_bytes(cov_bytes)
             manifest_files.append({
                 'path': 'COVERAGE.md',
@@ -693,7 +710,9 @@ def export_archive(wb, scopes=None, include_files=True, include_notes=True, crea
                 'copied_files': copied_files,
                 'files': manifest_files,
             }
-            manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+            manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + '\n'
+            _assert_no_credentials_leaked([manifest_text, *_iter_strings(manifest)])
+            manifest_bytes = manifest_text.encode('utf-8')
             (staging_dir / 'MANIFEST.json').write_bytes(manifest_bytes)
             total_bytes += len(manifest_bytes)
 

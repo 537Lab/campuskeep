@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -243,7 +244,7 @@ class CloudQuickConnect:
 
         def worker():
             import bridge_runtime
-            rclone_bin = None
+            staging = None
             try:
                 with self.allow_network_ctx():
                     rclone_bin = ensure_rclone_binary(
@@ -254,8 +255,16 @@ class CloudQuickConnect:
                 if self.snapshot().get("status") == "cancelled":
                     return
 
-                cfg_file = managed_rclone_config(self.private_dir)
-                cfg_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                live_config = managed_rclone_config(self.private_dir)
+                live_config.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                # Isolate rclone's writes (including backups) until mkdir succeeds.
+                staging = tempfile.TemporaryDirectory(dir=live_config.parent)
+                cfg_file = Path(staging.name) / live_config.name
+                cfg_file.touch(mode=0o600)
+                if sys.platform != "win32":
+                    os.chmod(cfg_file, 0o600)
+                if live_config.is_file():
+                    shutil.copyfile(live_config, cfg_file)
                 env = bridge_runtime._environment()
                 env["RCLONE_CONFIG"] = str(cfg_file)
                 # 清理可能残留的加密密码环境变量，确保私有配置可读写
@@ -367,9 +376,6 @@ class CloudQuickConnect:
                     with self._lock:
                         self._proc = None
 
-                if cfg_file.is_file() and sys.platform != "win32":
-                    os.chmod(cfg_file, 0o600)
-
                 self._update(
                     status="verifying",
                     auth_url=None,
@@ -390,19 +396,22 @@ class CloudQuickConnect:
                     )
                 if mk.returncode != 0:
                     raise RuntimeError("cloud_remote_init_failed")
+                if sys.platform != "win32":
+                    os.chmod(cfg_file, 0o600)
 
                 saved_cfg = {
                     "type": "rclone",
                     "provider": provider,
                     "remote": remote_spec,
                     "rclone_bin": str(rclone_bin),
-                    "rclone_config": str(cfg_file),
+                    "rclone_config": str(live_config),
                     "auto_upload": True,
                 }
                 # Commit under the lock, then let the callback acquire app locks.
                 with self._lock:
                     if self._state.get('status') == 'cancelled':
                         return
+                    os.replace(cfg_file, live_config)
                     self._state.update(
                         status="success",
                         auth_url=None,
@@ -419,9 +428,13 @@ class CloudQuickConnect:
                         finished_at=int(time.time()),
                     )
             finally:
-                self.allow_binary_setter(None)
-                with self._lock:
-                    self._running = False
+                try:
+                    if staging is not None:
+                        staging.cleanup()
+                finally:
+                    self.allow_binary_setter(None)
+                    with self._lock:
+                        self._running = False
 
         threading.Thread(target=worker, daemon=True).start()
         return self.snapshot()

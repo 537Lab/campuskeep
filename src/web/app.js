@@ -22,6 +22,8 @@
   let fileCountMode = (() => { try { return localStorage.getItem('ck_file_count_mode') === 'raw' ? 'raw' : 'grouped'; } catch { return 'grouped'; } })(); // 'grouped' | 'raw'
   let bulkNoticeExpanded = false; // 批量数据集归并说明默认日常收起
   let fileStatsCache = { entriesRef: null, foldersRef: null, model: null };
+  let indexedFileEntries = null;
+  const filesByScope = new Map();
 
   // 动态页状态
   let newsFilter = 'key'; // 'key' | 'all' | 'unread'
@@ -67,6 +69,7 @@
   // 学期档案状态
   let archivePreviewData = null;
   let archivePreviewLoading = false;
+  let archivePreviewError = '';
   let archiveExportBusy = false;
   let archiveLastResult = null;
   let archiveSelectedScopes = null;
@@ -193,12 +196,13 @@
     cloud_folder_unavailable: '指定的本地云盘文件夹不存在',
     cloud_remote_missing: '请填写 rclone 远端目标（例如 remote:CampusKeep）',
     rclone_not_installed: '本机未找到 rclone 可执行文件，请在设置中指定路径',
-    task_revision_conflict: '笔记刚有新版本，已自动为你同步最新状态',
+    task_revision_conflict: '同一字段已有新版本，未覆盖。草稿已保留，请复制后重新打开任务核对',
     timetable_title_required: '请填写课程名称',
     timetable_invalid_weekday: '请选择有效的星期（周一至周日）',
     timetable_invalid_time: '请输入有效时间（如 09:00）',
     timetable_invalid_time_range: '下课时间须晚于上课时间',
     timetable_ics_invalid: '课表文件无效或体积过大',
+    timetable_ics_range_unsupported: '无法安全解析这组批量调课，请拆分为独立的每周课程后重新导入。原课表未变',
     timetable_ics_empty: '未在 .ics 文件中找到有效课程日程',
     timetable_limit_reached: '周课表最多容纳 150 节。请减少课程数量后重试，原课表未变',
     timetable_replace_empty: '新课表与手动课程完全重复，已保留原课表',
@@ -571,9 +575,20 @@
     const wantsAssignDir = !isProjectTask && /(assign|homework|hw|phase|lab|problem\s*set|tutorial|quiz|作业|实验)/i.test(titleLow);
     const docExtRe = /\.(pdf|docx?|pptx?|md|txt|ipynb|zip|xlsx?|csv)$/i;
 
+    const entries = fileEntries();
+    if (indexedFileEntries !== entries) {
+      filesByScope.clear();
+      for (const file of entries) {
+        const scope = scopeOf(file);
+        if (!filesByScope.has(scope)) filesByScope.set(scope, []);
+        filesByScope.get(scope).push(file);
+      }
+      indexedFileEntries = entries;
+    }
+
     const scored = [];
-    for (const f of fileEntries()) {
-      if (scopeOf(f) !== sc || attached.has(f.key) || fileBlock[f.status]) continue;
+    for (const f of filesByScope.get(sc) || []) {
+      if (attached.has(f.key) || fileBlock[f.status]) continue;
       const nameLow = String(f.name || f.filename || '').toLowerCase();
       const pathLow = String(f.folder_path || '').toLowerCase();
       const combined = `${pathLow} ${nameLow}`;
@@ -1270,7 +1285,10 @@
         }
         return true;
       } catch (err) {
-        if (err?.message === 'superseded_local_state') return;
+        if (err?.message === 'superseded_local_state') {
+          if (S && !window.campuskeepPageReady) pageDidRender();
+          return;
+        }
         startupRenderFailed = !S;
         if (S?.next_task_change_at && Date.now() >= S.next_task_change_at * 1000) renderAll({ background: true });
         const banner = $('#banner');
@@ -1709,6 +1727,51 @@
     return {sections, datedCount, overdue, overdueLabel, todayCount: today.length, weekCount: today.length + week.length};
   }
 
+  function renderExamAuthority(course, expanded) {
+    const rules = course.exam_authority;
+    if (!rules?.length) return '';
+    const labels = { mode: '形式', a4: 'A4 纸', calculator: '计算器', schedule: '日程', date: '日期',
+      time: '时间', location: '地点', final_weight: '期末占比', assignment_weight: '作业占比' };
+    return `<details class="fact-box" ${expanded ? 'open' : ''}>
+      <summary><strong>${E(courseCode(course))} · 官方考试与评分</strong> · ${rules.length} 项</summary>
+      <span>Canvas 历史记录，本轮未重新核实。请以课程原文为准。</span>
+      ${rules.map(rule => `<div>
+        <strong>${E(rule.exam)} ${E(labels[rule.field])}</strong>
+        ${rule.conflict ? ' · 记录冲突，请核对原文' : ''}
+        ${rule.versions.map(v => `<div>${E(v.value)}
+          <span>《${E(v.source_title)}》${v.source_at ? '来源时间 ' + E(fmtFullDate(v.source_at)) + ' · ' : ''}观测 ${E(fmtFullDate(v.observed_at))}</span>
+        </div>`).join(rule.conflict ? '或' : '↓ 更新记录')}
+      </div>`).join('')}
+    </details>`;
+  }
+
+  function renderSubmissionGuard(task) {
+    const entries = task.submission_guard;
+    if (!entries?.length) return '';
+    const current = entries.find(row => row.key === task.key);
+    const roles = { main: '主提交入口', backup: '备用入口（Backup）', summary: '计分汇总项',
+      upload: '上传入口', unknown: '入口用途未标明' };
+    return `<section class="section-block" aria-label="提交前自检清单">
+      <div class="section-head"><h2>提交前自检清单</h2></div>
+      <small>以下为 Canvas 记录，本轮未重新核实。开放时间与截止时间不同，个人适用日期请核对原页。</small>
+      ${entries.map(row => `<div class="fact-box">
+        <strong>${row.key === task.key ? '当前 · ' : ''}${E(roles[row.role])} · ${E(row.title)}</strong>
+        ${row.observed_at ? `<span>观测 ${E(fmtFullDate(row.observed_at))}</span>` : ''}
+        <div>Available（开放） ${E(fmtFullDate(row.unlock_at))}</div>
+        <div>Due（记录截止） ${E(fmtFullDate(row.due_at))}</div>
+        ${row.allowed_extensions.length ? `<div>允许格式 ${E(row.allowed_extensions.map(ext => '.' + ext).join('、'))}</div>` : ''}
+        ${row.naming.map(line => `<div>命名原文 · ${E(line)}</div>`).join('')}
+      </div>`).join('')}
+      ${current.role === 'summary' ? '<strong>这是计分汇总项，请核对实际提交入口。</strong>' : `
+        ${current.role === 'backup' ? '<strong>当前是备用入口，请先核对老师的启用说明。</strong>' : ''}
+        <label>当前入口文件预检
+          <input type="file" data-check-submission="${E(task.key)}">
+        </label>
+        <small>仅在本机检查文件名和大小，不读取内容，不提交文件。</small>
+        <output aria-live="polite"></output>`}
+    </section>`;
+  }
+
   function renderDuePage() {
     const q = dueSearch.trim().toLowerCase();
     const filtered = tasks().filter((t) => {
@@ -1803,6 +1866,8 @@
           </div>
         </div>
 
+        ${courses().filter(c => !dueCourseFilter || scopeOf(c) === dueCourseFilter)
+          .map(c => renderExamAuthority(c, !!dueCourseFilter)).join('')}
         <div id="due-list-region">${listHtml}</div>
       `,
     };
@@ -2419,6 +2484,7 @@
           <a href="#course?id=${E(encodeURIComponent(sc))}&tab=files" class="${subTab === 'files' ? 'selected' : ''}">资料 <small>${cFilesCount}</small></a>
           <a href="#course?id=${E(encodeURIComponent(sc))}&tab=news" class="${subTab === 'news' ? 'selected' : ''}">动态 <small>${cNews.length}</small></a>
         </div>
+        ${renderExamAuthority(c, true)}
         ${bodyHtml}
       `,
     };
@@ -2426,7 +2492,7 @@
 
   // ==================== 页面 5：设置（AI 中文翻译 + 本地/云盘同步 + 离线档案） ====================
   async function loadArchivePreview(force = false) {
-    if (archivePreviewLoading || (archivePreviewData && !force)) return;
+    if (archivePreviewLoading || (!force && (archivePreviewData || archivePreviewError))) return false;
     archivePreviewLoading = true;
     try {
       const res = await api({ action: 'semester_archive_preview' });
@@ -2439,8 +2505,11 @@
         const kept = [...archiveSelectedScopes].filter((sc) => validSet.has(sc));
         archiveSelectedScopes = new Set(kept.length ? kept : validScopes);
       }
-    } catch {
-      // 忽略静默错误
+      archivePreviewError = '';
+      return true;
+    } catch (err) {
+      archivePreviewError = humanError(err);
+      return false;
     } finally {
       archivePreviewLoading = false;
       renderAll();
@@ -2456,7 +2525,7 @@
 
   function renderSettingsPage() {
     const tab = activeSettingsTab();
-    if (tab === 'updates' && !archivePreviewData && !archivePreviewLoading) setTimeout(() => loadArchivePreview(false), 10);
+    if (tab === 'updates' && !archivePreviewData && !archivePreviewLoading && !archivePreviewError) setTimeout(() => loadArchivePreview(false), 10);
     const p = archivePreviewData;
     const stats = p?.summary || p || {};
     const themeChoice = currentThemeChoice();
@@ -3002,7 +3071,7 @@
             ${upd.status === 'ready' ? `<button type="button" class="btn btn-primary" id="apply-update-btn">重启更新 (v${E(upd.latest_version || '')})</button>` : ''}
             ${upd.available && upd.status !== 'ready' && canInplace ? `<button type="button" class="btn btn-primary" id="install-update-btn" ${updBusy ? 'disabled' : ''}>更新到 v${E(upd.latest_version || '')}</button>` : ''}
             <button type="button" class="btn btn-soft" data-open-welcome-wizard="0">欢迎与配置引导</button>
-            <a class="btn btn-soft" href="${E(upd.release_url || 'https://github.com/537Lab/campuskeep/releases/latest')}" target="_blank" rel="noopener noreferrer">发行说明 ↗</a>
+            <a class="btn btn-soft" href="${E(safeUrl(upd.release_url) || 'https://github.com/537Lab/campuskeep/releases/latest')}" target="_blank" rel="noopener noreferrer">发行说明 ↗</a>
           </div>
         </section>
 
@@ -3011,6 +3080,7 @@
             <h2>离线学期档案</h2>
             <button type="button" id="archive-refresh-preview" class="btn btn-xs btn-soft" ${archivePreviewLoading ? 'disabled' : ''}>刷新</button>
           </div>
+          ${archivePreviewError ? `<div class="notice-banner is-warn" role="alert"><span>档案预览失败：${E(archivePreviewError)}。请点击“刷新”重试。</span></div>` : ''}
           <div class="archive-stats-grid">
             <div class="archive-stat"><span>课程</span><strong>${stats.courses_count ?? courses().length}</strong></div>
             <div class="archive-stat"><span>本机原件</span><strong>${stats.files_available_count ?? availFiles}</strong></div>
@@ -3239,9 +3309,18 @@
             <button type="button" class="btn btn-primary" id="ai-confirm-pdfs">确认发送</button>
           </div>`);
         const confirmed = await new Promise(resolve => {
-          modal.addEventListener('close', () => resolve(false), { once: true });
+          let settled = false;
+          const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            modal.removeEventListener('close', onClose);
+            resolve(val);
+          };
+          const onClose = () => finish(false);
+          activeModalDispose = onClose;
+          modal.addEventListener('close', onClose, { once: true });
           $('#ai-confirm-pdfs').addEventListener('click', () => {
-            resolve(true);
+            finish(true);
             closeModal();
           }, { once: true });
         });
@@ -3353,6 +3432,7 @@
             </div>`;
           })()}
 
+          ${renderSubmissionGuard(t)}
           ${renderAiPanelHtml(t, 'task')}
 
           ${refNotices.length ? `<div class="section-block">
@@ -3425,6 +3505,9 @@
           </form>
         </div>
       </div>`;
+      const form = $('#task-edit');
+      form.baseline = taskEditFields(t);
+      form.initialValues = { note: form.elements.note.value, personal_due: form.elements.personal_due.value };
     } else if (drawer.kind === 'news') {
       const n = activities().find((x) => x.key === drawer.key);
       if (!n) { drawer = null; layer.innerHTML = ''; return; }
@@ -3472,11 +3555,31 @@
 
   // ==================== 周课表页面 ====================
   const WEEK_MS = 7 * 86400000;
+  // iso 是按首节投影推算的周次锚点。跨时区系列的实际日期可能落在相邻周。
   function timetableMeets(item, iso) {
     if (!item.start_date) return true;
     return iso >= item.start_date && (!item.end_date || iso <= item.end_date)
       && (Date.parse(iso) - Date.parse(item.start_date)) % ((item.interval_weeks || 1) * WEEK_MS) === 0
       && !item.excluded_dates?.includes(iso);
+  }
+
+  function timetableInstant(item, iso) {
+    const wall = Date.parse(item.source_start + 'Z') + Date.parse(iso) - Date.parse(item.start_date);
+    const clock = new Intl.DateTimeFormat('en-GB', {
+      timeZone: item.tzid, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric',
+      hour: 'numeric', minute: 'numeric', second: 'numeric',
+    });
+    const offset = ms => {
+      const p = Object.fromEntries(clock.formatToParts(ms).map(x => [x.type, Number(x.value)]));
+      return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - ms;
+    };
+    // 与 ZoneInfo 的 fold=0 一致，重叠时取第一次，跳时缺口沿用切换前偏移。
+    const before = offset(wall - 86400000);
+    const start = wall - before;
+    const actual = offset(start);
+    if (actual === before) return start;
+    const corrected = wall - actual;
+    return offset(corrected) === actual ? corrected : start;
   }
 
   function canvasEventRange(ev) {
@@ -3509,7 +3612,11 @@
         let week = direction < 0 ? before : Math.max(first, before + step);
         while (week >= first && week <= last) {
           const date = new Date(Date.parse(item.start_date) + (week - first) * WEEK_MS);
-          if (timetableMeets(item, date.toISOString().slice(0, 10))) { weeks.push(week); break; }
+          const iso = date.toISOString().slice(0, 10);
+          if (timetableMeets(item, iso)) {
+            weeks.push(item.tzid ? weekOf(new Date(timetableInstant(item, iso))) : week);
+            break;
+          }
           week += direction * step;
         }
       }
@@ -3572,25 +3679,34 @@
       });
     };
     let weekCount = 0;
-    for (const item of entries) {
-      const day = weekDays[item.weekday - 1];
-      if (!day || !timetableMeets(item, day.iso)) continue;
-      addBlock(item, 'entry', day, item.start_time, item.end_time);
-      weekCount++;
-    }
-
     // 跨日事件只在本周的各个本地日期内分段，周计数仍按原事件计算。
-    for (const ev of canvasEvents) {
-      const { start, end, last } = canvasEventRange(ev);
-      if (!(start < weekDays[6].endMs && last >= weekDays[0].startMs)) continue;
+    const addRange = (item, kind, { start, end, last }) => {
+      if (!(start < weekDays[6].endMs && last >= weekDays[0].startMs)) return;
       weekCount++;
       for (const day of weekDays) {
         if (start >= day.endMs || last < day.startMs) continue;
         const startTime = start < day.startMs ? '00:00' : fmtDateInputValue(start).slice(-5);
         const endTime = end >= day.endMs ? '24:00' : end > start ? fmtDateInputValue(end).slice(-5) : '';
-        addBlock(ev, 'canvas', day, startTime, endTime);
+        addBlock(item, kind, day, startTime, endTime);
+      }
+    };
+    for (const item of entries) {
+      const day = weekDays[item.weekday - 1];
+      if (!day) continue;
+      if (item.tzid) {
+        for (const shift of [-WEEK_MS, 0, WEEK_MS]) {
+          const iso = new Date(Date.parse(day.iso) + shift).toISOString().slice(0, 10);
+          if (!timetableMeets(item, iso)) continue;
+          const start = timetableInstant(item, iso);
+          const end = start + item.duration_seconds * 1000;
+          addRange(item, 'entry', { start, end, last: end - 1 });
+        }
+      } else if (timetableMeets(item, day.iso)) {
+        addBlock(item, 'entry', day, item.start_time, item.end_time);
+        weekCount++;
       }
     }
+    for (const ev of canvasEvents) addRange(ev, 'canvas', canvasEventRange(ev));
 
     const renderBlock = (b, day, outside) => {
       const action = b.kind === 'entry' ? `data-tt-edit="${E(b.id)}"` : b.course_scope ? `data-go="course?id=${encodeURIComponent(b.course_scope)}"` : '';
@@ -3840,7 +3956,7 @@
         <span>${E(upd.message || `发现新版本 v${upd.latest_version || ''}`)}</span>
       </div>
       <div class="row-actions">
-        ${upd.status === 'ready' ? `<button type="button" class="btn btn-xs btn-primary" id="apply-update-btn">立即重启更新</button>` : (upd.install_target?.supported && upd.status === 'available' ? `<button type="button" class="btn btn-xs btn-primary" id="install-update-btn">一键更新</button>` : `<a class="btn btn-xs btn-soft" href="${E(upd.release_url || 'https://github.com/537Lab/campuskeep/releases/latest')}" target="_blank" rel="noopener noreferrer">去下载 ↗</a>`)}
+        ${upd.status === 'ready' ? `<button type="button" class="btn btn-xs btn-primary" id="apply-update-btn">立即重启更新</button>` : (upd.install_target?.supported && upd.status === 'available' ? `<button type="button" class="btn btn-xs btn-primary" id="install-update-btn">一键更新</button>` : `<a class="btn btn-xs btn-soft" href="${E(safeUrl(upd.release_url) || 'https://github.com/537Lab/campuskeep/releases/latest')}" target="_blank" rel="noopener noreferrer">去下载 ↗</a>`)}
         <a class="btn btn-xs btn-soft" href="#settings?tab=updates">更新设置</a>
         <button type="button" class="btn btn-xs btn-ghost" id="dismiss-update-banner">暂不提醒</button>
       </div>
@@ -3886,8 +4002,11 @@
         openWelcomeWizard(0);
       }
     } else if (welcomeWizardOpen) {
-      const activeId = document.activeElement?.id || '';
-      if (activeId !== 'wizard-origin-input' && activeId !== 'wizard-token-input') {
+      const activeEl = document.activeElement;
+      const activeId = activeEl?.id || '';
+      const wizardFocused = Boolean($('#welcome-wizard')?.contains(activeEl));
+      if (!isComposing && !(background && wizardFocused)
+          && activeId !== 'wizard-origin-input' && activeId !== 'wizard-token-input' && activeId !== 'wizard-school-search') {
         renderWelcomeWizard();
       }
     }
@@ -4194,9 +4313,16 @@
   }
 
   // ==================== 弹窗与交互动作 ====================
+  let activeModalDispose = null;
+
   function showModalHtml(title, bodyHtml, headRightHtml = '') {
     const m = $('#modal');
     if (!m) return null;
+    if (typeof activeModalDispose === 'function') {
+      const dispose = activeModalDispose;
+      activeModalDispose = null;
+      try { dispose(); } catch {}
+    }
     m.innerHTML = `<div class="modal-shell">
       <div class="modal-head">
         <h2>${E(title)}</h2>
@@ -4213,6 +4339,7 @@
 
   function closeModal() {
     const m = $('#modal');
+    activeModalDispose = null;
     if (m?.open) m.close();
   }
 
@@ -4644,12 +4771,15 @@
           <button type="button" class="btn btn-primary" data-close-modal>留下</button>
         </div>
       `);
-      $('#modal')?.addEventListener('close', () => {
+      const onCloseDraftModal = () => {
         if (draftState?.dirty && input?.isConnected && selection) {
           input.focus({ preventScroll: true });
           input.setSelectionRange(...selection);
         }
-      }, { once: true });
+      };
+      const draftModal = $('#modal');
+      activeModalDispose = () => { draftModal?.removeEventListener('close', onCloseDraftModal); };
+      draftModal?.addEventListener('close', onCloseDraftModal, { once: true });
       $('#discard-draft-confirm').addEventListener('click', () => { draftState = null; closeModal(); fn(); }, { once: true });
       return;
     }
@@ -4695,8 +4825,9 @@
         // 乐观标记已读，一帧内刷新未读角标，后台静默落盘不闪屏
         item.read = true;
         api({ action: 'activity_read', key, read: true }).catch(() => {
-          item.read = false;
-          renderAll();
+          const liveItem = activities().find((n) => n.key === key);
+          if (liveItem) liveItem.read = false;
+          renderAll({ background: true });
         });
       }
       renderAll();
@@ -4743,6 +4874,14 @@
   // 不能覆盖这些仍在飞行中的本地意图。
   const taskPatchRecovery = new Map();
 
+  function taskEditFields(task) {
+    return {
+      note: task.note ?? '',
+      personal_due: personalDueOf(task) ?? null,
+      status: taskStatusRecovery.get(task.key)?.confirmed ?? task.status ?? 'todo',
+    };
+  }
+
   function taskPatchBaseline(task, patch) {
     return Object.fromEntries(Object.keys(patch).filter((field) => field !== 'status')
       .map((field) => [field, { present: Object.prototype.hasOwnProperty.call(task || {}, field), value: task?.[field] }]));
@@ -4759,7 +4898,10 @@
     for (const [key, patches] of taskPatchRecovery) {
       const current = byKey.get(key);
       if (!current) continue;
-      for (const entry of patches) entry.confirmed = taskPatchBaseline(current, entry.patch);
+      for (const entry of patches) {
+        entry.confirmed = taskPatchBaseline(current, entry.patch);
+        entry.fields = taskEditFields(current);
+      }
       for (const entry of patches) Object.assign(current, entry.patch);
     }
     for (const [key, recovery] of taskStatusRecovery) {
@@ -4810,56 +4952,49 @@
         return { ok: true, superseded: true };
       }
       const t = tasks().find((x) => x.key === key);
-      let body = { action: 'task', key, operation_id: genOperationId(), patch };
-      if (typeof t?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(t.personal_revision)) {
-        body.expected_revision = t.personal_revision;
-      }
-      if (form) {
-        const previous = form.pendingSave;
-        // 回执丢失后，后台刷新可能已经读到了本次修改。重放完整请求以复用原撤销记录。
-        if (previous && previous.patch.note === patch.note && previous.patch.personal_due === patch.personal_due
-            && (previous.expected_revision === body.expected_revision
-              || (t?.note === patch.note && (personalDueOf(t) ?? null) === patch.personal_due))) {
-          body = previous;
-        }
-        form.pendingSave = body;
-      }
+      if (!t) throw Error('task_not_found');
       const inFlight = taskPatchRecovery.get(key) || [];
-      const entry = { patch, confirmed: taskPatchBaseline(t, patch) };
+      const entry = { patch, confirmed: taskPatchBaseline(t, patch), fields: taskEditFields(t) };
+      const baseline = form?.baseline ?? entry.fields;
       let saved = false;
       inFlight.push(entry);
       taskPatchRecovery.set(key, inFlight);
       try {
-        const res = await api(body);
-        // 保存确认后，之前发出的 GET 即使此时才返回也已过期；不能等待它才推进保存队列。
-        stateObservationWatermark = ++stateRequestSequence;
-        if (patch.status !== undefined && taskStatusRecovery.has(key)) taskStatusRecovery.get(key).confirmed = patch.status;
-        const current = tasks().find((x) => x.key === key);
-        if (current && typeof res?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res.personal_revision)) {
-          current.personal_revision = res.personal_revision;
-        }
-        saved = true;
-        return res;
-      } catch (err) {
-        if (!retried && err?.message === 'task_revision_conflict' && (expectedSeq === null || taskOpSeq.get(key) === expectedSeq)) {
-          await refresh();
-          const t2 = tasks().find((x) => x.key === key);
-          const retryBody = { action: 'task', key, operation_id: genOperationId(), patch };
-          if (typeof t2?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(t2.personal_revision)) {
-            retryBody.expected_revision = t2.personal_revision;
+        // 刷新会把本地补丁叠加到 S，冲突检查必须使用叠加前的字段。
+        for (;;) {
+          const current = tasks().find((x) => x.key === key);
+          const revision = current?.personal_revision;
+          if (!/^[0-9a-f]{64}$/.test(revision)) throw Error('invalid_task_revision');
+          const previous = form?.pendingSave;
+          const fields = Object.keys(patch);
+          const replay = previous && JSON.stringify(previous.patch) === JSON.stringify(patch)
+            && (previous.expected_revision === revision || fields.every(k => entry.fields[k] === patch[k]));
+          if (!replay && fields.some(k => entry.fields[k] !== baseline[k])) {
+            throw Error('task_revision_conflict');
           }
-          if (form) form.pendingSave = retryBody;
-          const res2 = await api(retryBody);
+          const body = replay ? previous : { action: 'task', key, operation_id: genOperationId(), patch, expected_revision: revision };
+          if (form) form.pendingSave = body;
+          let res;
+          try {
+            res = await api(body);
+          } catch (err) {
+            if (err?.message !== 'task_revision_conflict') throw err;
+            if (form) delete form.pendingSave;
+            if (retried || !await refresh()) throw err;
+            if (expectedSeq !== null && taskOpSeq.get(key) !== expectedSeq) return { ok: true, superseded: true };
+            retried = true;
+            continue;
+          }
           stateObservationWatermark = ++stateRequestSequence;
           if (patch.status !== undefined && taskStatusRecovery.has(key)) taskStatusRecovery.get(key).confirmed = patch.status;
-          const current = tasks().find((x) => x.key === key);
-          if (current && typeof res2?.personal_revision === 'string' && /^[0-9a-f]{64}$/.test(res2.personal_revision)) {
-            current.personal_revision = res2.personal_revision;
+          const latest = tasks().find((x) => x.key === key);
+          if (latest && /^[0-9a-f]{64}$/.test(res?.personal_revision)) {
+            latest.personal_revision = res.personal_revision;
           }
+          if (form) Object.assign(form.baseline, patch);
           saved = true;
-          return res2;
+          return res;
         }
-        throw err;
       } finally {
         const currentPatches = taskPatchRecovery.get(key);
         if (saved && form) delete form.pendingSave;
@@ -5149,8 +5284,9 @@
       try {
         await api({ action: 'activity_read', key: k, read: nextRead });
       } catch (err) {
-        item.read = prevRead;
-        renderAll();
+        const liveItem = activities().find((n) => n.key === k);
+        if (liveItem) liveItem.read = prevRead;
+        renderAll({ background: true });
         toast(humanError(err));
       }
       return;
@@ -5167,8 +5303,9 @@
       try {
         await api({ action: 'activity_read', keys, read: true });
       } catch (err) {
-        scopedList.forEach((n) => { n.read = false; });
-        renderAll();
+        const keySet = new Set(keys);
+        activities().forEach((n) => { if (keySet.has(n.key)) n.read = false; });
+        renderAll({ background: true });
         toast(humanError(err));
       }
       return;
@@ -5980,9 +6117,10 @@
         await confirmLocalMutation();
         await refresh();
         if (!S?.demo_semester && (S?.desktop_sync?.course_scope || []).length) {
-          await api({ action: 'cloud_sync_run', consent: true }).catch(() => {});
+          let syncErr = '';
+          await api({ action: 'cloud_sync_run', consent: true }).catch((err) => { syncErr = humanError(err); });
           await refresh();
-          toast(`已一键启用 ${label} 自动同步，并开始镜像课件`);
+          toast(syncErr ? `已保存 ${label} 设置，但立即同步未启动：${syncErr}` : `已一键启用 ${label} 自动同步，并开始镜像课件`);
         } else {
           toast(`已一键启用 ${label} 自动同步（拉取课程后将自动镜像）`);
         }
@@ -6087,21 +6225,25 @@
         const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
         const mode = S?.auto_sync?.mode || 'periodic';
         const iv = Number(S?.auto_sync?.interval || 120);
+        const stepErrs = [];
         if (selected.length && mode !== 'manual') {
-          await api({ action: 'configure_auto_sync', mode, courses: selected, interval: iv, consent: true, recovery_consent: true }).catch(() => {});
+          await api({ action: 'configure_auto_sync', mode, courses: selected, interval: iv, consent: true, recovery_consent: true }).catch((err) => { stepErrs.push(humanError(err)); });
         }
         if (selected.length) {
-          await startSyncChain(selected).catch(() => {});
+          await startSyncChain(selected).catch((err) => { stepErrs.push(humanError(err)); });
         }
         await refresh();
         if ($('#sync-modal-body')) renderSyncModalInner();
-        toast('已获得钥匙串授权，自动同步已恢复并开始同步最新数据');
+        toast(stepErrs.length ? `钥匙串已授权，但后续同步未完全启动：${stepErrs[0]}` : '已获得钥匙串授权，自动同步已恢复并开始同步最新数据');
       } catch (err) { toast(humanError(err)); }
       return;
     }
 
     // 离线档案
-    if (el.closest('#archive-refresh-preview')) { await loadArchivePreview(true); toast('统计已刷新'); return; }
+    if (el.closest('#archive-refresh-preview')) {
+      if (await loadArchivePreview(true)) toast('统计已刷新');
+      return;
+    }
 
     if (el.closest('#archive-export-btn')) {
       archiveExportBusy = true;
@@ -6187,6 +6329,21 @@
 
   document.addEventListener('change', async (e) => {
     const t = e.target;
+    if (t.matches('[data-check-submission]')) {
+      const file = t.files[0];
+      const result = t.closest('section').querySelector('output');
+      result.textContent = file ? '正在预检…' : '';
+      if (!file) return;
+      try {
+        const check = await api({ action: 'check_submission_candidate', key: t.dataset.checkSubmission,
+          filename: file.name, size_bytes: file.size });
+        if (t.files[0] !== file) return;
+        result.textContent = check.ok ? '未发现上述文件风险，请自行核对命名和内容。' : check.warnings.join(' ');
+      } catch (err) {
+        if (t.files[0] === file) result.textContent = '预检未完成，请核对原页。' + humanError(err);
+      }
+      return;
+    }
     if (t.id === 'file-only-avail') { library.onlyAvailable = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-files') { archiveIncludeFiles = t.checked; renderAll(); return; }
     if (t.id === 'archive-opt-notes') { archiveIncludeNotes = t.checked; renderAll(); return; }
@@ -6300,20 +6457,23 @@
     if (f.id === 'task-edit') {
       e.preventDefault();
       const key = f.dataset.key;
-      const dueStr = f.elements.personal_due.value;
-      const parsedMs = dueStr ? Date.parse(dueStr) : null;
-      const dueSec = parsedMs ? Math.floor(parsedMs / 1000) : null;
-      // 笔记表单只拥有笔记与提醒字段；隐藏 status 不是本次编辑，不能随旧响应写回。
-      // 同任务请求仍走原串行队列和版本校验，完成操作独立拥有 status。
-      const patch = { personal_due: dueSec, note: f.elements.note.value };
-      if (f.savingPatch?.note === patch.note && f.savingPatch.personal_due === patch.personal_due) return;
-      f.savingPatch = patch;
-      // 提交前不乐观改写 canonical task 或重绘表单；失败时必须保留用户草稿。
       const submittedForm = f;
-      const submittedValues = {personal_due: f.elements.personal_due.value, note: f.elements.note.value};
-      const liveValues = () => ({personal_due: submittedForm.elements.personal_due.value, note: submittedForm.elements.note.value});
+      const liveValues = () => ({ personal_due: f.elements.personal_due.value, note: f.elements.note.value });
+      const submittedValues = liveValues();
+      const patch = {};
+      if (submittedValues.note !== f.initialValues.note) patch.note = submittedValues.note;
+      if (submittedValues.personal_due !== f.initialValues.personal_due) {
+        patch.personal_due = submittedValues.personal_due ? Math.floor(Date.parse(submittedValues.personal_due) / 1000) : null;
+      }
+      if (!Object.keys(patch).length) {
+        if (!f.savingPatch) { draftState = null; renderAll(); }
+        return;
+      }
+      if (f.savingPatch && f.savingPatch.note === patch.note && f.savingPatch.personal_due === patch.personal_due) return;
+      f.savingPatch = patch;
       try {
         const result = await saveTaskPatch(key, patch, false, null, submittedForm);
+        f.initialValues = submittedValues;
         const current = tasks().find((x) => x.key === key);
         if (current) Object.assign(current, patch);
         if (patch.personal_due >= Date.now() / 1000 && patch.personal_due < (S.next_task_change_at ?? Infinity)) {
@@ -6393,16 +6553,19 @@
       try {
         const wasManual = (S?.auto_sync?.mode || 'manual') === 'manual' && !(S?.desktop_sync?.course_scope || []).length;
         await api({ action: 'select_courses', courses: ids });
+        const stepErrs = [];
         if (wasManual && ids.length) {
           // 新用户首次选课：自动启用最合理的默认策略（打开 + 每 2 小时自动同步，并默认增量下载本地课件）
-          await api({ action: 'configure_auto_sync', mode: 'periodic', courses: ids, interval: 120, consent: true, recovery_consent: true }).catch(() => {});
-          await api({ action: 'workspace_preferences', auto_download_files: true, welcome_dismissed: true }).catch(() => {});
-          await startSyncChain(ids).catch(() => {});
+          await api({ action: 'configure_auto_sync', mode: 'periodic', courses: ids, interval: 120, consent: true, recovery_consent: true }).catch((err) => { stepErrs.push(humanError(err)); });
+          await api({ action: 'workspace_preferences', auto_download_files: true, welcome_dismissed: true }).catch((err) => { stepErrs.push(humanError(err)); });
+          await startSyncChain(ids).catch((err) => { stepErrs.push(humanError(err)); });
         }
         closeModal();
         await confirmLocalMutation();
         await refresh();
-        toast(wasManual && ids.length ? '已保存课程并开启默认自动同步（打开 + 每 2 小时）' : '课程范围已更新');
+        toast(stepErrs.length
+          ? `课程已保存，但自动同步初始化未完成：${stepErrs[0]}`
+          : (wasManual && ids.length ? '已保存课程并开启默认自动同步（打开 + 每 2 小时）' : '课程范围已更新'));
       } catch (err) { toast(humanError(err)); }
       return;
     }
@@ -6470,17 +6633,21 @@
       renderWelcomeWizard();
       try {
         await api({ action: 'select_courses', courses: ids });
+        const stepErrs = [];
         if (welcomeWizardAutoSync) {
-          await api({ action: 'configure_auto_sync', mode: 'periodic', courses: ids, interval: 120, consent: true, recovery_consent: true }).catch(() => {});
+          await api({ action: 'configure_auto_sync', mode: 'periodic', courses: ids, interval: 120, consent: true, recovery_consent: true }).catch((err) => { stepErrs.push(humanError(err)); });
         } else if (S?.auto_sync?.mode && S.auto_sync.mode !== 'manual') {
-          await api({ action: 'configure_auto_sync', mode: 'manual', courses: [], interval: 120 }).catch(() => {});
+          await api({ action: 'configure_auto_sync', mode: 'manual', courses: [], interval: 120 }).catch((err) => { stepErrs.push(humanError(err)); });
         }
-        await api({ action: 'workspace_preferences', auto_download_files: welcomeWizardAutoDl, welcome_dismissed: true }).catch(() => {});
-        await startSyncChain(ids).catch(() => {});
+        await api({ action: 'workspace_preferences', auto_download_files: welcomeWizardAutoDl, welcome_dismissed: true }).catch((err) => { stepErrs.push(humanError(err)); });
+        await startSyncChain(ids).catch((err) => { stepErrs.push(humanError(err)); });
         await confirmLocalMutation();
         await refresh();
         welcomeWizardStep = 3;
-        toast(`已保存 ${ids.length} 门课程并开始后台同步`);
+        if (stepErrs.length) {
+          welcomeWizardError = `已保存 ${ids.length} 门课程，但自动同步未完全启动：${stepErrs[0]}`;
+        }
+        toast(stepErrs.length ? `已保存 ${ids.length} 门课程，但后台同步启动失败` : `已保存 ${ids.length} 门课程并开始后台同步`);
       } catch (err) {
         welcomeWizardError = humanError(err);
       } finally {

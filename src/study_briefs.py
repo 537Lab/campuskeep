@@ -547,10 +547,22 @@ class Worker:
         if self.thread and self.thread.is_alive():return
         self.thread=threading.Thread(target=self.loop,daemon=True);self.thread.start()
     def status(self):return load(self.status_path)
+    def _index_items(self,*,record_error=True):
+        try:
+            index=json.loads((self.root/'assistant_shared/STUDY_INDEX.json').read_text(encoding='utf-8'))
+            if (not isinstance(index,dict) or not isinstance(index.get('items'),list)
+                    or any(not isinstance(item,dict) or not item.get('kind') for item in index['items'])):
+                raise ValueError('invalid STUDY_INDEX.json items')
+            return target_items(index['items'])
+        except (OSError,ValueError) as error:
+            if record_error:
+                atomic(self.status_path,dict(status='error',at=now(),reason='STUDY_INDEX.json: '+type(error).__name__))
+            raise
     def failure_state(self,key):
         """Give the UI a bounded, content-version-specific retry state."""
-        items=load(self.root/'assistant_shared/STUDY_INDEX.json').get('items',[])
-        item=next((i for i in target_items(items) if i.get('key')==key),None)
+        try: items=self._index_items(record_error=False)
+        except (OSError,ValueError): return {'status':'not_found','key':key}
+        item=next((i for i in items if i.get('key')==key),None)
         if item is None:return {'status':'not_found','key':key}
         retry=load(self.root/'content_briefs/retries.json').get(content_hash(item),{})
         config=load(self.config);providers=select_providers(config)
@@ -579,8 +591,9 @@ class Worker:
             failures.pop(state['content_hash'],None)
             self._manual_retry.add(state['content_hash'])
             atomic(self.root/'content_briefs/retries.json',failures)
-            items=load(self.root/'assistant_shared/STUDY_INDEX.json').get('items',[])
-            item=next((i for i in target_items(items) if i.get('key')==key),None)
+            try: items=self._index_items(record_error=False)
+            except (OSError,ValueError): items=[]
+            item=next((i for i in items if i.get('key')==key),None)
             if item and not automatic_target(item):
                 path=self.root/'content_briefs/manual_requests.json'
                 requested=set(load(path,[]));requested.add(state['content_hash']);atomic(path,sorted(requested))
@@ -606,7 +619,8 @@ class Worker:
             return False
         manual_path=self.root/'content_briefs/manual_requests.json'
         manual=set(load(manual_path,[]))
-        all_source=target_items(load(self.root/'assistant_shared/STUDY_INDEX.json').get('items',[]))
+        try:all_source=self._index_items()
+        except (OSError,ValueError):return False
         source=[i for i in all_source if automatic_target(i) or content_hash(i) in manual]
         with self._retry_lock:
             failures=load(self.root/'content_briefs/retries.json')
@@ -872,7 +886,8 @@ class Worker:
         state.update(attempts=display_attempts,total_attempts=total,attempts_by_provider=counts,exhausted=exhausted)
         failures[h]=state
     def export(self):
-        items=target_items(load(self.root/'assistant_shared/STUDY_INDEX.json').get('items',[]));lines=['# 中文学习信息与行动入口','自动翻译与分类；原文是最终依据。按内容版本缓存，不以生成时间冒充源更新时间。','']
+        items=self._index_items()
+        lines=['# 中文学习信息与行动入口','自动翻译与分类；原文是最终依据。按内容版本缓存，不以生成时间冒充源更新时间。','']
         import sqlite3
         with sqlite3.connect(self.root/'workbench.sqlite3') as c:
             row=c.execute("select body from settings where key='content_priorities'").fetchone()

@@ -3,7 +3,7 @@
 import argparse, datetime as dt, hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, time, stat, ctypes
 from platform_compat import atomic_replace_with_retry, fit_path_for_windows, lock_file, safe_proxy_handler, sanitize_filename_segment
 import concurrent.futures, threading, tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit, parse_qsl, quote
@@ -11,7 +11,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
 from power_state import Deferred, ensure_awake, schedule_state
 from sync_checkpoint import Checkpoint
-from assignment_provenance import page_metadata, make_receipt, due_state, numeric_id
+from assignment_provenance import page_metadata, make_receipt, due_state, numeric_id, origin
 from deadline_authority import identity_receipt
 from settings import load_config, MIRROR_NAME
 
@@ -120,7 +120,7 @@ SAFE_FAILURE_REASONS={
     'invalid_json','network_error','network_unavailable_after_retries',
     'pagination_cross_origin','pagination_loop','pagination_shape_changed','pagination_link_invalid',
     'run_budget_exceeded_retry_scheduled','https_required','unsafe_redirect',
-    'unsafe_metadata_storage','conflicting_source_identity',
+    'unsafe_metadata_storage','conflicting_source_identity','account_changed','invalid_profile',
 }
 
 def failure_reason(error):
@@ -187,7 +187,7 @@ class API:
                 try: data=json.load(r)
                 except (ValueError,UnicodeDecodeError): raise Failure('invalid_json') from None
                 except (TimeoutError,OSError): raise Failure('network_error') from None
-                links=r.headers.get('Link','')
+                links=','.join(r.headers.get_all('Link', [])) if hasattr(r.headers,'get_all') else r.headers.get('Link','')
             self.check_budget()
             if not isinstance(data,(list,dict)) or isinstance(data,dict) and 'errors' in data:
                 raise Failure('invalid_api_response')
@@ -374,6 +374,7 @@ class Sync:
     def __init__(self,cfg,api,store,resume=False,metadata_only=False):
         self.metadata_only=metadata_only
         self.cfg=cfg; self.api=api; self.s=store; self.stamp=now(); self.errors=[]; self.legacy={}; self.user_id=None; self.enrollments=None; self.defer_downloads=False; self.pending_downloads={}
+        self.source_origin=origin(getattr(api,'base',cfg.get('canvas_url'))) or getattr(api,'base',cfg.get('canvas_url'))
         self.referenced_files=set()
         self.network_failures=0; self.completed_endpoints=0
         self.download_completed=0; self.download_total=0; self.download_errors=0
@@ -392,12 +393,11 @@ class Sync:
             self.s.endpoint(scope,kind,error,observed_at); self.errors.append((scope,kind,error))
         else:
             try:
-                self.s.ingest(scope,kind,data,self.stamp,observed_at=observed_at,request_receipt=request_receipt)
+                self.s.ingest(scope,kind,data,self.stamp,observed_at=observed_at,request_receipt=request_receipt,
+                              transaction_hook=lambda db:self.s.endpoint(scope,kind,'ok',observed_at,commit=False))
             except Failure as fault:
                 error=failure_reason(fault)
                 self.s.endpoint(scope,kind,error,observed_at); self.errors.append((scope,kind,error))
-            else:
-                self.s.endpoint(scope,kind,'ok',observed_at)
         self.progress('canvas',scope,kind)
         if not error and data is not None:
             self.discover_referenced_files(scope,data)
@@ -448,6 +448,9 @@ class Sync:
             principal=numeric_id(data.get('id')) if profile_source and isinstance(data,dict) else numeric_id(self.user_id)
             context_valid=bool(context and context[0] is self.api and context[1] and pages and pages[0] and context[1]['origin']==pages[0]['origin'])
             receipt=identity_receipt(kind,pages,self.stamp,observed_at,principal,context[2] if enrollment_source and context_valid else None)
+        if profile_source and not error:
+            # record_fetch writes both raw evidence and the active profile.
+            self.check_principal(data,receipt)
         accepted=self.record_fetch(scope,kind,data,error,observed_at,request_receipt=receipt)
         if profile_source:
             self.profile_request_context=(self.api,pages[0],observed_at) if accepted and len(pages)==1 and pages[0] else None
@@ -587,6 +590,46 @@ class Sync:
                     tmp.unlink()
                 except OSError:
                     pass
+    def check_principal(self,profile,receipt):
+        principal=profile.get('id') if isinstance(profile,dict) else None
+        if type(principal) is not int or principal<=0:
+            raise Failure('invalid_profile')
+        source=origin(getattr(self.api,'base',self.cfg.get('canvas_url')))
+        cfg_origin=origin(self.cfg.get('canvas_url')) if self.cfg.get('canvas_url') else None
+        if not source or (cfg_origin and source!=cfg_origin):
+            raise Failure('account_changed')
+        if isinstance(self.api,API) and receipt and receipt['source_origin']!=source:
+            raise Failure('account_changed')
+
+        # Read the desktop binding without creating a second workbench.
+        path=self.s.root/'workbench.sqlite3'
+        prior=None
+        if path.exists():
+            with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+                row=db.execute("SELECT body FROM settings WHERE key='desktop_principal'").fetchone()
+                if row:
+                    prior=json.loads(row[0])
+                    if prior['id']!=principal or origin(prior['origin'])!=source:
+                        raise Failure('account_changed')
+        db=self.s.db
+        if prior is None and db.execute("SELECT 1 FROM sqlite_master WHERE name='rc2_source_evidence'").fetchone():
+            for body, in db.execute('SELECT body FROM rc2_source_evidence'):
+                evidence=json.loads(body)
+                if evidence.get('authenticated_profile_id') not in (None,principal):
+                    raise Failure('account_changed')
+                for request in evidence.get('requests',[]):
+                    if request.get('url'):
+                        url=urlsplit(request['url'])
+                        if origin(url.scheme+'://'+url.netloc)!=source:
+                            raise Failure('account_changed')
+        if db.execute("SELECT 1 FROM objects WHERE scope='account' AND kind='profile' AND state!='missing' AND id!=?",(str(principal),)).fetchone():
+            raise Failure('account_changed')
+        for body, in db.execute("SELECT body FROM identity_receipts WHERE kind='profile'"):
+            prior=json.loads(body)
+            if prior['principal_id']!=str(principal) or prior['source_origin']!=source:
+                raise Failure('account_changed')
+        self.source_origin=source
+
     def run(self):
         self.defer_downloads=True
         self.s.db.execute('INSERT INTO runs VALUES(?,"running",NULL)',(self.stamp,)); self.s.db.commit()
@@ -628,7 +671,7 @@ class Sync:
     def scope_work(self,scope,metadata,collect):
         self.check_budget()
         # Course discovery metadata alone cannot bind account-specific responses.
-        metadata={'source':getattr(self.api,'base',self.cfg.get('canvas_url')),
+        metadata={'source':self.source_origin,
                   'principal':self.user_id,'metadata_only':self.metadata_only,'scope':metadata}
         if scope.startswith('course_'):
             metadata['enrollments']=(None if self.enrollments is None else
@@ -700,7 +743,6 @@ class Sync:
         lines+=['','本轮错误:']+[' | '.join(e) for e in self.errors]
         atomic(root/'STATUS.txt','\n'.join(lines))
         placeholders=','.join('?' for _ in self.change_runs)
-        changes=db.execute('SELECT scope,kind,id,event,after FROM changes WHERE run IN ('+placeholders+')',self.change_runs).fetchall()
         change_text=[]
         for scope,kind,oid,event,before,after in db.execute('SELECT scope,kind,id,event,before,after FROM changes WHERE run IN ('+placeholders+')',self.change_runs):
             old=json.loads(before) if before else {}; new=json.loads(after) if after else {}; item=new or old
@@ -725,7 +767,6 @@ class Sync:
                 selected=[f'{k} / {i} / state={state} / reason={reason}\nlast_seen={last}; first_missing={missing}\n'+plain(b) for k,i,b,last,missing,state,reason in objects if predicate(k)]
                 atomic(root/'summaries'/scope/(title+'.txt'),'生成 UTC: '+now()+'\n请结合 COURSE_STATE 状态和 STATUS 读取。\n'+'\n\n'.join(selected))
         atomic(root/'EXISTING_MATERIALS.txt','已有目录仅建立只读关联，未修改：\n'+packed(self.legacy))
-        return changes
 
 def export_runtime(root,dest):
     dest.mkdir(parents=True,exist_ok=True)
@@ -1013,6 +1054,8 @@ def heal_cloud_export_hardlinks(root):
 
 def _build_readable_courses(root, mirror):
     """在云盘镜像下构建面向普通学生的『我的课程/<课名>/<官方子目录>/<文件名>』直观可读目录。"""
+    index = root / ('readable-' + digest(os.fsencode(mirror.absolute())) + '.json')
+    previous = json.loads(index.read_text(encoding='utf-8')) if index.exists() else {}
     heal_cloud_export_hardlinks(root)
     readable_root = mirror / READABLE_COURSES_DIR
     course_labels = {}
@@ -1103,51 +1146,52 @@ def _build_readable_courses(root, mirror):
             asset_counts[scope] = asset_counts.get(scope, 0) + 1
 
     readable_root.mkdir(parents=True, exist_ok=True)
-    written_paths = set()
+    current = {}
     used_lower = set()
     skipped_dataset_courses = {}
+
+    def fingerprint(path):
+        st = path.stat()
+        return [st.st_ino, st.st_size, st.st_mtime_ns]
+
+    def export_path(path):
+        candidate = path
+        seq = 2
+        while True:
+            rel = candidate.relative_to(readable_root).as_posix()
+            if rel.lower() not in used_lower and not candidate.is_symlink():
+                if not candidate.exists() or (rel in previous and candidate.is_file()
+                                              and previous[rel] == fingerprint(candidate)):
+                    used_lower.add(rel.lower())
+                    return candidate, rel
+            candidate = path.with_name(f"{path.stem} ({seq}){path.suffix}")
+            seq += 1
 
     for scope, parts, src_path in planned:
         if src_path.suffix.lower() in _DATASET_ASSET_EXTS and asset_counts.get(scope, 0) > 30:
             skipped_dataset_courses[parts[0]] = asset_counts[scope]
             continue
-        base_dir = readable_root.joinpath(*parts[:-1])
-        stem = Path(parts[-1]).stem
-        suf = Path(parts[-1]).suffix
-        candidate_name = parts[-1]
-        seq = 2
-        while str((base_dir / candidate_name)).lower() in used_lower:
-            candidate_name = f"{stem} ({seq}){suf}"
-            seq += 1
-        dst = base_dir / candidate_name
-        used_lower.add(str(dst).lower())
+        dst, rel = export_path(readable_root.joinpath(*parts))
         _link_or_copy_file(src_path, dst)
-        written_paths.add(dst.resolve())
+        current[rel] = fingerprint(dst)
 
     for course_dir, cnt in skipped_dataset_courses.items():
-        note_path = readable_root / course_dir / '图片与数据集说明.txt'
+        note_path, rel = export_path(readable_root / course_dir / '图片与数据集说明.txt')
         atomic(
             note_path,
             f"本课程包含 {cnt} 份图片 / NumPy 数据集文件（.jpg/.png/.npy）。\n"
             "为了不让大量零碎图片淹没你的 PDF 讲义和 PPT，并加快云盘同步速度，\n"
             "这些数据集原件已统一保存在云盘根目录的 assets/ 文件夹下。\n"
         )
-        written_paths.add(note_path.resolve())
+        current[rel] = fingerprint(note_path)
 
     # Only retire files written by the previous export. Keep personal additions
     # and edited copies, including in a folder managed by a desktop sync client.
-    index = root / ('readable-' + digest(os.fsencode(mirror.absolute())) + '.json')
-    previous = json.loads(index.read_text(encoding='utf-8')) if index.exists() else {}
-    current = {}
-    for path in written_paths:
-        st = path.stat()
-        current[path.relative_to(readable_root.resolve()).as_posix()] = [st.st_ino, st.st_size, st.st_mtime_ns]
     for path in readable_root.rglob('*'):
         rel = path.relative_to(readable_root).as_posix()
         if rel in current or rel not in previous or path.is_symlink() or not path.is_file():
             continue
-        st = path.stat()
-        if previous[rel] == [st.st_ino, st.st_size, st.st_mtime_ns]:
+        if previous[rel] == fingerprint(path):
             archived = mirror / '历史课件' / str(time.time_ns()) / rel
             archived.parent.mkdir(parents=True, exist_ok=True)
             path.rename(archived)
@@ -1165,7 +1209,7 @@ def _build_readable_courses(root, mirror):
         "   - courses/ 与 assets/：系统用来保留历史版本与大批量数据集原件的备份目录。\n"
         "   - assistant_shared/：供外部 AI 检索课程公告与作业要求的纯文本索引。\n"
     )
-    return len(written_paths)
+    return len(current)
 
 
 class FolderAdapter:
@@ -1481,7 +1525,7 @@ def main():
             api=API(cfg['canvas_url'],credential()); sync=Sync(cfg,api,s,resume=True)
             count=sync.run(); faults=[e for e in sync.errors if e[2] not in ('HTTP_403','HTTP_404')]
             status='partial_failure' if faults else ('success_with_limits' if sync.errors else 'success')
-            changes=sync.summaries(status)
+            sync.summaries(status)
             generation={'id':sync.stamp,'at':now(),'status':status,'valid_run_ids':sync.change_runs,
                         'completed_endpoints':sync.completed_endpoints,'errors':sync.errors,
                         'meaning':'Canvas collection reached its end; per-endpoint success and observation time still govern claims.'}

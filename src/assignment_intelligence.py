@@ -187,7 +187,7 @@ class Intelligence:
                 try:
                     doc = self.document(catalog, entry)
                     headkey = entry['scope'] + '/' + str(entry.get('file_id'))
-                    fingerprint = entry.get('version', '') + ':' + doc['content_hash']
+                    fingerprint = (entry.get('version') or '') + ':' + doc['content_hash']
                     if headkey not in heads:
                         heads[headkey] = fingerprint; changed = True
                     doc['version_changed'] = heads[headkey] != fingerprint
@@ -206,9 +206,13 @@ class Intelligence:
         if changed: self.wb.store.set_setting('assignment_intelligence_heads', heads)
         return view
 
-    def action(self, body):
+    def action(self, body, view=None):
         with self.wb.lock:
-            task = next((t for t in self.wb.overview().get('tasks', []) if t['key'] == body.get('key')), None)
+            if not (isinstance(body.get('content_hash'), str) and bool(body['content_hash'])):
+                raise ValueError('requirements_source_changed')
+            if view is None:
+                view = self.wb.overview()
+            task = next((t for t in view.get('tasks', []) if t['key'] == body.get('key')), None)
             docs = (task or {}).get('work_entry', {}).get('intelligence', {}).get('documents', [])
             doc = next((d for d in docs if d.get('file_key') == body.get('file_key') and d.get('content_hash') == body.get('content_hash')), None)
             if not doc: raise ValueError('requirements_source_changed')

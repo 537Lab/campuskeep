@@ -54,7 +54,7 @@ class Bridge:
         if install: return {'status': 'installation_requires_separate_acceptance'}
         return self.plan()
 
-    def _commit(self, baseline, updates, summary):
+    def _commit(self, baseline, updates, summary, *, import_plan=None):
         """One transaction; failed readback/drift/DB failure cannot half-import."""
         # Never create/open an unsafe replacement store on failed apply.
         if not local.safe_tree(self.store.path): raise ValueError('unsafe_local_state')
@@ -64,6 +64,8 @@ class Bridge:
             current = {k: json.loads(v) for k, v in db.execute('SELECT key,body FROM task_state')}
             if current != baseline: raise ValueError('local_state_changed_before_commit')
             at = time.time()
+            if import_plan is not None and not import_plan['planned_at'] <= at <= import_plan['expires_at']:
+                return False
             for key, (state, event) in updates.items():
                 if state == baseline.get(key, {}): continue
                 raw = json.dumps(state, ensure_ascii=False)
@@ -71,6 +73,7 @@ class Bridge:
                 db.execute('INSERT INTO events VALUES(?,?,?,?)', (at, event, key, raw))
             if summary is not None:
                 db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', ('reminders_status', json.dumps(summary)))
+        return True
 
     def apply(self, expected_digest, *, authorize_write=False):
         with self._lock:
@@ -83,10 +86,14 @@ class Bridge:
             # Native edits and local source/policy drift are checked immediately
             # before the only writer call. The caller cannot supply payloads.
             current = self.call('list', {'calendar_id': plan['calendar_id']})
-            latest, imports, states = export.build(self.store.root, current, now=time.time(), cutoff=plan['planned_at'])
+            now = time.time()
+            if not plan['planned_at'] <= now <= plan['expires_at']: return {'status': 'plan_expired'}
+            latest, imports, states = export.build(self.store.root, current, now=now, cutoff=plan['planned_at'])
             if latest['digest'] != plan['digest']: return {'status': 'plan_changed', 'plan': latest}
             if imports:
-                try: self._commit(states, {k: (s, 'native_observed') for k, s in imports.items()}, None)
+                try:
+                    updates = {k: (s, 'native_observed') for k, s in imports.items()}
+                    if not self._commit(states, updates, None, import_plan=plan): return {'status': 'plan_expired'}
                 except (OSError, ValueError, sqlite3.Error): return {'status': 'local_commit_failed'}
                 self._reviewed_plan = None; self._current = current
                 return {'status': 'native_observed_replan_required', 'external_writes': False}

@@ -1,5 +1,5 @@
 """Offline reading center; derived reports only. No network, credentials or LLM."""
-import datetime as dt, html, json, re, sqlite3, os, hashlib, tempfile
+import datetime as dt, html, json, re, sqlite3, os, sys, hashlib, tempfile
 from pathlib import Path
 from settings import timezone
 TZ=timezone()
@@ -8,7 +8,7 @@ def stamp(v):
     try:return dt.datetime.fromisoformat(v.replace('Z','+00:00')).astimezone(TZ).strftime('%Y-%m-%d %H:%M')
     except (ValueError,TypeError):return str(v)
 from study_portal import plain, file_objects
-def safe(v):return re.sub(r'[^\w.() -]','_',str(v))[:140]
+def safe(v):return re.sub(r'[^\w.() -]','_',str(v))[:140].rstrip(' .') or '_'
 def write(p,text):
     p.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=p.parent,prefix=p.name+'.',suffix='.tmp',delete=False) as f:
@@ -20,7 +20,7 @@ def load(p):
     except (OSError,ValueError):return {}
 def build(root):
     root=Path(root);out=root/'阅读中心';out.mkdir(exist_ok=True)
-    c=sqlite3.connect('file:'+str(root/'history.sqlite3')+'?mode=ro',uri=True)
+    c=sqlite3.connect((root/'history.sqlite3').resolve().as_uri()+'?mode=ro',uri=True)
     try:
         c.execute('BEGIN')
         objs=[dict(zip(['scope','kind','id','body','last_seen','first_missing','state','reason'],r)) for r in c.execute('SELECT scope,kind,id,body,last_seen,first_missing,state,reason FROM objects')]
@@ -99,13 +99,18 @@ def build(root):
             row=c.execute('SELECT path FROM downloads WHERE scope=? AND id=? AND version=?',(r['scope'],r['id'],version)).fetchone()
             index.append(f"\n{label(r)} | {b.get('display_name',b.get('filename',''))}\n创建: {stamp(b.get('created_at'))}；更新: {stamp(b.get('updated_at'))}（不是公告发布时间）\n{state(r)}\n数据接口: {r['kind']}\n当前元数据版本文件: {row[0] if row else '未下载或版本不可用；不能用历史版冒充'}\n")
         write(out/'06文件索引.txt',head+''.join(index))
-        links=out/'课程文件';links.mkdir(exist_ok=True)
+        links=out.resolve()/'课程文件';links.mkdir(exist_ok=True)
         for scope,fid,ver,path in c.execute('SELECT scope,id,version,path FROM downloads'):
             p=Path(path)
             if not p.is_file():continue
-            folder=links/safe(names.get(course_id(scope),scope));folder.mkdir(exist_ok=True)
-            link=folder/(safe(p.stem)+'__'+fid+'__'+ver[:12]+p.suffix)
-            if not link.exists() and not link.is_symlink():link.symlink_to(p)
+            folder=links/safe(names.get(course_id(scope),scope))
+            link=folder/(safe(p.stem)+'__'+safe(fid)+'__'+safe(ver[:12])+(safe(p.suffix) if p.suffix else ''))
+            if link.is_symlink() or links not in link.resolve().parents:continue
+            folder.mkdir(exist_ok=True)
+            if not link.exists():
+                try:link.symlink_to(p)
+                except OSError:
+                    if sys.platform!='win32':raise
     finally:c.close()
     from study_portal import build as portal_build
     portal_build(root)

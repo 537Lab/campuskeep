@@ -152,6 +152,18 @@ def _jwt_expiring(token: Any, skew_seconds: int = 120) -> bool:
     return isinstance(exp, (int, float)) and float(exp) <= (time.time() + max(0, int(skew_seconds)))
 
 
+def _token_identity(token: str) -> tuple | None:
+    """只使用稳定的主体和工作区标识，显示名和掩码邮箱不能用于授权。"""
+    claims = _decode_jwt_claims(token)
+    auth = claims.get("https://api.openai.com/auth")
+    auth = auth if isinstance(auth, dict) else {}
+    subject = claims.get("sub")
+    account = auth.get("chatgpt_account_id")
+    if not any(isinstance(value, str) and value.strip() for value in (subject, account)):
+        return None
+    return claims.get("iss"), subject, account, auth.get("chatgpt_user_id")
+
+
 def _openai_account_info(token: str) -> dict[str, str]:
     """从 OpenAI OAuth JWT 中提取脱敏账号元信息与必填工作区请求头。"""
     claims = _decode_jwt_claims(token)
@@ -516,13 +528,15 @@ class OAuthManager:
         self._flow: dict[str, Any] = {"status": "idle", "provider": "", "message": ""}
 
     def _load_store(self) -> dict[str, dict[str, Any]]:
-        if not self.store_path.is_file():
-            return {}
         try:
             data = json.loads(self.store_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
+        except FileNotFoundError:
             return {}
+        except (OSError, ValueError):
+            raise ValueError("ai_oauth_store_unreadable") from None
+        if not isinstance(data, dict):
+            raise ValueError("ai_oauth_store_invalid")
+        return data
 
     def _save_store(self, data: dict[str, dict[str, Any]]) -> None:
         self.private_dir.mkdir(parents=True, exist_ok=True)
@@ -547,9 +561,12 @@ class OAuthManager:
         except OSError:
             pass
 
-    def _set_provider_record(self, provider: str, record: dict[str, Any]) -> None:
+    def _set_provider_record(self, provider: str, record: dict[str, Any], *,
+                             expected: dict[str, Any] | None = None) -> None:
         with self._lock:
             store = self._load_store()
+            if expected is not None and store.get(provider) != expected:
+                raise ValueError("ai_oauth_not_connected")
             store[provider] = record
             self._save_store(store)
 
@@ -569,8 +586,13 @@ class OAuthManager:
 
     def status(self) -> dict[str, Any]:
         """返回脱敏后的全部 OAuth 渠道状态（严禁返回任何 token 或密钥字段）。"""
+        store_error = None
         with self._lock:
-            store = self._load_store()
+            try:
+                store = self._load_store()
+            except ValueError as err:
+                store = {}
+                store_error = str(err)
         local_sources = _detect_local_sources()
         providers_out: dict[str, dict[str, Any]] = {}
         for pid, meta in OAUTH_PROVIDERS.items():
@@ -593,7 +615,10 @@ class OAuthManager:
             }
         with self._flow_lock:
             flow = dict(self._flow)
-        return {"providers": providers_out, "flow": flow}
+        out: dict[str, Any] = {"providers": providers_out, "flow": flow}
+        if store_error:
+            out["store_error"] = store_error
+        return out
 
     def cancel_login(self) -> dict[str, Any]:
         with self._flow_lock:
@@ -1016,10 +1041,18 @@ class OAuthManager:
         # 导入自本机工具的会话：先尝试重读对方是否已刷新（避免双端争用单次 refresh_token）
         if str(record.get("source") or "").startswith("imported_"):
             fresh_local = _read_local_import_record(provider)
-            if fresh_local and fresh_local.get("access_token") and fresh_local["access_token"] != at:
-                if not _jwt_expiring(fresh_local["access_token"], 60):
-                    self._set_provider_record(provider, fresh_local)
-                    return fresh_local
+            if fresh_local:
+                endpoints = ("source", "base_url", "portal_base_url", "token_endpoint")
+                if any(fresh_local.get(key) != record.get(key) for key in endpoints):
+                    raise ValueError("ai_oauth_not_connected")
+                new_at = fresh_local["access_token"]
+                if new_at != at:
+                    identity = _token_identity(at)
+                    if not identity or _token_identity(new_at) != identity:
+                        raise ValueError("ai_oauth_not_connected")
+                    if not _jwt_expiring(new_at, 60):
+                        self._set_provider_record(provider, fresh_local, expected=record)
+                        return fresh_local
 
         if not rt:
             return record
@@ -1043,7 +1076,7 @@ class OAuthManager:
             if str(payload.get("refresh_token") or "").strip():
                 updated["refresh_token"] = str(payload["refresh_token"]).strip()
             updated["updated_at"] = _now_iso()
-            self._set_provider_record(provider, updated)
+            self._set_provider_record(provider, updated, expected=record)
             return updated
 
         if provider == "xai_oauth":
@@ -1064,7 +1097,7 @@ class OAuthManager:
             if str(payload.get("refresh_token") or "").strip():
                 updated["refresh_token"] = str(payload["refresh_token"]).strip()
             updated["updated_at"] = _now_iso()
-            self._set_provider_record(provider, updated)
+            self._set_provider_record(provider, updated, expected=record)
             return updated
 
         if provider == "qwen_oauth":
@@ -1086,7 +1119,7 @@ class OAuthManager:
                 updated["refresh_token"] = str(payload["refresh_token"]).strip()
             updated["expiry_date"] = int(time.time() * 1000) + max(60, exp_s) * 1000
             updated["updated_at"] = _now_iso()
-            self._set_provider_record(provider, updated)
+            self._set_provider_record(provider, updated, expected=record)
             return updated
 
         if provider == "minimax_oauth":
@@ -1107,16 +1140,16 @@ class OAuthManager:
             if str(payload.get("refresh_token") or "").strip():
                 updated["refresh_token"] = str(payload["refresh_token"]).strip()
             updated["updated_at"] = _now_iso()
-            self._set_provider_record(provider, updated)
+            self._set_provider_record(provider, updated, expected=record)
             return updated
 
         return record
 
-    def _resolve_bearer(self, provider: str, *, force_refresh: bool = False) -> tuple[str, dict[str, Any]]:
+    def _resolve_bearer(self, provider: str, *, retry_of: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
         rec = self._get_provider_record(provider)
-        if not rec:
+        if not rec or (retry_of is not None and rec != retry_of):
             raise ValueError("ai_oauth_not_connected")
-        rec = self._refresh_if_needed(provider, rec, force=force_refresh)
+        rec = self._refresh_if_needed(provider, rec, force=retry_of is not None)
         token = str(rec.get("access_token") or rec.get("api_key") or "").strip()
         if not token:
             raise ValueError("ai_oauth_not_connected")
@@ -1258,15 +1291,12 @@ class OAuthManager:
             live_models = self._fetch_openai_models(token, base_url)
             if not live_models:
                 # 令牌可能刚过期，尝试刷新一次再拉模型目录
-                try:
-                    token, rec = self._resolve_bearer(provider, force_refresh=True)
-                    live_models = self._fetch_openai_models(token, base_url)
-                except Exception:
-                    pass
+                token, rec = self._resolve_bearer(provider, retry_of=rec)
+                live_models = self._fetch_openai_models(token, base_url)
             if live_models:
-                rec["models"] = live_models
-                rec["default_model"] = live_models[0]
-                self._set_provider_record(provider, rec)
+                updated = dict(rec, models=live_models, default_model=live_models[0])
+                self._set_provider_record(provider, updated, expected=rec)
+                rec = updated
                 if use_model not in live_models:
                     use_model = live_models[0]
             # 连通测试固定采用低思考强度与 22 秒限时，避免推理模型因单次 ping 长时间等待
@@ -1278,7 +1308,7 @@ class OAuthManager:
                 )
             except ValueError as err:
                 if str(err) == "ai_auth_failed":
-                    token, rec = self._resolve_bearer(provider, force_refresh=True)
+                    token, rec = self._resolve_bearer(provider, retry_of=rec)
                     reply = self._call_codex_responses(
                         token, base_url, use_model,
                         "Reply with exactly: OK", "ping", timeout=22.0,
@@ -1297,7 +1327,7 @@ class OAuthManager:
             timeout=20.0,
         )
         if st == 401:
-            token, rec = self._resolve_bearer(provider, force_refresh=True)
+            token, rec = self._resolve_bearer(provider, retry_of=rec)
             st, _, raw = _http_request(
                 base_url + "/models",
                 headers={"Authorization": "Bearer " + token},
@@ -1331,7 +1361,7 @@ class OAuthManager:
                 )
             except ValueError as err:
                 if str(err) == "ai_auth_failed":
-                    token, rec = self._resolve_bearer(provider, force_refresh=True)
+                    token, rec = self._resolve_bearer(provider, retry_of=rec)
                     text = self._call_codex_responses(
                         token, base_url, use_model, system_prompt, user_prompt,
                         reasoning_effort=reasoning_effort, service_tier=service_tier,
@@ -1340,9 +1370,8 @@ class OAuthManager:
                     live_models = self._fetch_openai_models(token, base_url)
                     if live_models and use_model not in live_models:
                         use_model = live_models[0]
-                        rec["models"] = live_models
-                        rec["default_model"] = use_model
-                        self._set_provider_record(provider, rec)
+                        updated = dict(rec, models=live_models, default_model=use_model)
+                        self._set_provider_record(provider, updated, expected=rec)
                         text = self._call_codex_responses(
                             token, base_url, use_model, system_prompt, user_prompt,
                             reasoning_effort=reasoning_effort, service_tier=service_tier,
@@ -1378,7 +1407,7 @@ class OAuthManager:
             raw = request_json(cfg, "/chat/completions", token, payload)
         except ValueError as err:
             if str(err) == "ai_auth_failed":
-                token, rec = self._resolve_bearer(provider, force_refresh=True)
+                token, rec = self._resolve_bearer(provider, retry_of=rec)
                 raw = request_json(cfg, "/chat/completions", token, payload)
             elif str(err) == "ai_invalid_request" and ("reasoning_effort" in payload or "service_tier" in payload):
                 payload.pop("reasoning_effort", None)

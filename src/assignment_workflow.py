@@ -296,11 +296,11 @@ def attachment_requirements(root, attachments, origin, catalog=None):
     if not entries:return []
     catalog=catalog if catalog is not None else Catalog(root,origin);result=[]
     for entry in entries:
+        cache_key = None
         try:
             index=Path(root)/'assistant_shared'/'slides'/f"{entry['scope']}_{entry['file_id']}_{entry['version'][:12]}.json"
             if not index.is_file():continue
             binding = catalog.bindings.get(entry['key'])
-            cache_key = None
             if binding and binding.get('path'):
                 try:
                     idx_st = index.lstat()

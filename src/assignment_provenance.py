@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -125,13 +126,19 @@ def make_receipt(pages, scope, kind, run, observed_at, requester, profile):
 def regular_bytes(path, root):
     """Reject symlinks/FIFOs and non-regular evidence before opening."""
     path = Path(path); root = Path(root)
-    path.relative_to(root)
-    for p in [root] + list(reversed(list(path.parents)[:len(path.parts)-len(root.parts)-1])) + [path]:
-        mode = p.lstat().st_mode
-        if stat.S_ISLNK(mode) or (p == path and (not stat.S_ISREG(mode) or p.lstat().st_nlink != 1)):
+    relative = path.relative_to(root)
+    flags = os.O_RDONLY
+    if sys.platform == 'win32':
+        from platform_compat import verify_safe_tree_windows
+        path = verify_safe_tree_windows(path)
+    else:
+        if any(stat.S_ISLNK((root / p).lstat().st_mode) for p in reversed(relative.parents)):
             raise ValueError('unsafe_evidence')
+        flags |= os.O_NONBLOCK | os.O_NOFOLLOW
     before = path.lstat()
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise ValueError('unsafe_evidence')
+    fd = os.open(path, flags)
     with os.fdopen(fd, 'rb') as stream:
         opened = os.fstat(stream.fileno())
         if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):

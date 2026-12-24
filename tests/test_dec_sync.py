@@ -284,7 +284,7 @@ class Desktop(OfflineCase):
         self.assertEqual(state['last_live_success_at'], OLD)
         self.assertEqual(self.store.objects('course_1', 'assignments'), [original])
         self.assertEqual(self.store.db.execute('select count(*) from observations').fetchone()[0], 2)
-        self.assertNotIn('course_1', json.loads((self.root/'SYNC_CHECKPOINT.json').read_text())['scopes'])
+        self.assertFalse((self.root/'SYNC_CHECKPOINT.json').exists())
 
     def test_http_second_page_failure_keeps_course_then_retry_commits_once(self):
         from c1_live import DesktopReadClient
