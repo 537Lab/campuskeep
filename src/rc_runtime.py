@@ -1029,6 +1029,12 @@ def configure(wb):
         return dict(desktop.state(), connection=connection_snapshot(wb, desktop.config))
     def overview():
         with wb.lock:
+            from demo_semester import is_runtime_demo_mode
+            if is_runtime_demo_mode(wb):
+                from app_channels import runtime_info
+                demo_view = dict(original_overview())
+                demo_view['application'] = dict(runtime_info(wb.root), network_policy='manual_only')
+                return demo_view
             view = daily.project(dict(desktop.project(original_overview()), offline_rc=True, desktop_sync=desktop_state(), file_sync=files.state(), file_download=download.state(), cloud_sync=cloud_snapshot(), app_update=updater.snapshot(), workspace_preferences=wb.store.setting("rc4_preferences", {})))
             preferences = wb.store.setting('rc53_task_priorities', {})
             for task in view.get('tasks', []):
@@ -1085,6 +1091,20 @@ def configure(wb):
 
     def live_status():
         """极速轻量轮询接口（< 4 KB / < 2 ms）：仅返回运行态进度与通知，不触发 Catalog 重扫与全量状态序列化。"""
+        from demo_semester import is_runtime_demo_mode
+        if is_runtime_demo_mode(wb):
+            return {
+                'ok': True,
+                'demo_mode': True,
+                'desktop_sync': {'available': False, 'status': 'demo', 'origin': 'https://canvas.example.invalid'},
+                'file_sync': {'status': 'idle'},
+                'file_download': {'status': 'idle'},
+                'cloud_sync': {'status': 'disabled', 'config': {'type': 'disabled'}},
+                'app_update': {'status': 'idle', 'policy': 'manual'},
+                'auto_sync': {'mode': 'manual'},
+                'notifications': {'enabled': False, 'recent': []},
+                'ai_settings': {'enabled': False, 'provider': 'disabled'},
+            }
         from storage_location import storage_snapshot
         ai_snap = {}
         try:
@@ -1130,6 +1150,9 @@ def configure(wb):
     original = wb.action
 
     def action(body):
+        from demo_semester import is_runtime_demo_mode
+        if is_runtime_demo_mode(wb):
+            raise ValueError('demo_mode_read_only')
         # 任何写入/状态变更操作前先使只读概览底盘缓存失效，保证紧随其后的 /api/state 100% 反映最新结果
         wb._overview_cache = None
         name = body.get('action')

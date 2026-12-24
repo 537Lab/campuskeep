@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F1F2F6"/>
+    </linearGradient>
+    <linearGradient id="cap" x1="0.2" y1="0.05" x2="0.8" y2="0.95">
+      <stop offset="0%" stop-color="#27272A"/>
+      <stop offset="55%" stop-color="#141417"/>
+      <stop offset="100%" stop-color="#09090B"/>
+    </linearGradient>
+    <linearGradient id="keep" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#4B4E58"/>
+      <stop offset="100%" stop-color="#26282E"/>
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect x="0" y="0" width="1024" height="1024" rx="228" ry="228"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#squircle)">
+    <rect width="1024" height="1024" fill="url(#bg)"/>
+    <!-- 整体垂直光学居中 (y: 196..828, 中轴 512) -->
+    <!-- 上半：圆润极简几何学士帽棱顶（Campus） -->
+    <path d="M512 196 C528 196 544 200 558 208 L814 345 C846 362 846 408 814 425 L558 562 C530 577 494 577 466 562 L210 425 C178 408 178 362 210 345 L466 208 C480 200 496 196 512 196 Z"
+          fill="url(#cap)"/>
+    <!-- 下半：紧贴托举的极简归档底座（Keep） -->
+    <path d="M294 536 L456 623 C491 642 533 642 568 623 L730 536 C746 528 764 539 764 557 L764 638 C764 680 741 719 704 739 L562 815 C531 831 493 831 462 815 L320 739 C283 719 260 680 260 638 L260 557 C260 539 278 528 294 536 Z"
+          fill="url(#keep)"/>
+  </g>
+</svg>

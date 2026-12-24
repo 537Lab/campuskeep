@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="no-js">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>537Lab CampusKeep — 把 Canvas 散落的作业、课件变动和考试规则，收进本机这一页</title>
+  <meta name="description" content="537Lab CampusKeep 是免费开源、本机优先的 Canvas 学习工作台：免登录一键逛示例学期、「今晚先做什么」救急清单、考试规则冲突标红、老师改了哪些课件、提交防交错自检与一键打印双栏 A4 复习纸。">
+  <meta name="theme-color" content="#f5f2e9">
+  <meta name="color-scheme" content="light">
+  <meta name="robots" content="index,follow,max-image-preview:large">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="537Lab CampusKeep">
+  <meta property="og:title" content="537Lab CampusKeep — 把 Canvas 散落的作业、课件变动和考试规则，收进本机这一页">
+  <meta property="og:description" content="免费开源、本机优先、严格只读同步 Canvas。免登录一键体验示例学期，内置今晚先做什么、考规冲突提醒、课件变动账本与双栏 A4 打印复习纸。">
+  <meta property="og:locale" content="zh_CN">
+  <link rel="icon" type="image/svg+xml" href="assets/brand/app.svg">
+  <link rel="preload" as="image" href="assets/ck-home-tonight.png" fetchpriority="high">
+  <link rel="stylesheet" href="assets/site.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body id="top">
+<a class="skip-link" href="#main">跳到正文</a>
+
+<header class="site-header">
+  <div class="container header-inner">
+    <a class="brand" href="#top" aria-label="537Lab CampusKeep">
+      <img src="assets/brand/app.svg" width="36" height="36" alt="">
+      <span>CampusKeep</span>
+      <span class="brand-lab">537Lab</span>
+    </a>
+    <nav class="main-nav" id="main-nav" aria-label="主导航">
+      <a href="#features">核心场景</a>
+      <a href="#get-started">3 步上手</a>
+      <a href="#privacy">技术与隐私</a>
+      <a href="#faq">常见问题</a>
+      <a href="https://github.com/537Lab/campuskeep/releases/latest" class="nav-download">下载发布版</a>
+    </nav>
+    <button class="menu-toggle" type="button" aria-controls="main-nav" aria-expanded="false" data-open-label="菜单" data-close-label="收起">菜单</button>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero container" aria-labelledby="hero-title">
+    <div class="hero-grid">
+      <div class="hero-copy">
+        <div class="eyebrow">537Lab CampusKeep · 本机优先学习工作台</div>
+        <h1 id="hero-title">把 Canvas 散落的作业、<br>课件变动和考试规则，<br><em>收进本机这一页。</em></h1>
+        <p><strong>537Lab CampusKeep</strong> 是面向高校 Canvas 学生的免费开源桌面工作台。不必先找令牌，打开就能一键逛示例学期；连上自己课表后，严格只读同步，不改写学校系统里的任何数据。</p>
+        <div class="hero-actions">
+          <a class="button" href="https://github.com/537Lab/campuskeep/releases/latest">前往 GitHub 发布页下载<span aria-hidden="true">↗</span></a>
+          <a class="text-link" href="#features">看看 4 个核心场景<span aria-hidden="true">→</span></a>
+        </div>
+        <div class="hero-note">免费开源 · MITNC-1.0 · macOS Apple Silicon / Windows x64 · 零遥测</div>
+
+        <details class="mac-help" id="mac-gatekeeper-help">
+          <summary>第一次打开被 Mac 安全提示拦住怎么办？（2 步放行指南）</summary>
+          <div class="mac-help-body">
+            <p class="mac-help-lead">当前开源发布包暂未购买 Apple 开发者公证，macOS 首次拦截属于常见提示；确认下载自 <strong>537Lab/campuskeep 官方发布页</strong>后，无需关闭系统整体安全保护，按两步放行即可：</p>
+            <ol>
+              <li>先点弹窗里的<strong>「完成」</strong>或<strong>「好」</strong>，然后打开<strong>「系统设置 → 隐私与安全性」</strong>，向下滑动到安全性区域。</li>
+              <li>找到「已阻止使用 CampusKeep」这一行，点击右侧<strong>「仍要打开」</strong>并在二次确认时点<strong>「打开」</strong>（旧版系统也可直接在「应用程序」中<strong>右键 CampusKeep.app → 打开</strong>）。</li>
+            </ol>
+            <p class="mac-help-foot">只需操作这一次，之后双击即可正常启动。</p>
+          </div>
+        </details>
+      </div>
+
+      <figure class="hero-figure">
+        <div class="product-stage">
+          <div class="stage-heading">
+            <span>今晚先做什么 · 工作台实拍</span>
+            <span>2x 实机画面 / 01</span>
+          </div>
+          <div class="hero-shot-frame">
+            <img src="assets/ck-home-tonight.png" width="2560" height="1720" alt="537Lab CampusKeep 主工作台实机截图：顶部显示演示学期提示条，中间呈现今晚先做什么分层清单与课程统计概览。" fetchpriority="high" decoding="async">
+          </div>
+          <div class="stage-footer">
+            <span>顶部明确标出「演示学期」状态</span>
+            <span>数据留在本机 · 严格只读同步</span>
+          </div>
+        </div>
+        <figcaption class="stage-caption">真实运行截图（合成演示学期真实运行界面，非真实学生账号数据）。</figcaption>
+      </figure>
+    </div>
+
+    <div class="product-facts">
+      <span><strong>免登录体验</strong> · 一键逛合成示例学期</span>
+      <span><strong>严格只读</strong> · 不修改 Canvas 任何数据</span>
+      <span><strong>系统加密</strong> · Keychain / Windows DPAPI</span>
+      <span><strong>零构建官网</strong> · 无 CDN、无外链字体、无遥测</span>
+    </div>
+  </section>
+
+  <section class="section container" id="features" aria-labelledby="story-title">
+    <div class="section-heading">
+      <div class="section-index"><span>01</span>四个高频场景</div>
+      <div>
+        <h2 id="story-title">不是再多一个待办清单，<br>而是把容易漏看的都摆到明面上。</h2>
+        <p>从第一次打开免登录体验，到考前查清规则冲突、核对老师有没有静默换课件，再到打印一张干净的双栏 A4 复习纸。</p>
+      </div>
+    </div>
+
+    <div class="story-layout">
+      <div class="story-controls" aria-label="切换四个核心使用场景">
+        <button class="story-tab" id="story-tab-0" type="button" aria-controls="story-panel-0" aria-selected="true">
+          <span class="story-tab-index">01</span>
+          <span class="story-tab-title">免登录一键逛示例学期</span>
+          <span class="story-tab-text">还没准备 Canvas 令牌也没关系。打开欢迎页直接点进合成示例学期，先完整感受工作台、课程详情与 A4 打印纸。</span>
+        </button>
+        <button class="story-tab" id="story-tab-1" type="button" aria-controls="story-panel-1" aria-selected="false">
+          <span class="story-tab-index">02</span>
+          <span class="story-tab-title">「今晚先做什么」救急清单</span>
+          <span class="story-tab-text">把紧迫截止、老师要求重交和关键变动按轻重分层排好；顶部醒目提示当前是否为演示学期，绝不混淆真假数据。</span>
+        </button>
+        <button class="story-tab" id="story-tab-2" type="button" aria-controls="story-panel-2" aria-selected="false">
+          <span class="story-tab-index">03</span>
+          <span class="story-tab-title">考试规则冲突标红 &amp; 老师改了哪些课件</span>
+          <span class="story-tab-text">自动归并大纲与公告里的开闭卷、计算器、A4 纸规定并保留原文来源；出现冲突自动展开提醒，同时用人话标出课件更换与本地差异。</span>
+        </button>
+        <button class="story-tab" id="story-tab-3" type="button" aria-controls="story-panel-3" aria-selected="false">
+          <span class="story-tab-index">04</span>
+          <span class="story-tab-title">提交防交错自检 &amp; 一键打印 A4 复习纸</span>
+          <span class="story-tab-text">规则清晰的课程自动收起一行不打扰，突出主/备提交入口防误交；考前一键生成双栏 A4 打印页，直接按 Cmd+P 存 PDF。</span>
+        </button>
+      </div>
+
+      <div class="story-visual">
+        <div class="story-panel" id="story-panel-0" tabindex="0">
+          <figure>
+            <div class="shot-card">
+              <img src="assets/ck-welcome-demo.png" width="2560" height="1720" alt="537Lab CampusKeep 欢迎页实机截图：提供免登录一键体验示例学期与连接自己学校 Canvas 两种入口。" decoding="async">
+            </div>
+            <figcaption><strong>01 / 先看懂，再决定要不要接课表。</strong> 欢迎页直接内置合成示例学期入口，无需注册、无需提前申请 Token。画面为合成演示学期真实运行界面，非真实学生账号数据。</figcaption>
+          </figure>
+        </div>
+
+        <div class="story-panel" id="story-panel-1" tabindex="0" hidden>
+          <figure>
+            <div class="shot-card">
+              <img src="assets/ck-home-tonight.png" width="2560" height="1720" alt="537Lab CampusKeep 首页实机截图：今晚先做什么分层清单、演示学期提示条与全局课程统计概览。" decoding="async">
+            </div>
+            <figcaption><strong>02 / 少刷五个课程页，先看最要紧的那几件。</strong> 首页纯本地按优先级归类近期作业、截止与状态，区分「Canvas 官方提交状态」与「个人学习进度」。画面为合成演示学期真实运行界面，非真实学生账号数据。</figcaption>
+          </figure>
+        </div>
+
+        <div class="story-panel" id="story-panel-2" tabindex="0" hidden>
+          <figure>
+            <div class="shot-card">
+              <img src="assets/ck-course-exam.png" width="2560" height="1720" alt="537Lab CampusKeep 课程详情页实机截图：考试规则冲突自动展开标红并附原文来源，上方提供一键打印 A4 按钮。" decoding="async">
+            </div>
+            <figcaption><strong>03 / 前后通知打架时，自动摊开给你看原文。</strong> 例如两份通知对计算器或 A4 速查纸说法不一时，自动展开标红并列出出处，配合「老师改了哪些课件」账本核对静默替换。画面为合成演示学期真实运行界面，非真实学生账号数据。</figcaption>
+          </figure>
+        </div>
+
+        <div class="story-panel" id="story-panel-3" tabindex="0" hidden>
+          <div class="dual-shot-grid">
+            <figure>
+              <div class="shot-card">
+                <img src="assets/ck-course-guard.png" width="2560" height="1720" alt="537Lab CampusKeep 清晰考规课程页实机截图：无冲突考规自动收起为一行，重点展示提交防交错的主入口与备用入口。" decoding="async">
+              </div>
+              <figcaption><strong>考规清晰自动收起 + 提交防交错。</strong> 突出区分主提交入口与备用入口，降低误交风险。</figcaption>
+            </figure>
+            <figure>
+              <div class="shot-card">
+                <img src="assets/ck-a4-print.png" width="2560" height="1720" alt="537Lab CampusKeep 一键生成的双栏 A4 打印复习纸实机截图：紧凑排版考试规则、提交自检与重点提醒，支持 Cmd+P 存 PDF。" decoding="async">
+              </div>
+              <figcaption><strong>一键生成双栏 A4 打印复习纸。</strong> 在浏览器打印视图中直接按 <kbd>Cmd+P</kbd> / <kbd>Ctrl+P</kbd> 存为 PDF 或打印。</figcaption>
+            </figure>
+          </div>
+          <p class="panel-provenance">以上两图均为合成演示学期真实运行界面，非真实学生账号数据。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="use-lines">
+      <div class="use-line">
+        <h3>不伪造官方状态</h3>
+        <p>个人待办勾选与 Canvas 官方提交状态严格分开；老师要求重交时不会因已归档而被静默遮蔽。</p>
+      </div>
+      <div class="use-line">
+        <h3>课件目录不打乱</h3>
+        <p>保留 Canvas 官方多级文件夹结构，默认增量下载缺失文件，本地已有文件绝不重复拉取或覆盖。</p>
+      </div>
+      <div class="use-line">
+        <h3>不强制绑定 AI 或云盘</h3>
+        <p>核心同步、规则核对、差异账本与 A4 打印纸纯本地离线运行；云盘同步与软件内 AI 均为可选功能。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="download-section" id="download" aria-labelledby="download-title">
+    <div class="container">
+      <div class="download-heading">
+        <div>
+          <div class="eyebrow">下载 · GitHub Releases</div>
+          <h2 id="download-title">打开先逛示例学期，<br>觉得顺手再接自己的课表。</h2>
+        </div>
+        <a class="release-link" href="https://github.com/537Lab/campuskeep/releases/latest">查看最新正式发布页<span aria-hidden="true">↗</span></a>
+      </div>
+
+      <div class="download-grid">
+        <div class="download-platform">
+          <div class="platform-heading">
+            <h3>macOS</h3>
+            <span>Apple Silicon · arm64</span>
+          </div>
+          <a class="download-button" href="https://github.com/537Lab/campuskeep/releases/latest">
+            <span>前往发布页下载 macOS 版 <small>CampusKeep-macOS-arm64.zip</small></span>
+            <span class="arrow" aria-hidden="true">↗</span>
+          </a>
+          <p>解压后将 <code>CampusKeep.app</code> 拖入「应用程序」。首次若遇安全拦截，请展开上方 <a href="#mac-gatekeeper-help">2 步放行指南</a>。支持 macOS 13.0 及以上版本。</p>
+        </div>
+
+        <div class="download-platform">
+          <div class="platform-heading">
+            <h3>Windows</h3>
+            <span>64 位 · x64</span>
+          </div>
+          <a class="download-button" href="https://github.com/537Lab/campuskeep/releases/latest">
+            <span>前往发布页下载 Windows 版 <small>CampusKeep-Windows-x64.zip</small></span>
+            <span class="arrow" aria-hidden="true">↗</span>
+          </a>
+          <p>已内置运行环境，无需另装 Python；解压后双击 <code>CampusKeep.exe</code> 即可启动。若遇 SmartScreen 提示，核实来源后点「更多信息 → 仍要运行」。</p>
+        </div>
+      </div>
+
+      <div class="download-extra">
+        <p>所有安装包、SHA-256 校验值与更新日志均以 GitHub Releases 最新页面为准；当前源码主分支版本号为 <code>v6.10.32</code>（页面截图展示合成演示学期实时运行界面，含近期新增的考规核对与 A4 打印纸能力）。</p>
+        <a href="https://github.com/537Lab/campuskeep">浏览源码仓库<span aria-hidden="true">↗</span></a>
+      </div>
+    </div>
+  </section>
+
+  <section class="section container" id="get-started" aria-labelledby="setup-title">
+    <div class="setup-layout">
+      <div class="setup-intro">
+        <div class="section-index"><span>02</span>3 步上手</div>
+        <h2 id="setup-title">先看示例，<br>再决定连不连课表。</h2>
+        <p>全程零命令行、不用注册 537Lab 账号。哪怕暂时没开 Canvas 权限，也能先用示例学期完整走一遍。</p>
+        <a class="text-link" href="https://github.com/537Lab/campuskeep/blob/main/docs/SETUP_GUIDE.md">查看图文配置教程<span aria-hidden="true">↗</span></a>
+      </div>
+
+      <ol class="setup-steps">
+        <li>
+          <span class="step-number">01</span>
+          <div>
+            <h3>下载并安装</h3>
+            <p>前往 <a href="https://github.com/537Lab/campuskeep/releases/latest">GitHub Releases 最新版页面</a>，按系统下载对应压缩包。Mac 解压后拖入「应用程序」；Windows 解压后直接双击运行 <code>CampusKeep.exe</code>。</p>
+            <p>Mac 首次打开若弹出未公证安全提示，回到顶部展开「2 步放行指南」，在「隐私与安全性」点「仍要打开」即可。</p>
+          </div>
+        </li>
+        <li>
+          <span class="step-number">02</span>
+          <div>
+            <h3>点「先看示例学期」免登录体验</h3>
+            <p>首次启动的欢迎页里直接点击<strong>进入示例学期</strong>。里面已预置合成课程、截止作业、考规冲突示例、课件变动记录和可打印的双栏 A4 复习纸，不会向任何高校服务器发请求。</p>
+          </div>
+        </li>
+        <li>
+          <span class="step-number">03</span>
+          <div>
+            <h3>满意后再去 Canvas 点 <code>New Access Token</code> 连接自己的课表</h3>
+            <p>在软件内粘贴任意一页学校 Canvas 课程网址（自动识别主域名），或从内置 36 所高校预设里点选；跳转到学校 Canvas 的「Account → Settings → Approved Integrations」页面后，点击 <strong><code>+ New Access Token</code></strong>，用途填 <code>CampusKeep</code>，把生成的只读令牌粘回软件即可同步。</p>
+            <details>
+              <summary>看不到 <code>+ New Access Token</code> 按钮怎么办？（如实说明）</summary>
+              <p>少数高校的 IT 管理员会禁用学生自行签发个人 Access Token。如果学校 Canvas 页面底部没有 <code>Approved Integrations</code> 或没有新建按钮，则当前无法使用 Token 直连模式——你可以继续保留本地示例学期体验，或向学校 IT 询问是否允许开通个人只读 API 令牌。CampusKeep 不会索取你的学校账号密码或绕过统一登录认证。</p>
+            </details>
+          </div>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="privacy-section" id="privacy" aria-labelledby="privacy-title">
+    <div class="container privacy-layout">
+      <div>
+        <div class="section-index"><span>03</span>技术与隐私边界</div>
+        <h2 id="privacy-title">写给懂技术的你：<br>只做边界清楚的事。</h2>
+        <p class="privacy-intro-note">不讲虚词，每一条边界都能在开源仓库源码里直接核对。</p>
+      </div>
+
+      <dl class="privacy-items">
+        <div>
+          <dt>本机优先</dt>
+          <dd>课程索引、作业追踪、课件差异账本与 A4 复习纸全部在你的电脑本机运行。没有 537Lab 自建后端数据库，也不收集使用统计、崩溃日志或任何遥测。</dd>
+        </div>
+        <div>
+          <dt>安全密钥存储</dt>
+          <dd>Canvas Access Token 与可选的 AI API Key 仅通过系统原生凭据库加密保存：macOS 使用 <strong>钥匙串（Keychain）</strong>，Windows 使用 <strong>DPAPI</strong>。不写入明文导出文件、归档包或 Git 仓库；系统安全存储不可用时不会静默落盘为明文。</dd>
+        </div>
+        <div>
+          <dt>严格只读同步</dt>
+          <dd>对 Canvas 仅发起读取请求，绝不修改、删除或提交任何作业与文件。个人待办勾选与官方提交状态严格隔离；若启用可选云盘同步，策略亦为只增不删。</dd>
+        </div>
+        <div>
+          <dt>严格 CSP 隔离</dt>
+          <dd>应用主工作台强制执行零内联脚本策略：<code>default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'</code>。导出的 A4 打印页采用独立策略 <code>default-src 'none'</code> 加一次性随机 <code>nonce</code>，隔离外部联网。本官网同样零内联脚本、零外链 CDN、零字体外链。</dd>
+        </div>
+        <div>
+          <dt>36 所高校预设</dt>
+          <dd>软件内置 <strong>36 所高校官方 Canvas 域名预设</strong>（共含 35 个独立官方域名，用于便捷搜索与拼接令牌申请页），并支持粘贴任意院校 Canvas 链接自动识别主域名。<strong>诚实说明：内置 36 所域名预设尚未逐一进行实机账号验证</strong>，实际可用性取决于各校是否开放个人 Access Token。</dd>
+        </div>
+        <div>
+          <dt>中立与权威来源</dt>
+          <dd>CampusKeep 为独立开源项目，不绑定任何特定高校，与 Instructure / Canvas 及任何大学无官方隶属或认证关系；所有页面截图均为合成演示学期运行界面，不引用任何私人聊天记录。考试与截止时间始终以学校官方 Canvas 通知为最终权威。</dd>
+        </div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="section container" id="faq" aria-labelledby="faq-title">
+    <div class="faq-layout">
+      <div class="faq-intro">
+        <div class="section-index"><span>04</span>下载前说明</div>
+        <h2 id="faq-title">你可能还会<br>想确认这几件事。</h2>
+        <p>把限制和边界提前说清楚，用起来更踏实。</p>
+        <a class="text-link" href="https://github.com/537Lab/campuskeep/issues">去 GitHub 反馈问题<span aria-hidden="true">↗</span></a>
+      </div>
+
+      <div class="faq-list">
+        <details id="faq-1">
+          <summary>CampusKeep 免费吗？必须接 AI 或云盘吗？</summary>
+          <div class="faq-answer">
+            <p>免费开源，采用 <code>MITNC-1.0</code> 许可证。完全不必接 AI API，也不必连接云盘——同步课程、查看「今晚先做什么」、考规冲突标红、课件变动账本和一键打印双栏 A4 复习纸均纯本地免费运行。</p>
+          </div>
+        </details>
+        <details id="faq-2">
+          <summary>为什么截图里写着「演示学期」？</summary>
+          <div class="faq-answer">
+            <p>为了保护隐私且让所有人真实看到完整功能，本页所有 2x 截图均来自软件内置的<strong>合成演示学期</strong>实机运行界面，不包含任何真实学生账号或真实课程数据。你下载后无需登录就能看到完全相同的演示画面。</p>
+          </div>
+        </details>
+        <details id="faq-3">
+          <summary>为什么 Mac 第一次打开会提示无法验证？安全吗？</summary>
+          <div class="faq-answer">
+            <p>macOS 对尚未购买 Apple Developer ID 付费公证的开源应用默认弹出拦截提示。只要确认文件来自 <code>github.com/537Lab/campuskeep/releases</code>，按页面顶部「2 步放行指南」在「系统设置 → 隐私与安全性」点一次「仍要打开」即可，不要关闭系统整体安全保护。仓库全部源码公开，可自行审查或构建。</p>
+          </div>
+        </details>
+        <details id="faq-4">
+          <summary>如果学校禁用了 Canvas 个人 Access Token 怎么办？</summary>
+          <div class="faq-answer">
+            <p>这是学校 IT 策略限制，CampusKeep 不会索要账号密码或尝试绕过登录。你可以先使用「示例学期」体验功能，或联系所在院校 IT 确认是否支持只读个人 API Token。</p>
+          </div>
+        </details>
+        <details id="faq-5">
+          <summary>导出的双栏 A4 复习纸怎么变成 PDF？</summary>
+          <div class="faq-answer">
+            <p>在课程详情页点击一键打印 A4 按钮，会在本地打开已经排好版的双栏打印视图。直接按 <kbd>Cmd+P</kbd>（Mac）或 <kbd>Ctrl+P</kbd>（Windows），选择「存储为 PDF」即可；该页面不联网加载外部字体或脚本。</p>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <div class="container final-note">
+    <p>少翻几个网页，把今晚要交的和要考的先看清。</p>
+    <a class="button" href="https://github.com/537Lab/campuskeep/releases/latest">前往发布页下载<span aria-hidden="true">↗</span></a>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <div class="footer-main">
+      <a class="footer-brand" href="#top">
+        <img src="assets/brand/app.svg" width="26" height="26" alt="">
+        <span>537Lab CampusKeep</span>
+      </a>
+      <nav class="footer-links" aria-label="项目链接">
+        <a href="https://github.com/537Lab/campuskeep">GitHub 源码</a>
+        <a href="https://github.com/537Lab/campuskeep/releases/latest">最新下载</a>
+        <a href="https://github.com/537Lab/campuskeep/blob/main/CHANGELOG.md">更新日志</a>
+        <a href="https://github.com/537Lab/campuskeep/blob/main/LICENSE">MITNC-1.0 许可证</a>
+        <a href="#privacy">技术与隐私</a>
+      </nav>
+    </div>
+    <div class="footer-bottom">
+      <p>537Lab 独立开源项目，与任何高校及 Instructure / Canvas 无官方隶属或认证关系。本网站零构建、零外部 CDN、零遥测、无 Cookie；全部界面截图取自合成演示学期真实运行界面，并已在 <code>asset-provenance.json</code> 登记 SHA-256。</p>
+      <a href="#top">回到顶部 ↑</a>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

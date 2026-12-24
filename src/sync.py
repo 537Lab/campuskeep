@@ -829,7 +829,7 @@ def _human_course_folder_name(course_id, code, name):
     """生成类似 'CS5187 Vision and Image' 或 'BECO011 - Economics for Business' 的直观课程文件夹名。"""
     raw_code = str(code or '').strip()
     raw_name = str(name or '').strip()
-    # 去掉常见学期前缀（如 '2025/26 Semester A - ' 或 CityU 6 位年月前缀 '202609'）
+    # 去掉常见学期前缀（如 '2025/26 Semester A - ' 或高校常见的 6 位年月前缀 '202609'）
     raw_name = re.sub(r'^\s*\d{4}(?:[/-]\d{2,4})?\s*(?:Semester|Term|Sem)\s*[A-Za-z0-9]+\s*[-–—:]\s*', '', raw_name, flags=re.IGNORECASE).strip()
     clean_code = re.sub(r'^20\d{4}(?=[A-Za-z]{2,})', '', raw_code).strip()
     if clean_code and raw_name:

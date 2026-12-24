@@ -4,6 +4,7 @@ Assembles observed course rules, pending/important assignments, submission
 guards, recent announcements, and local material ledger alerts into Markdown
 compatible with `a4-cheatsheet-studio` (`:::route` / `:::trap` blocks).
 """
+import html
 import re
 
 
@@ -301,3 +302,390 @@ def export_course_cheatsheet_markdown(overview, ledger, course_scope):
         '',
     ])
     return '\n'.join(lines)
+
+
+def _fmt_inline_html(text):
+    """Escape text for HTML and convert minimal Markdown (**bold**, `code`) safely."""
+    escaped = html.escape(str(text or ''), quote=True)
+    escaped = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', escaped)
+    escaped = re.sub(r'`([^`]+)`', r'<code>\1</code>', escaped)
+    return escaped
+
+
+def _render_md_list_html(raw_lines):
+    """Render flat or 1-level indented Markdown bullet lines into safe nested HTML lists."""
+    parts = []
+    in_outer = False
+    in_inner = False
+
+    def close_inner():
+        nonlocal in_inner
+        if in_inner:
+            parts.append('</ul></li>')
+            in_inner = False
+
+    def close_outer():
+        nonlocal in_outer
+        close_inner()
+        if in_outer:
+            parts.append('</ul>')
+            in_outer = False
+
+    for raw in raw_lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        is_bullet = bool(re.match(r'^[-*]\s+', stripped))
+        indent = len(raw) - len(raw.lstrip(' '))
+        if is_bullet:
+            body = re.sub(r'^[-*]\s+', '', stripped, count=1)
+            if indent >= 2 and in_outer:
+                if not in_inner:
+                    # Replace closing </li> of previous outer item to nest cleanly.
+                    if parts and parts[-1].endswith('</li>'):
+                        parts[-1] = parts[-1][:-5]
+                    parts.append('<ul class="sub-list">')
+                    in_inner = True
+                parts.append(f'<li>{_fmt_inline_html(body)}</li>')
+            else:
+                close_inner()
+                if not in_outer:
+                    parts.append('<ul class="item-list">')
+                    in_outer = True
+                parts.append(f'<li>{_fmt_inline_html(body)}</li>')
+        else:
+            close_outer()
+            parts.append(f'<p class="note-line">{_fmt_inline_html(stripped)}</p>')
+    close_outer()
+    return '\n'.join(parts)
+
+
+def _render_markdown_body_to_html(markdown):
+    """Convert cheatsheet Markdown (including :::route / :::trap fences) to safe HTML."""
+    lines = markdown.splitlines()
+    title = 'A4 复习纸'
+    subtitle = ''
+    sections = []
+    current_section = None
+    i = 0
+
+    def ensure_section():
+        nonlocal current_section
+        if current_section is None:
+            current_section = {'heading': '', 'blocks': []}
+            sections.append(current_section)
+        return current_section
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped.startswith('# ') and title == 'A4 复习纸' and not sections:
+            title = stripped[2:].strip()
+            i += 1
+            continue
+        if stripped.startswith('> ') and not sections and not subtitle:
+            subtitle = stripped[2:].strip()
+            i += 1
+            continue
+        if stripped.startswith('## '):
+            current_section = {'heading': stripped[3:].strip(), 'blocks': []}
+            sections.append(current_section)
+            i += 1
+            continue
+        fence_match = re.match(r'^:::(route|trap)(?:\s+(.*))?$', stripped)
+        if fence_match:
+            kind = fence_match.group(1)
+            card_title = (fence_match.group(2) or ('解题路线' if kind == 'route' else '易错警报')).strip()
+            inner_lines = []
+            i += 1
+            while i < len(lines) and lines[i].strip() != ':::':
+                inner_lines.append(lines[i])
+                i += 1
+            if i < len(lines) and lines[i].strip() == ':::':
+                i += 1
+            ensure_section()['blocks'].append(('card', kind, card_title, inner_lines))
+            continue
+        if re.match(r'^[-*]\s+', stripped):
+            list_lines = []
+            while i < len(lines):
+                cand = lines[i]
+                cand_s = cand.strip()
+                if not cand_s:
+                    break
+                if cand_s.startswith(('## ', ':::')):
+                    break
+                list_lines.append(cand)
+                i += 1
+            ensure_section()['blocks'].append(('list', list_lines))
+            continue
+        ensure_section()['blocks'].append(('para', stripped.replace(':::', '：：：')))
+        i += 1
+
+    rendered_sections = []
+    for sec in sections:
+        block_html = []
+        for blk in sec['blocks']:
+            if blk[0] == 'card':
+                _, kind, card_title, inner_lines = blk
+                cls = 'callout callout-route' if kind == 'route' else 'callout callout-trap'
+                badge = '路线' if kind == 'route' else '警报'
+                block_html.append(
+                    f'<div class="{cls}">'
+                    f'<div class="callout-head"><span class="callout-badge">{badge}</span>'
+                    f'<strong>{_fmt_inline_html(card_title)}</strong></div>'
+                    f'<div class="callout-body">{_render_md_list_html(inner_lines)}</div>'
+                    f'</div>'
+                )
+            elif blk[0] == 'list':
+                block_html.append(_render_md_list_html(blk[1]))
+            else:
+                block_html.append(f'<p class="section-text">{_fmt_inline_html(blk[1])}</p>')
+        heading_html = f'<h2>{_fmt_inline_html(sec["heading"])}</h2>' if sec['heading'] else ''
+        rendered_sections.append(f'<section class="sheet-section">{heading_html}{"".join(block_html)}</section>')
+
+    return title, subtitle, '\n'.join(rendered_sections)
+
+
+def _humanize_html_text(text):
+    text = re.sub(r'(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2})?Z?', r'\1 \2', text)
+    text = re.sub(r'课程标识：`[^`]+`\s*·\s*', '', text)
+    text = re.sub(r'\s*·\s*sha:[0-9a-fA-F]{6,}', '', text)
+    text = re.sub(r'→\s*本地\s*sha:[0-9a-fA-F]{6,}', '→ 本地副本已修改', text)
+    for en, zh in (('urgent', '紧急'), ('high', '高'), ('medium', '中'), ('normal', '常规'), ('low', '低')):
+        text = text.replace(f'优先级：{en}', f'优先级：{zh}')
+    return text
+
+
+def export_course_cheatsheet_html(overview, ledger, course_scope, *, nonce=''):
+    """Build a self-contained, XSS-safe, print-ready A4 HTML review sheet.
+
+    Contains zero external links or fonts. Renders ``:::route`` and ``:::trap``
+    blocks into crisp blue route cards and red warning cards suitable for both
+    screen preview and black-and-white A4 printing. Returns ``None`` if the
+    requested ``course_scope`` is absent from ``overview``.
+    """
+    markdown = export_course_cheatsheet_markdown(overview, ledger, course_scope)
+    if markdown is None:
+        return None
+    title, subtitle, body_html = _render_markdown_body_to_html(_humanize_html_text(markdown))
+    safe_nonce = re.sub(r'[^A-Za-z0-9+/=_-]', '', str(nonce or ''))
+    script_html = (
+        f'<script nonce="{safe_nonce}">'
+        'document.addEventListener("DOMContentLoaded",function(){'
+        'var b=document.getElementById("print-btn");'
+        'if(b){b.addEventListener("click",function(){window.print();});}'
+        '});</script>'
+        if safe_nonce
+        else ''
+    )
+    subtitle_html = f'<p class="sheet-subtitle">{_fmt_inline_html(subtitle)}</p>' if subtitle else ''
+    return f'''<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title, quote=True)}</title>
+<style>
+  @page {{ size: A4; margin: 10mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 0;
+    background: #eef1f5;
+    color: #111827;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    font-size: 9.2pt;
+    line-height: 1.42;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }}
+  .print-toolbar {{
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 18px;
+    background: #111827;
+    color: #f9fafb;
+    font-size: 13px;
+  }}
+  .toolbar-left {{ display: flex; flex-direction: column; gap: 2px; }}
+  .toolbar-left small {{ color: #d1d5db; font-size: 11.5px; }}
+  .print-btn {{
+    border: 0;
+    border-radius: 6px;
+    background: #2563eb;
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 7px 14px;
+    cursor: pointer;
+    white-space: nowrap;
+  }}
+  .print-btn:hover {{ background: #1d4ed8; }}
+  .sheet {{
+    width: 210mm;
+    min-height: 297mm;
+    margin: 14px auto 28px;
+    padding: 10mm;
+    background: #ffffff;
+    box-shadow: 0 6px 24px rgba(15, 23, 42, 0.12);
+    border-radius: 4px;
+  }}
+  .sheet-header {{
+    border-bottom: 1.8pt solid #111827;
+    padding-bottom: 4pt;
+    margin-bottom: 8pt;
+  }}
+  .sheet-header h1 {{
+    margin: 0;
+    font-size: 14pt;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+    color: #0f172a;
+  }}
+  .sheet-subtitle {{
+    margin: 3pt 0 0;
+    font-size: 7.8pt;
+    color: #374151;
+  }}
+  .sheet-columns {{
+    column-count: 2;
+    column-gap: 6mm;
+    column-rule: 0.4pt solid #cbd5e1;
+  }}
+  .sheet-section {{
+    break-inside: avoid-column;
+    page-break-inside: avoid;
+    margin-bottom: 8pt;
+  }}
+  .sheet-section h2 {{
+    margin: 0 0 4pt;
+    padding: 1.5pt 4pt;
+    font-size: 9.6pt;
+    font-weight: 700;
+    color: #0f172a;
+    background: #f1f5f9;
+    border-left: 2.5pt solid #0f172a;
+  }}
+  .item-list, .sub-list {{
+    margin: 2pt 0;
+    padding-left: 12pt;
+  }}
+  .item-list li, .sub-list li {{
+    margin: 1.6pt 0;
+    word-break: break-word;
+  }}
+  .sub-list {{
+    list-style-type: circle;
+    color: #334155;
+    font-size: 8.5pt;
+  }}
+  .section-text, .note-line {{
+    margin: 2pt 0;
+    font-size: 8.5pt;
+    color: #374151;
+  }}
+  code {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 8pt;
+    padding: 0 2pt;
+    background: #f3f4f6;
+    border: 0.4pt solid #d1d5db;
+    border-radius: 2pt;
+  }}
+  .callout {{
+    break-inside: avoid;
+    page-break-inside: avoid;
+    margin: 4pt 0 6pt;
+    padding: 4.5pt 6pt;
+    border-radius: 3pt;
+  }}
+  .callout-route {{
+    background: #eff6ff;
+    border: 0.8pt solid #2563eb;
+    border-left: 3pt solid #1d4ed8;
+  }}
+  .callout-trap {{
+    background: #fef2f2;
+    border: 0.9pt dashed #dc2626;
+    border-left: 3.2pt solid #b91c1c;
+  }}
+  .callout-head {{
+    display: flex;
+    align-items: center;
+    gap: 4pt;
+    margin-bottom: 2.5pt;
+    font-size: 8.9pt;
+    color: #0f172a;
+  }}
+  .callout-badge {{
+    display: inline-block;
+    font-size: 7pt;
+    font-weight: 700;
+    padding: 0.5pt 3.5pt;
+    border-radius: 2pt;
+    color: #ffffff;
+    background: #1d4ed8;
+    letter-spacing: 0.04em;
+  }}
+  .callout-trap .callout-badge {{
+    background: #b91c1c;
+  }}
+  .sheet-footer {{
+    margin-top: 8pt;
+    padding-top: 4pt;
+    border-top: 0.5pt solid #94a3b8;
+    font-size: 7.4pt;
+    color: #4b5563;
+    text-align: center;
+  }}
+  @media print {{
+    body {{ background: #ffffff; }}
+    .print-toolbar {{ display: none !important; }}
+    .sheet {{
+      width: auto;
+      min-height: auto;
+      margin: 0;
+      padding: 0;
+      box-shadow: none;
+      border-radius: 0;
+    }}
+    .callout-route {{
+      background: #f8fafc;
+      border-color: #1e3a8a;
+    }}
+    .callout-trap {{
+      background: #fff5f5;
+      border-color: #7f1d1d;
+    }}
+  }}
+</style>
+{script_html}
+</head>
+<body>
+  <div class="print-toolbar" role="region" aria-label="打印工具栏">
+    <div class="toolbar-left">
+      <strong>{html.escape(title, quote=True)}</strong>
+      <small>已按 A4 双栏紧凑排版优化 · 黑白打印同样清晰（也可直接按 ⌘P / Ctrl+P）</small>
+    </div>
+    <button type="button" id="print-btn" class="print-btn">打印 / 存为 A4 PDF</button>
+  </div>
+  <main class="sheet">
+    <header class="sheet-header">
+      <h1>{html.escape(title, quote=True)}</h1>
+      {subtitle_html}
+    </header>
+    <div class="sheet-columns">
+      {body_html}
+    </div>
+    <footer class="sheet-footer">CampusKeep 本地生成 · 单文件零外链 · 请以课程原文与教师最新公告为准</footer>
+  </main>
+</body>
+</html>'''

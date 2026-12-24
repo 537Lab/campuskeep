@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "project": "537Lab CampusKeep",
+  "captured_at": "2026-12-24",
+  "data_origin": "synthetic_demo_semester",
+  "statement": "以下全部界面截图均为合成演示学期真实运行界面（2x 高分屏实拍，非真实学生账号数据），未修改或伪造任何应用 UI。",
+  "assets": [
+    {
+      "path": "assets/ck-home-tonight.png",
+      "source_name": "ck_02_tonight_home.png",
+      "sha256": "8fadd0a492c62bf7b0db4658b25b950c1ac14749ecb40fb4fec9a110c379bf5c",
+      "bytes": 403738,
+      "width": 2560,
+      "height": 1720,
+      "scale": "2x",
+      "logical_viewport": "1280x860",
+      "caption": "首屏主图：「今晚先做什么」+ 演示学期提示条 + 统计概览",
+      "synthetic_demo_data": true
+    },
+    {
+      "path": "assets/ck-welcome-demo.png",
+      "source_name": "ck_01_welcome.png",
+      "sha256": "482240df8bbb00002183532a3ca89f09ee1ffdea7332447e23dbab35b722d9c4",
+      "bytes": 366567,
+      "width": 2560,
+      "height": 1720,
+      "scale": "2x",
+      "logical_viewport": "1280x860",
+      "caption": "免登录一键体验示例学期欢迎页",
+      "synthetic_demo_data": true
+    },
+    {
+      "path": "assets/ck-course-exam.png",
+      "source_name": "ck_03_course_stat202.png",
+      "sha256": "67bad45bcc155a2462ad9f85cefbe59f1c3bed1675f12e882a07542df14596b2",
+      "bytes": 334618,
+      "width": 2560,
+      "height": 1720,
+      "scale": "2x",
+      "logical_viewport": "1280x860",
+      "caption": "考试规则冲突自动展开 + 原文来源 + 一键打印 A4",
+      "synthetic_demo_data": true
+    },
+    {
+      "path": "assets/ck-course-guard.png",
+      "source_name": "ck_04_course_cs101.png",
+      "sha256": "2d097db6c76f036aa6be9e43e7d44dab56e6168656ff1f175d91c97d10344802",
+      "bytes": 242944,
+      "width": 2560,
+      "height": 1720,
+      "scale": "2x",
+      "logical_viewport": "1280x860",
+      "caption": "清晰考规一行收起 + 提交防交错主/备入口",
+      "synthetic_demo_data": true
+    },
+    {
+      "path": "assets/ck-a4-print.png",
+      "source_name": "ck_05_a4_print_html.png",
+      "sha256": "b96b3efe8a0aea89e29d76a7a706bc5fd62eb50ce949a3840ab924f976f93d72",
+      "bytes": 496125,
+      "width": 2560,
+      "height": 1720,
+      "scale": "2x",
+      "logical_viewport": "1280x860",
+      "caption": "一键生成的双栏 A4 打印复习纸，直接 Cmd+P 存 PDF",
+      "synthetic_demo_data": true
+    },
+    {
+      "path": "assets/brand/app.svg",
+      "source_name": "macos/Assets/CampusKeep.svg",
+      "sha256": "411a7bcb61ae39d57316d74a53756db1dd727ce40daf55a23fd72d4a34c61688",
+      "bytes": 1591,
+      "caption": "CampusKeep 官方开源图标 SVG",
+      "synthetic_demo_data": false
+    }
+  ]
+}

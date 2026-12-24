@@ -153,7 +153,7 @@ class MulticourseSession(g.Session):
                   'synthetic_root_required')
         # Pure path checks, without opening installed configuration or databases.
         g.require('/Library/Application Support/' not in str(target)
-                  and 'CityU-Study' not in str(target), 'formal_root_denied')
+                  and 'CampusKeep-Study' not in str(target), 'formal_root_denied')
 
     def _policy_check(self):
         a, p = self._auth, self.plan
@@ -523,8 +523,10 @@ class LiveMulticourseSession(LiveSession):
         a, p = self._auth, self.plan
         rounds = p.get('rounds')
         g.require(type(rounds) is int and rounds in (1, 2), 'round_scope_invalid')
+        parsed_origin = urlsplit(a.instance)
+        g.require(parsed_origin.scheme == 'https' and bool(parsed_origin.hostname), 'live_origin_invalid')
         expected = {'decision': 'USER_APPROVED_ONCE', 'repo': a.repo, 'head': a.head,
-                    'origin': 'https://canvas.cityu.edu.hk', 'attempt_id': a.attempt_id,
+                    'origin': a.instance, 'attempt_id': a.attempt_id,
                     'manifest_sha256': a.manifest_sha256, 'config_sha256': a.config_sha256,
                     'max_gets': 20, 'profile_gets': 2, 'discovery_gets': 2,
                     'course_gets': 8 * rounds, 'rounds': rounds, 'courses_required': 2,

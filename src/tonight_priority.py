@@ -155,7 +155,7 @@ def _extract_due(task):
     if personal_due is not None and local_status not in ('done', 'archived'):
         ep, _, iso_str = _parse_instant(personal_due)
         if ep is not None:
-            return ep, iso_str, '个人目标日期（personal_due）'
+            return ep, iso_str, '个人目标日期'
 
     raw_epoch = task.get('due_epoch')
     if _is_number(raw_epoch):
@@ -168,7 +168,7 @@ def _extract_due(task):
                 break
         if iso_str is None:
             iso_str = _epoch_to_iso(ep)
-        return ep, iso_str, '本地截止记录（due_epoch）'
+        return ep, iso_str, '课程截止记录'
 
     # Respect explicit null source_due_at when no other due field is set.
     has_explicit_null_source = (
@@ -296,17 +296,17 @@ def _dedupe_tasks(tasks):
 
 def _submission_reason(state, needs_resubmission):
     if needs_resubmission:
-        return '提交状态：要求重交（needs_resubmission=true）'
+        return '提交状态：要求重交'
     if state == 'unknown':
         return '提交状态：未知（本地记录未确认是否已提交）'
     if state == 'unsubmitted':
-        return '提交状态：未提交（canvas_status.state=unsubmitted）'
+        return '提交状态：未提交'
     if state == 'external':
-        return '提交状态：未知（需在外部平台核对，canvas_status.state=external）'
+        return '提交状态：未知（需在外部平台核对）'
     if state == 'no_online':
-        return '提交状态：无需在线提交（canvas_status.state=no_online）'
+        return '提交状态：无需在线提交'
     if state == 'graded':
-        return '提交状态：有评分记录但未确认回执（canvas_status.state=graded）'
+        return '提交状态：有评分记录但未确认回执'
     return f'提交状态：{state}（本地记录）'
 
 
@@ -315,8 +315,8 @@ def _weight_reason(weight, weight_kind):
         return '权重/分值：未知'
     num = _fmt_num(weight)
     if weight_kind in ('weight', 'group_weight'):
-        return f'权重：{num}%（{weight_kind}）'
-    return f'分值：{num} 分（points_possible，不等同总评占比）'
+        return f'占比权重：{num}%'
+    return f'分值：{num} 分（不等同总评占比）'
 
 
 def _build_task_item(task, course_map, *, tier, tier_label, due_ep, due_iso, due_basis,
@@ -334,7 +334,7 @@ def _build_task_item(task, course_map, *, tier, tier_label, due_ep, due_iso, due
     if isinstance(action_priority, dict) and action_priority.get('category') == 'closed':
         reasons.append('本地状态：入口已关闭，需核对课程要求')
     if task.get('deadline_authoritative') is False and due_ep is not None:
-        reasons.append('截止适用性：待核实（deadline_authoritative=false）')
+        reasons.append('截止适用性：待核实')
     return {
         'key': key,
         'title': title,
@@ -467,9 +467,9 @@ def _extract_exam_items(courses, now_ep, tz_info):
             seen.add(dedupe_key)
             weight = final_weight if exam_name == '期末' else None
             reasons = [
-                f'来源：exam_authority（{field_basis}）' + (f'《{source_title}》' if source_title else ''),
+                '来源：考试日程' + (f'《{source_title}》' if source_title else ''),
                 '提交状态：不适用（考试日程）',
-                f'权重：{_fmt_num(weight)}%（exam_authority.final_weight）' if weight is not None else '权重/分值：未知',
+                f'期末占比：{_fmt_num(weight)}%' if weight is not None else '权重/分值：未知',
             ]
             loc_entry = fields.get('location')
             if isinstance(loc_entry, dict) and loc_entry.get('value'):

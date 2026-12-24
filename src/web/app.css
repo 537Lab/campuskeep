@@ -1126,6 +1126,13 @@ html[data-theme="dark"] .stat-tile.is-primary strong { color: #93C5FD; }
 }
 .notice-banner.is-warn { background: var(--ck-amber-soft); border-color: var(--ck-amber-border); color: var(--ck-ink); }
 .notice-banner.is-plan { background: var(--ck-plan-soft); border-color: var(--ck-plan-border); }
+.notice-banner.is-demo {
+  background: var(--ck-amber-soft);
+  border-color: var(--ck-amber-border);
+  color: var(--ck-ink);
+  font-weight: 600;
+  margin-bottom: 10px;
+}
 #onboarding-setup-bar { flex-wrap: wrap; gap: 8px; }
 #onboarding-setup-bar > span { flex: 1 1 320px; min-width: 0; }
 #onboarding-setup-bar .row-actions { flex: 0 0 auto; max-width: 100%; gap: 8px; }
@@ -1258,6 +1265,28 @@ html[data-theme="dark"] .stat-tile.is-primary strong { color: #93C5FD; }
 }
 .fact-box span { font-size: 11.5px; color: var(--ck-muted); }
 .fact-box strong { font-size: 13.5px; }
+
+.exam-authority-card { margin-bottom: 12px; gap: 6px; border: 1px solid var(--ck-line); }
+.exam-authority-card.has-issue { border-color: var(--ck-amber-border); background: var(--ck-amber-soft); }
+.exam-authority-summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  list-style: none;
+  font-size: 13px;
+}
+.exam-authority-main { min-width: 0; color: var(--ck-ink); }
+.exam-authority-cue { font-size: 12px; color: var(--ck-muted); white-space: nowrap; }
+.exam-authority-cue.is-warn { color: var(--ck-danger, #b91c1c); font-weight: 600; }
+.exam-authority-body { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; border-top: 1px solid var(--ck-line); }
+.exam-authority-note { font-size: 12px; color: var(--ck-muted); }
+.exam-authority-row { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
+.exam-vs { font-size: 11.5px; color: var(--ck-muted); }
+.wizard-safety-notes { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--ck-muted); line-height: 1.5; }
+.btn-link { background: none; border: 0; padding: 0; color: var(--ck-primary); font: inherit; font-weight: 600; cursor: pointer; text-decoration: underline; }
 
 .material-ledger-card { margin-bottom: 12px; gap: 8px; }
 .material-ledger-card summary {

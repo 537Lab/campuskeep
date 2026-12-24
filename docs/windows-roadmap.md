@@ -1,6 +1,6 @@
 # Windows implementation path / Windows 后续路径
 
-Keep the current CityUHK product and existing Python/SQLite/web models. Do not
+Keep the universal Canvas learning workbench (36 built-in official university domains, auto-detection for any Canvas URL) and existing Python/SQLite/web models. Do not
 create another sync client, task store, or AI requirement model. / 保留现有业务模型，不再造同步、任务或 AI 核心。
 
 | Component / 模块 | Current boundary / 当前边界 | Next Windows work / 后续工作 |

@@ -385,10 +385,11 @@ async function drain(host) {
   assert.equal(ledgerCalls.length, 0, '进入课程资料页时也不得自动请求 /api/material-ledger');
 
   const actionsHtml = host.document.querySelector('#header-actions').innerHTML;
-  assert.match(actionsHtml, /href="\/api\/course-cheatsheet\.md\?course=course_101"\s+download>导出 A4 底稿<\/a>/);
+  assert.match(actionsHtml, /href="\/api\/course-cheatsheet\.html\?course=course_101"[^>]*>打印 A4 复习纸<\/a>/);
+  assert.match(actionsHtml, /href="\/api\/course-cheatsheet\.md\?course=course_101"\s+download>导出 \.md 底稿<\/a>/);
 
   const content = host.document.querySelector('#content');
-  assert.match(content.innerHTML, /课件变动与本地差异账本/);
+  assert.match(content.innerHTML, /老师改了哪些课件/);
   const btn = content.querySelector('[data-check-material-ledger="course_101"]');
   assert.ok(btn, '应渲染检查课件替换与本地差异按钮');
 

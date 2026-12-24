@@ -1,6 +1,6 @@
 # 安装与配置
 
-这份说明适用于 CampusKeep 面向 CityUHK 学生的公开源码版。安装前请先阅读 [执行契约](../PROJECT_EXECUTION_CONTRACT.md)、[隐私与安全](privacy.md) 和 [功能依赖](features-and-dependencies.md)。此项目面向个人学习数据；请先确认 CityUHK 允许你创建 Canvas API token 和自动下载课程材料。
+这份说明适用于 CampusKeep（通用 Canvas 高校学习工作台，内置 36 所高校官方域名，支持任意 Canvas 院校链接自动识别）的公开源码版。安装前请先阅读 [执行契约](../PROJECT_EXECUTION_CONTRACT.md)、[隐私与安全](privacy.md) 和 [功能依赖](features-and-dependencies.md)。此项目面向个人学习数据；请先确认所在高校允许你创建 Canvas API token 和自动下载课程材料。
 
 <a id="canvas"></a>
 
@@ -38,7 +38,7 @@
 
 安装器和功能的发布验收仍以本仓库的版本说明为准。运行目录默认位于 `~/Library/Application Support/CampusKeep/`，公开安装不写入个人课程目录。
 
-安装器会在注册后台任务前检查已知的旧版 CityU Study / Canvas Study Library launchd writer。发现仍安装的旧 writer 时，定时安装会停止并说明冲突；不要反复运行，也不要把 `--no-launchd` 当作绕过冲突的修复方式。该公开安装器不迁移旧私人系统的数据库、文件、配置或凭证。应先安排一次性、可回滚的迁移并确保只有一个写入者，再安装公开版。两套后台 writer 并行可能造成重复采集或数据状态冲突。
+安装器会在注册后台任务前检查已知的旧版 launchd writer（含历史私人安装标签）。发现仍安装的旧 writer 时，定时安装会停止并说明冲突；不要反复运行，也不要把 `--no-launchd` 当作绕过冲突的修复方式。该公开安装器不迁移旧私人系统的数据库、文件、配置或凭证。应先安排一次性、可回滚的迁移并确保只有一个写入者，再安装公开版。两套后台 writer 并行可能造成重复采集或数据状态冲突。
 
 ## 2. Canvas 登录与 token
 

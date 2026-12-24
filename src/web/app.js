@@ -118,6 +118,8 @@
     canvas_existing_workspace_origin_locked: '当前工作区已绑定既定 Canvas 域名',
     existing_canvas_connection_unavailable: '本机钥匙串未找到可复用的旧版凭据',
     credential_authorization_required: '请在系统钥匙串弹窗中允许读取凭据',
+    demo_mode_read_only: '示例学期为只读演示，不会写入或修改你的真实文件',
+    demo_mode_invalid: '示例模式切换参数无效',
     credential_access_denied: '未授予钥匙串读取权限',
     credential_access_cancelled: '已取消钥匙串授权',
     credential_missing: '请先配置 Canvas Access Token',
@@ -540,7 +542,8 @@
   }
 
   function attachmentsFor(item) {
-    return (item?.local_files?.entries || []).filter((f) => f.key && !fileBlock[f.status]);
+    const entries = item?.local_files?.entries;
+    return (Array.isArray(entries) ? entries : []).filter((f) => f.key && !fileBlock[f.status]);
   }
 
   /**
@@ -1595,6 +1598,42 @@
     return validOrigin && connSaved;
   }
 
+  function renderDemoBanner() {
+    if (!S?.demo_semester) return '';
+    return `<div class="notice-banner is-demo" id="demo-semester-banner" role="status">
+      <span>当前为示例学期（合成演示数据，不会写入你的真实文件）</span>
+      <div class="row-actions">
+        <button type="button" class="btn btn-xs btn-primary" id="exit-demo-connect-btn">退出示例 / 连接我的 Canvas</button>
+      </div>
+    </div>`;
+  }
+
+  async function setDemoMode(enabled, { openWizardOnExit = false } = {}) {
+    try {
+      const { response, value } = await localJSON('/api/demo-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Canvas-Study-Token': S?.token || '' },
+        body: JSON.stringify({ enabled: Boolean(enabled) }),
+      });
+      if (!response.ok) throw Error(value?.error || 'demo_mode_invalid');
+      if (enabled && welcomeWizardOpen) {
+        await closeWelcomeWizard(false);
+      }
+      materialLedgerCache.clear();
+      materialLedgerExpanded.clear();
+      await refresh();
+      if (enabled) {
+        toast('已进入示例学期（不会写入你的真实文件）');
+      } else if (openWizardOnExit) {
+        openWelcomeWizard(1);
+      } else {
+        toast('已退出示例学期');
+      }
+    } catch (err) {
+      toast(humanError(err));
+    }
+  }
+
   function renderOnboardingBanner() {
     if (S?.demo_semester) return '';
     const prefs = S?.workspace_preferences || {};
@@ -1603,14 +1642,14 @@
     const hasCourses = courses().length > 0;
     const avail = fileEntries().filter((f) => f.status === 'AVAILABLE').length;
     const total = fileEntries().length;
-    // 尚未连接 Canvas 且尚无课程时，提示打开配置引导而非显示“0/0 已就绪”
+    // 尚未连接 Canvas 且尚无课程时，优先提供免登录示例学期与连接入口
     if (!connSaved && !hasCourses && total === 0) {
       if (welcomeWizardOpen) return '';
       return `<div class="notice-banner is-plan" id="onboarding-setup-bar">
-        <span>尚未连接学校 Canvas，打开配置引导 1 分钟完成课程与课件同步</span>
+        <span>尚未连接学校 Canvas，可以先逛示例学期看看效果，或 1 分钟连上自己的课程</span>
         <div class="row-actions">
-          <button type="button" class="btn btn-xs btn-primary" data-open-welcome-wizard="0">打开配置引导</button>
-          <button type="button" class="btn btn-xs btn-soft" id="open-canvas-setup">手动填 Token</button>
+          <button type="button" class="btn btn-xs btn-primary" id="onboard-try-demo-btn">先看示例学期（免登录）</button>
+          <button type="button" class="btn btn-xs btn-soft" data-open-welcome-wizard="1">连接我的 Canvas</button>
           <button type="button" class="btn btn-xs btn-ghost" id="onboard-dismiss">稍后提醒</button>
         </div>
       </div>`;
@@ -1710,12 +1749,14 @@
         plans.push(item); continue;
       }
       const at = time(item);
-      if (info.dueMs !== null && !info.resolved) datedCount++;
-      if (at < tomorrow) today.push(item);
-      else if (at < nextMonday) week.push(item);
-      else if (at < horizon) next.push(item);
+      const demoMs = (S?.demo_semester && item.t?.demo && info.dueMs === null) ? (info.recordedDueMs ?? null) : null;
+      const effectiveAt = at < Infinity ? at : (demoMs ?? Infinity);
+      if ((info.dueMs !== null || demoMs !== null) && !info.resolved) datedCount++;
+      if (effectiveAt < tomorrow) today.push(item);
+      else if (effectiveAt < nextMonday) week.push(item);
+      else if (effectiveAt < horizon) next.push(item);
       else if (info.needsVerification) verify.push(item);
-      else if (at < Infinity) upcoming.push(item);
+      else if (effectiveAt < Infinity) upcoming.push(item);
       else undated.push(item);
     }
     const byTime = (a, b) => time(a) - time(b) || String(a.t.key).localeCompare(String(b.t.key));
@@ -1730,20 +1771,65 @@
   }
 
   function renderExamAuthority(course, expanded) {
-    const rules = course.exam_authority;
-    if (!rules?.length) return '';
+    const rules = Array.isArray(course?.exam_authority) ? course.exam_authority : [];
+    if (!rules.length) return '';
     const labels = { mode: '形式', a4: 'A4 纸', calculator: '计算器', schedule: '日程', date: '日期',
       time: '时间', location: '地点', final_weight: '期末占比', assignment_weight: '作业占比' };
-    return `<details class="fact-box" ${expanded ? 'open' : ''}>
-      <summary><strong>${E(courseCode(course))} · 官方考试与评分</strong> · ${rules.length} 项</summary>
-      <span>Canvas 历史记录，本轮未重新核实。请以课程原文为准。</span>
-      ${rules.map(rule => `<div>
-        <strong>${E(rule.exam)} ${E(labels[rule.field])}</strong>
-        ${rule.conflict ? ' · 记录冲突，请核对原文' : ''}
-        ${rule.versions.map(v => `<div>${E(v.value)}
-          <span>《${E(v.source_title)}》${v.source_at ? '来源时间 ' + E(fmtFullDate(v.source_at)) + ' · ' : ''}观测 ${E(fmtFullDate(v.observed_at))}</span>
-        </div>`).join(rule.conflict ? '或' : '↓ 更新记录')}
-      </div>`).join('')}
+    const missingTokens = new Set(['', '未提供', '未知', '待定', '?', '—', '-']);
+    const isRuleMissing = (rule) => {
+      const versions = Array.isArray(rule?.versions) ? rule.versions : [];
+      if (!versions.length) return true;
+      const latestVal = String(versions[versions.length - 1]?.value || '').trim();
+      return missingTokens.has(latestVal);
+    };
+    const hasConflict = rules.some((rule) => rule?.conflict === true);
+    const hasMissing = rules.some(isRuleMissing);
+    const hasIssue = hasConflict || hasMissing;
+
+    const summaryOrder = ['mode', 'a4', 'calculator'];
+    const summaryVals = [];
+    for (const key of summaryOrder) {
+      const found = rules.find((r) => r?.field === key && !r?.conflict && !isRuleMissing(r));
+      if (found) {
+        const v = String(found.versions[found.versions.length - 1].value).trim();
+        if (v && !summaryVals.includes(v)) summaryVals.push(v);
+      }
+    }
+    if (!summaryVals.length) {
+      for (const r of rules) {
+        if (r?.conflict || isRuleMissing(r)) continue;
+        const v = String(r.versions[r.versions.length - 1].value).trim();
+        if (v && !summaryVals.includes(v)) summaryVals.push(v);
+        if (summaryVals.length >= 3) break;
+      }
+    }
+    const compactText = summaryVals.join(' · ') || `${rules.length} 项规则`;
+    const statusCue = hasConflict
+      ? ' · 有冲突，请核对原文'
+      : (hasMissing ? ' · 关键项待补充' : ' · 展开详情');
+    const shouldOpen = hasIssue;
+
+    return `<details class="fact-box exam-authority-card${hasIssue ? ' has-issue' : ''}" ${shouldOpen ? 'open' : ''}>
+      <summary class="exam-authority-summary">
+        <span class="exam-authority-main"><strong>${E(courseCode(course))} 考试规则</strong>：${E(compactText)}</span>
+        <span class="exam-authority-cue${hasIssue ? ' is-warn' : ''}">${E(statusCue.replace(/^ · /, ''))}</span>
+      </summary>
+      <div class="exam-authority-body">
+        <span class="exam-authority-note">本次未重新联网，以上次同步记录为准；重要考规请核对课程原文。</span>
+        ${rules.map(rule => {
+          const versions = Array.isArray(rule?.versions) ? rule.versions : [];
+          const missing = isRuleMissing(rule);
+          return `<div class="exam-authority-row${rule.conflict ? ' is-conflict' : (missing ? ' is-missing' : '')}">
+            <strong>${E(rule.exam || '考试')} · ${E(labels[rule.field] || rule.field || '规则')}</strong>
+            ${rule.conflict ? ' <span class="pill is-danger">记录冲突，请核对原文</span>' : (missing ? ' <span class="pill is-warn">关键项缺失</span>' : '')}
+            ${versions.length
+              ? versions.map(v => `<div>${E(v.value || '未提供')}
+                  <span>来源：《${E(v.source_title || '未注明')}》${v.source_at ? ' · ' + E(fmtFullDate(v.source_at)) : ''}${v.observed_at ? ' · 记录于 ' + E(fmtFullDate(v.observed_at)) : ''}</span>
+                </div>`).join(rule.conflict ? '<div class="exam-vs">或</div>' : '<div class="exam-vs">↓ 更新记录</div>')
+              : '<div>暂未提供具体内容，请核对课程大纲或公告。</div>'}
+          </div>`;
+        }).join('')}
+      </div>
     </details>`;
   }
 
@@ -1755,12 +1841,12 @@
       upload: '上传入口', unknown: '入口用途未标明' };
     return `<section class="section-block" aria-label="提交前自检清单">
       <div class="section-head"><h2>提交前自检清单</h2></div>
-      <small>以下为 Canvas 记录，本轮未重新核实。开放时间与截止时间不同，个人适用日期请核对原页。</small>
+      <small>本次未重新联网，以上次同步记录为准。开放时间与截止时间不同，个人适用日期请核对原页。</small>
       ${entries.map(row => `<div class="fact-box">
         <strong>${row.key === task.key ? '当前 · ' : ''}${E(roles[row.role])} · ${E(row.title)}</strong>
         ${row.observed_at ? `<span>观测 ${E(fmtFullDate(row.observed_at))}</span>` : ''}
-        <div>Available（开放） ${E(fmtFullDate(row.unlock_at))}</div>
-        <div>Due（记录截止） ${E(fmtFullDate(row.due_at))}</div>
+        <div>已开放 ${E(fmtFullDate(row.unlock_at))}</div>
+        <div>截止记录 ${E(fmtFullDate(row.due_at))}</div>
         ${row.allowed_extensions.length ? `<div>允许格式 ${E(row.allowed_extensions.map(ext => '.' + ext).join('、'))}</div>` : ''}
         ${row.naming.map(line => `<div>命名原文 · ${E(line)}</div>`).join('')}
       </div>`).join('')}
@@ -1891,7 +1977,7 @@
     heading.textContent = '今晚先做什么';
     const offlinePill = document.createElement('span');
     offlinePill.className = 'tonight-offline-pill';
-    offlinePill.textContent = '纯本地分层 · 零联网';
+    offlinePill.textContent = '本机离线整理 · 不上传数据';
     titleWrap.appendChild(heading);
     titleWrap.appendChild(offlinePill);
 
@@ -1920,7 +2006,7 @@
       details.className = 'tonight-attention';
       const summary = document.createElement('summary');
       summary.className = 'tonight-attention-summary';
-      summary.textContent = `待确认（已过期未交 / 无截止日期） · ${attentionItems.length} 项`;
+      summary.textContent = `需要留意（已过截止或未标明截止时间） · ${attentionItems.length} 项`;
       details.appendChild(summary);
 
       const attList = document.createElement('div');
@@ -2671,7 +2757,7 @@
     }
 
     return `<details class="fact-box material-ledger-card" data-material-ledger-panel="${E(sc)}"${expanded ? ' open' : ''}>
-      <summary><strong>课件变动与本地差异账本</strong>${badge}</summary>
+      <summary><strong>老师改了哪些课件</strong>${badge}</summary>
       <div class="material-ledger-actions">
         <button type="button" class="btn btn-sm btn-soft" data-check-material-ledger="${E(sc)}"${loading ? ' disabled' : ''}>${loading ? '正在核对…' : '检查课件替换与本地差异'}</button>
       </div>
@@ -2734,7 +2820,7 @@
     return {
       title: courseFullTitle(c),
       contextBadge: { text: courseCode(c) },
-      actionsHtml: `<a class="btn btn-soft" href="/api/course-cheatsheet.md?course=${E(encodeURIComponent(sc))}" download>导出 A4 底稿</a><button type="button" class="btn btn-primary" data-new-task="${E(sc)}">+ 待办</button>`,
+      actionsHtml: `<a class="btn btn-soft" href="/api/course-cheatsheet.html?course=${E(encodeURIComponent(sc))}" target="_blank" rel="noopener noreferrer">打印 A4 复习纸</a><a class="btn btn-ghost btn-sm" href="/api/course-cheatsheet.md?course=${E(encodeURIComponent(sc))}" download>导出 .md 底稿</a><button type="button" class="btn btn-primary" data-new-task="${E(sc)}">+ 待办</button>`,
       html: `
         <div class="segmented">
           <a href="#course?id=${E(encodeURIComponent(sc))}&tab=due" class="${subTab === 'due' ? 'selected' : ''}">作业 <small>${cPending.length}/${cTasks.length}</small></a>
@@ -4219,7 +4305,7 @@
         <button type="button" class="btn btn-xs btn-ghost" id="dismiss-update-banner">暂不提醒</button>
       </div>
     </div>` : '';
-    if (banner && !startupRenderFailed) banner.innerHTML = '';
+    if (banner && !startupRenderFailed) banner.innerHTML = renderDemoBanner();
     if (content) content.innerHTML = `<div class="page">${updBannerHtml}${view.html}</div>`;
     if (routeState.page === 'due') mountTonightPriorityCard();
     if (timetableLeft) $('.tt-board').scrollLeft = timetableLeft;
@@ -4390,8 +4476,8 @@
           <span><strong>纯本机运行：</strong>你的 Canvas Token 与所有课件资料仅保存在当前电脑的系统钥匙串与本地目录中，不经过第三方服务器。</span>
         </div>
       `;
-      footLeftHtml = `<button type="button" class="btn btn-ghost" data-wizard-close>稍后配置，先逛逛</button>`;
-      footRightHtml = `<button type="button" class="btn btn-primary" data-wizard-step="1">开始快速配置 →</button>`;
+      footLeftHtml = `<button type="button" class="btn btn-soft" data-wizard-step="1">连接我的 Canvas</button>`;
+      footRightHtml = `<button type="button" class="btn btn-primary" id="wizard-try-demo-btn">先看示例学期（免登录）</button>`;
     } else if (welcomeWizardStep === 1) {
       const matchedSchool = findSchoolByOrigin(normOrigin);
       const jumpLabel = matchedSchool ? `打开 ${matchedSchool.name} Token 申请页 ↗` : '打开学校 Token 申请页 ↗';
@@ -4412,10 +4498,15 @@
         <div class="wizard-howto">
           <div class="wizard-howto-title">30 秒完成连接</div>
           <ol>
-            <li>在下方搜索并点击你的学校（若未收录，可直接把平时浏览 Canvas 的任意课程链接粘到网址栏）。</li>
-            <li>点击「打开学校 Token 申请页」，登录后滚到页面底部「已批准的集成 / Approved Integrations」点「新建访问令牌」。</li>
-            <li>将生成的一串令牌粘贴到下方输入框，点击「保存并获取课程」。</li>
+            <li>在下方选择你的学校（未收录可直接粘贴任意 Canvas 课程页链接）。</li>
+            <li>点下方按钮打开 Canvas 设置页，找到 <strong>Account</strong> → <strong>Settings</strong> → <strong>Approved Integrations</strong>，然后点 <strong>New Access Token</strong>（生成一串只给本软件读取用的钥匙）。</li>
+            <li>将生成的一串字符粘贴到下方输入框，点击「保存并获取课程」。</li>
           </ol>
+          <ul class="wizard-safety-notes">
+            <li>密钥只存在你电脑的系统钥匙串 / 本地安全存储里，绝不上传第三方；</li>
+            <li>随时可以在 Canvas 页面一键撤销该密钥，立刻收回读取权限；</li>
+            <li>若学校禁用了个人 Token，可<button type="button" class="btn-link" id="wizard-try-demo-btn">先体验示例学期</button>，或等待后续手动导入方式。</li>
+          </ul>
         </div>
         ${welcomeWizardError ? `<div class="wizard-error-bar">${E(welcomeWizardError)}</div>` : ''}
         <form id="wizard-canvas-form" class="settings-stack">
@@ -4741,7 +4832,7 @@
       <div class="school-picker" data-school-picker="${E(prefix)}">
         <div class="school-picker-head">
           <label for="${E(prefix)}-school-search">快速选择学校</label>
-          <span class="school-picker-tip">支持搜中文名、缩写（如 CityU / HKUST / SJTU / NUS / UCLA）</span>
+          <span class="school-picker-tip">内置 36 所高校官方域名，搜中文名或缩写（如 HKUST / SJTU / NUS / UCLA），未收录可直接粘贴链接</span>
         </div>
         <input id="${E(prefix)}-school-search" class="field-input school-search-input" type="search" autocomplete="off" placeholder="搜索学校名称或缩写，找不到可直接粘贴下方网址…" value="${E(query)}">
         <div id="${E(prefix)}-school-grid" class="school-grid" role="listbox" aria-label="学校列表">
@@ -4835,9 +4926,14 @@
           <a id="canvas-token-jump-link" class="btn btn-sm ${jumpUrl ? 'btn-primary' : 'btn-soft is-disabled'}" href="${E(jumpUrl || '#')}" target="_blank" rel="noopener noreferrer">${E(jumpLabel)}</a>
         </div>
         <div class="field-group">
-          <label for="canvas-token-input">Access Token <span class="field-hint">在打开的页面底部「已批准的集成 / Approved Integrations」点「新建访问令牌」</span></label>
+          <label for="canvas-token-input">Access Token <span class="field-hint">在打开的页面找到 Approved Integrations，点 New Access Token（生成一串只给本软件读取用的钥匙）</span></label>
           <input id="canvas-token-input" class="field-input" name="token" type="password" autocomplete="off" placeholder="粘贴生成的 Access Token（留空沿用现存凭据）">
         </div>
+        <ul class="wizard-safety-notes">
+          <li>密钥只存在你电脑的系统钥匙串 / 本地安全存储里，绝不上传第三方；</li>
+          <li>随时可以在 Canvas 页面一键撤销；</li>
+          <li>若学校禁用了个人 Token，可先体验示例学期或等待后续手动导入方式。</li>
+        </ul>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary">保存并同步</button>
           <button type="button" class="btn btn-soft" id="reuse-canvas-btn">复用本机凭据</button>
@@ -5385,6 +5481,18 @@
     if (el.closest('[data-close-modal]')) { closeModal(); return; }
     const modalEl = $('#modal');
     if (modalEl?.open && el === modalEl) { closeModal(); return; }
+
+    // 示例学期进入 / 退出事件
+    if (el.closest('#wizard-try-demo-btn, #onboard-try-demo-btn')) {
+      e?.preventDefault?.();
+      await setDemoMode(true);
+      return;
+    }
+    if (el.closest('#exit-demo-connect-btn')) {
+      e?.preventDefault?.();
+      await setDemoMode(false, { openWizardOnExit: true });
+      return;
+    }
 
     // 欢迎与配置引导事件
     const openWizBtn = el.closest('[data-open-welcome-wizard]');

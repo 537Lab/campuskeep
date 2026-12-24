@@ -30,6 +30,13 @@ from news_timeline import build_timeline
 from exam_authority import build_exam_authority
 from submission_guard import build_submission_guards, check_submission_candidate
 from tonight_priority import build_tonight_priority
+from demo_semester import (
+    build_synthetic_demo_cheatsheet_source,
+    build_synthetic_demo_ledger,
+    build_synthetic_demo_view,
+    is_runtime_demo_mode,
+    set_runtime_demo_mode,
+)
 from assignment_workflow import project as project_assignment_workflow
 from study_briefs import Worker,enrich,automatic_target
 from power_state import lid_state
@@ -172,7 +179,7 @@ class Workbench:
                              unread_count=sum(not e['read'] for e in events)))
         return rows
     def _overview_fingerprint(self):
-        parts = [canvas_url()]
+        parts = [canvas_url(), is_runtime_demo_mode(self)]
         for rel in ('assistant_shared/STUDY_INDEX.json', 'history.sqlite3', 'history.sqlite3-wal',
                     'history.sqlite3-journal', 'history.sqlite3-shm',
                     'workbench.sqlite3', 'workbench.sqlite3-wal', 'LAST_COMPLETED_RUN.json', 'SOURCE_GENERATION.json',
@@ -189,6 +196,8 @@ class Workbench:
         return tuple(parts)
 
     def overview(self):
+        if is_runtime_demo_mode(self):
+            return build_synthetic_demo_view(token=self.token)
         fp = self._overview_fingerprint()
         cached_ov = getattr(self, '_overview_cache', None)
         wall = time.time()
@@ -315,6 +324,8 @@ class Workbench:
             with self.deck_file(key) as verified:return verified.path
         raise ValueError('invalid_file_kind')
     def action(self,body):
+        if is_runtime_demo_mode(self):
+            raise ValueError('demo_mode_read_only')
         name=body.get('action');key=body.get('key')
         with self.lock:
             if name in ('priority','step_check'):
@@ -650,7 +661,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():return self.reply(403,{'error':'invalid_host'})
         q=urllib.parse.urlsplit(self.path);args=urllib.parse.parse_qs(q.query);wb=self.server.wb
-        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/ping','/api/identity','/api/state','/api/live-status','/api/preferences','/api/settings','/api/calendar.ics','/api/material-ledger','/api/course-cheatsheet.md'):
+        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/ping','/api/identity','/api/state','/api/live-status','/api/preferences','/api/settings','/api/calendar.ics','/api/material-ledger','/api/course-cheatsheet.md','/api/course-cheatsheet.html'):
             return self.reply(403,{'error':'rc_offline_operation_disabled'})
         try:
             if q.path=='/api/calendar.ics':
@@ -676,16 +687,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 course=(args.get('course') or [None])[0]
                 if course is not None and not re.fullmatch(r'course_[1-9][0-9]{0,19}', course):
                     return self.reply(400,{'error':'invalid_course_scope'})
+                if is_runtime_demo_mode(wb):
+                    demo_ledger = build_synthetic_demo_ledger()
+                    if course is not None:
+                        scoped_courses = {course: demo_ledger['courses'].get(course, {'silently_replaced': [], 'local_hash_drift': [], 'missing_local_copy': []})}
+                        scoped_summary = {k: len(scoped_courses[course][k]) for k in ('silently_replaced', 'local_hash_drift', 'missing_local_copy')}
+                        return self.reply(200, {'status': 'ok', 'note': demo_ledger['note'], 'summary': scoped_summary, 'courses': scoped_courses})
+                    return self.reply(200, demo_ledger)
                 from material_ledger import build_material_ledger
                 return self.reply(200, build_material_ledger(wb.root, course_scope=course))
             if q.path=='/api/course-cheatsheet.md':
                 course=(args.get('course') or [''])[0]
                 if not re.fullmatch(r'course_[1-9][0-9]{0,19}', course):
                     return self.reply(400,{'error':'invalid_course_scope'})
-                from material_ledger import build_material_ledger
                 from cheatsheet_export import export_course_cheatsheet_markdown
-                overview=wb.overview()
-                ledger=build_material_ledger(wb.root, course_scope=course)
+                if is_runtime_demo_mode(wb):
+                    overview, ledger = build_synthetic_demo_cheatsheet_source()
+                else:
+                    from material_ledger import build_material_ledger
+                    overview=wb.overview()
+                    ledger=build_material_ledger(wb.root, course_scope=course)
                 markdown=export_course_cheatsheet_markdown(overview, ledger, course)
                 if markdown is None:
                     return self.reply(404,{'error':'course_not_found'})
@@ -698,6 +719,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header('Content-Length',str(len(payload)));self.send_header('Cache-Control','no-store')
                 self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer')
                 self.send_header('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+                self.end_headers();self.wfile.write(payload);return
+            if q.path=='/api/course-cheatsheet.html':
+                course=(args.get('course') or [''])[0]
+                if not re.fullmatch(r'course_[1-9][0-9]{0,19}', course):
+                    return self.reply(400,{'error':'invalid_course_scope'})
+                from cheatsheet_export import export_course_cheatsheet_html
+                if is_runtime_demo_mode(wb):
+                    overview, ledger = build_synthetic_demo_cheatsheet_source()
+                else:
+                    from material_ledger import build_material_ledger
+                    overview=wb.overview()
+                    ledger=build_material_ledger(wb.root, course_scope=course)
+                nonce=secrets.token_urlsafe(16)
+                page_html=export_course_cheatsheet_html(overview, ledger, course, nonce=nonce)
+                if page_html is None:
+                    return self.reply(404,{'error':'course_not_found'})
+                target=next((c for c in overview.get('courses',[]) if isinstance(c,dict) and c.get('scope')==course),{})
+                raw_code=str(target.get('course_code') or target.get('code') or target.get('course') or course)
+                safe_code=re.sub(r'[^A-Za-z0-9_-]+','-',raw_code).strip('-_')[:48] or course
+                payload=page_html.encode('utf-8')
+                self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8')
+                self.send_header('Content-Disposition',f'inline; filename="{safe_code}-cheatsheet.html"')
+                self.send_header('Content-Length',str(len(payload)));self.send_header('Cache-Control','no-store')
+                self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer')
+                self.send_header('Content-Security-Policy',f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; img-src data:; frame-ancestors 'none'; base-uri 'none'")
                 self.end_headers();self.wfile.write(payload);return
             if q.path.startswith('/docs/'):
                 page=documentation_page(q.path[len('/docs/'):],Path(__file__).parent)
@@ -818,7 +864,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             print(f'[CampusKeep GET_error] path={q.path} type={type(e).__name__}', file=sys.stderr, flush=True)
             return self.reply(500,{'error':'internal_service_error'})
     def do_POST(self):
-        if OFFLINE_RC and self.path not in ('/api/action','/api/preferences'):
+        if OFFLINE_RC and self.path not in ('/api/action','/api/preferences','/api/demo-mode'):
             return self.reply(403,{'error':'rc_offline_operation_disabled'})
         if not self.valid_host():return self.reply(403,{'error':'invalid_host'})
         origin=self.headers.get('Origin');expected='http://'+self.headers['Host']
@@ -841,6 +887,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     allowed={'integration_busy','integration_invalid','integration_unavailable','integration_consent_required','integration_conflict','integration_other_active_provider_requires_manual_review','integration_legacy_secret_requires_manual_migration','integration_managed_provider_conflict','credential_invalid','credential_configuration_unavailable','credential_save_failed'}
                     label=str(error) if isinstance(error,ValueError) and str(error) in allowed else 'integration_unavailable'
                     return self.reply(409 if label=='integration_conflict' else 400,{'error':label})
+            if self.path=='/api/demo-mode':
+                if length>4096:raise ValueError('demo_mode_invalid')
+                try:payload=json.loads(self.rfile.read(length))
+                except (ValueError,UnicodeError):raise ValueError('demo_mode_invalid') from None
+                if not isinstance(payload, dict) or type(payload.get('enabled')) is not bool:
+                    raise ValueError('demo_mode_invalid')
+                enabled=set_runtime_demo_mode(self.server.wb, payload['enabled'])
+                self.invalidate_state_cache()
+                return self.reply(200,{'ok':True,'demo_mode':enabled,'persistent':False})
             if self.path in ('/api/preferences','/api/reminders-policy'):
                 if length>4096:raise ValueError('preferences_invalid')
                 try:payload=json.loads(self.rfile.read(length))
