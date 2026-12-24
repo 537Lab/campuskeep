@@ -1259,6 +1259,19 @@ html[data-theme="dark"] .stat-tile.is-primary strong { color: #93C5FD; }
 .fact-box span { font-size: 11.5px; color: var(--ck-muted); }
 .fact-box strong { font-size: 13.5px; }
 
+.material-ledger-card { margin-bottom: 12px; gap: 8px; }
+.material-ledger-card summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.material-ledger-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.material-ledger-section { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; border-top: 1px solid var(--ck-line); }
+.material-ledger-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+
 .requirement-box {
   padding: 14px;
   border-radius: var(--ck-radius-sm);

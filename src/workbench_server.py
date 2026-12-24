@@ -633,7 +633,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host():return self.reply(403,{'error':'invalid_host'})
         q=urllib.parse.urlsplit(self.path);args=urllib.parse.parse_qs(q.query);wb=self.server.wb
-        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/ping','/api/identity','/api/state','/api/live-status','/api/preferences','/api/settings','/api/calendar.ics','/api/material-ledger'):
+        if OFFLINE_RC and q.path.startswith('/api/') and q.path not in ('/api/ping','/api/identity','/api/state','/api/live-status','/api/preferences','/api/settings','/api/calendar.ics','/api/material-ledger','/api/course-cheatsheet.md'):
             return self.reply(403,{'error':'rc_offline_operation_disabled'})
         try:
             if q.path=='/api/calendar.ics':
@@ -661,6 +661,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.reply(400,{'error':'invalid_course_scope'})
                 from material_ledger import build_material_ledger
                 return self.reply(200, build_material_ledger(wb.root, course_scope=course))
+            if q.path=='/api/course-cheatsheet.md':
+                course=(args.get('course') or [''])[0]
+                if not re.fullmatch(r'course_[1-9][0-9]{0,19}', course):
+                    return self.reply(400,{'error':'invalid_course_scope'})
+                from material_ledger import build_material_ledger
+                from cheatsheet_export import export_course_cheatsheet_markdown
+                overview=wb.overview()
+                ledger=build_material_ledger(wb.root, course_scope=course)
+                markdown=export_course_cheatsheet_markdown(overview, ledger, course)
+                if markdown is None:
+                    return self.reply(404,{'error':'course_not_found'})
+                target=next((c for c in overview.get('courses',[]) if isinstance(c,dict) and c.get('scope')==course),{})
+                raw_code=str(target.get('course_code') or target.get('code') or target.get('course') or course)
+                safe_code=re.sub(r'[^A-Za-z0-9_-]+','-',raw_code).strip('-_')[:48] or course
+                payload=markdown.encode('utf-8')
+                self.send_response(200);self.send_header('Content-Type','text/markdown; charset=utf-8')
+                self.send_header('Content-Disposition',f'attachment; filename="{safe_code}-cheatsheet.md"')
+                self.send_header('Content-Length',str(len(payload)));self.send_header('Cache-Control','no-store')
+                self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer')
+                self.send_header('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+                self.end_headers();self.wfile.write(payload);return
             if q.path.startswith('/docs/'):
                 page=documentation_page(q.path[len('/docs/'):],Path(__file__).parent)
                 return self.reply(404,{'error':'not_found'}) if page is None else self.reply(200,page,'text/html; charset=utf-8')

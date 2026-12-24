@@ -15,6 +15,8 @@
   const emptyFileView = {scope: '', folder: '', category: 'all', search: '', onlyAvailable: false};
   let library = {...emptyFileView};
   let courseFiles = {};
+  const materialLedgerCache = new Map(); // scope -> { status: 'loading'|'ready'|'error', data, error }
+  const materialLedgerExpanded = new Set(); // 按课程记录账本折叠展开态
   let fileListLimit = 200;
   let fileListContext = '';
   let openTreeScope = null;
@@ -2437,6 +2439,102 @@
     `;
   }
 
+  function renderMaterialLedgerItem(item) {
+    const name = item?.name || '未命名';
+    const id = item?.id ?? '?';
+    const ver = item?.version ? String(item.version).slice(0, 8) : '';
+    const hash8 = item?.hash8 ? String(item.hash8) : '';
+    const parts = [`${name}（ID ${id}`];
+    if (ver) parts.push(`版本 ${ver}`);
+    if (hash8) parts.push(`SHA-256 ${hash8}`);
+    return parts.join(' · ') + '）';
+  }
+
+  function renderMaterialLedgerCard(sc) {
+    const entry = materialLedgerCache.get(sc);
+    const loading = entry?.status === 'loading';
+    const expanded = materialLedgerExpanded.has(sc);
+    const replaceReasons = { same_name: '同名替换', same_id: '同 ID 新版' };
+    const missingReasons = { path_missing: '下载路径已不存在', not_downloaded: '尚未下载到本地' };
+
+    let badge = '<span class="meta">按需核对 · 未运行</span>';
+    let detailHtml = '<div class="meta">点击按钮只读核对本地历史与磁盘副本，不会自动联网或修改文件。</div>';
+    if (loading) {
+      badge = '<span class="meta">正在核对…</span>';
+      detailHtml = '<div class="meta">正在核对本地同步历史与磁盘副本…</div>';
+    } else if (entry?.status === 'error') {
+      badge = '<span class="meta">核对失败</span>';
+      detailHtml = `<div class="meta">核对失败：${E(entry.error || '请稍后重试')}</div>`;
+    } else if (entry?.status === 'ready') {
+      const data = entry.data || {};
+      const course = (data.courses || {})[sc] || {};
+      const replaced = Array.isArray(course.silently_replaced) ? course.silently_replaced : [];
+      const drifts = Array.isArray(course.local_hash_drift) ? course.local_hash_drift : [];
+      const missing = Array.isArray(course.missing_local_copy) ? course.missing_local_copy : [];
+      const total = replaced.length + drifts.length + missing.length;
+      badge = total === 0
+        ? '<span class="meta">未发现差异</span>'
+        : `<span class="meta">替换 ${replaced.length} · 差异 ${drifts.length} · 缺失 ${missing.length}</span>`;
+      const noteHtml = data.note ? `<div class="meta">${E(data.note)}</div>` : '';
+      if (total === 0) {
+        detailHtml = `${noteHtml}<div class="meta">本次本地核对未发现老师替换或本地缺失</div>`;
+      } else {
+        const sections = [];
+        if (replaced.length) {
+          sections.push(`<section class="material-ledger-section">
+            <strong>疑似静默替换（${replaced.length}）</strong>
+            <ul class="material-ledger-list">${replaced.map((c) => {
+              const reason = replaceReasons[c?.reason] || (c?.reason ? String(c.reason) : '版本变动');
+              return `<li>[${E(reason)}] 旧：${E(renderMaterialLedgerItem(c?.old))} → 新：${E(renderMaterialLedgerItem(c?.new))}</li>`;
+            }).join('')}</ul>
+          </section>`);
+        }
+        if (drifts.length) {
+          sections.push(`<section class="material-ledger-section">
+            <strong>本地批注/文件差异（${drifts.length}）</strong>
+            <ul class="material-ledger-list">${drifts.map((item) =>
+              `<li>${E(renderMaterialLedgerItem(item))} → 本地 SHA-256 ${E(item?.actual_hash8 || '未知')}</li>`
+            ).join('')}</ul>
+          </section>`);
+        }
+        if (missing.length) {
+          sections.push(`<section class="material-ledger-section">
+            <strong>缺失本地副本（${missing.length}）</strong>
+            <ul class="material-ledger-list">${missing.map((item) => {
+              const reason = missingReasons[item?.reason] || (item?.reason ? String(item.reason) : '本地缺失');
+              return `<li>${E(renderMaterialLedgerItem(item))} · ${E(reason)}</li>`;
+            }).join('')}</ul>
+          </section>`);
+        }
+        detailHtml = `${noteHtml}${sections.join('')}`;
+      }
+    }
+
+    return `<details class="fact-box material-ledger-card" data-material-ledger-panel="${E(sc)}"${expanded ? ' open' : ''}>
+      <summary><strong>课件变动与本地差异账本</strong>${badge}</summary>
+      <div class="material-ledger-actions">
+        <button type="button" class="btn btn-sm btn-soft" data-check-material-ledger="${E(sc)}"${loading ? ' disabled' : ''}>${loading ? '正在核对…' : '检查课件替换与本地差异'}</button>
+      </div>
+      ${detailHtml}
+    </details>`;
+  }
+
+  async function loadMaterialLedger(sc) {
+    if (!sc || materialLedgerCache.get(sc)?.status === 'loading') return;
+    materialLedgerExpanded.add(sc);
+    materialLedgerCache.set(sc, { status: 'loading', data: null, error: '' });
+    renderAll({ background: true });
+    try {
+      const { response, value } = await localJSON('/api/material-ledger?course=' + encodeURIComponent(sc));
+      if (!response.ok) throw Error(value?.error || 'material_ledger_failed');
+      materialLedgerCache.set(sc, { status: 'ready', data: value, error: '' });
+    } catch (err) {
+      materialLedgerCache.set(sc, { status: 'error', data: null, error: humanError(err) });
+    } finally {
+      renderAll({ background: true });
+    }
+  }
+
   function renderCoursePage(r) {
     const cid = r.q.get('id') || '';
     const c = courses().find((x) => scopeOf(x) === cid) || courses()[0];
@@ -2461,7 +2559,7 @@
       bodyHtml = renderCourseGradesHtml(c, cTasks, cGradedCount);
     } else if (subTab === 'files') {
       if (courseFiles.scope !== sc) courseFiles = {...emptyFileView, scope: sc};
-      bodyHtml = renderTwoPaneFilesHtml(courseFiles);
+      bodyHtml = renderMaterialLedgerCard(sc) + renderTwoPaneFilesHtml(courseFiles);
     } else if (subTab === 'news') {
       bodyHtml = cNews.length
         ? `<div class="stack-list">${cNews.map(renderNewsCardHtml).join('')}</div>`
@@ -2476,7 +2574,7 @@
     return {
       title: courseFullTitle(c),
       contextBadge: { text: courseCode(c) },
-      actionsHtml: `<button type="button" class="btn btn-primary" data-new-task="${E(sc)}">+ 待办</button>`,
+      actionsHtml: `<a class="btn btn-soft" href="/api/course-cheatsheet.md?course=${E(encodeURIComponent(sc))}" download>导出 A4 底稿</a><button type="button" class="btn btn-primary" data-new-task="${E(sc)}">+ 待办</button>`,
       html: `
         <div class="segmented">
           <a href="#course?id=${E(encodeURIComponent(sc))}&tab=due" class="${subTab === 'due' ? 'selected' : ''}">作业 <small>${cPending.length}/${cTasks.length}</small></a>
@@ -5374,6 +5472,9 @@
     const newTaskTrigger = el.closest('[data-new-task]');
     if (newTaskTrigger) { openNewTaskModal(newTaskTrigger.dataset.newTask || ''); return; }
 
+    const ledgerTrigger = el.closest('[data-check-material-ledger]');
+    if (ledgerTrigger) { loadMaterialLedger(ledgerTrigger.dataset.checkMaterialLedger || ''); return; }
+
     if (el.closest('#manage-courses,[data-open-course-manager]')) { openCourseManagerModal(); return; }
     if (el.closest('#open-canvas-setup')) { openCanvasSetupModal(); return; }
     if (el.closest('#sync-open,#trigger-manual-sync-modal,[data-open-sync-modal]')) { openSyncModal(); return; }
@@ -6326,6 +6427,17 @@
     const form = t.closest('#task-edit');
     if (form) markFormDirty(form);
   });
+
+  document.addEventListener('toggle', (e) => {
+    const panel = e.target;
+    if (panel?.matches?.('[data-material-ledger-panel]')) {
+      const sc = panel.dataset.materialLedgerPanel || '';
+      if (sc) {
+        if (panel.open) materialLedgerExpanded.add(sc);
+        else materialLedgerExpanded.delete(sc);
+      }
+    }
+  }, true);
 
   document.addEventListener('change', async (e) => {
     const t = e.target;
