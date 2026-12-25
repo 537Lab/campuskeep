@@ -10,7 +10,7 @@ function edit(input, value) {
 
 test('clearing a manual goal removes its date and native plan immediately', async () => {
   const state = structuredClone(fixture);
-  state.tasks = [{key: 'manual/demo', kind: 'manual', title: 'Reading', status: 'todo', due_epoch: 4070908800}];
+  state.tasks = [{key: 'manual/demo', kind: 'manual', title: 'Reading', status: 'todo', due_epoch: 4070908800, personal_revision: '0'.repeat(64)}];
   const plans = [];
   const h = new Host({state, fetch: async (url, options, host) => {
     if (options.method !== 'POST') return host.readOnlyFetch(url, options);

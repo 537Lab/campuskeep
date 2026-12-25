@@ -19,7 +19,7 @@ const fixture = {
   courses: [{scope, code: 'TEST1001', name: '合成导航课程'}],
   tasks: [{key, scope, kind: 'canvas', title: '合成导航作业', course: 'TEST1001',
     status: 'todo', note: '已保存笔记', source: 'https://canvas.invalid/synthetic',
-    source_due_at: '2099-12-01T15:59:00Z',
+    source_due_at: '2099-12-01T15:59:00Z', personal_revision: '0'.repeat(64),
     // 导航夹具明确提供合成的新鲜来源证据，不绕过产品的待交分类门禁。
     deadline_authoritative: true,
     canvas_status: {state: 'unsubmitted', label: '未提交', current: true,

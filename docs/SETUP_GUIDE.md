@@ -35,6 +35,11 @@
    xattr -dr com.apple.quarantine /Applications/CampusKeep.app
    ```
 
+### Windows 首次打开如遇 SmartScreen 蓝色提示怎么办？
+独立开源软件暂未购买商业代码签名证书，Windows Defender SmartScreen 首次拦截属于常见提示；确认安装包下载自 **537Lab/campuskeep 官方 Releases 页面**后，按以下步骤放行（只需一次）：
+1. 在 SmartScreen 弹窗中点击 **「更多信息」**；
+2. 点击底部出现的 **「仍要运行」** 即可正常启动（无需关闭 Windows 安全中心）。
+
 > **版本升级说明**：以后下载新版本直接覆盖替换 `CampusKeep.app`（或 Windows 程序目录）即可，你的 Canvas 凭据、已选课程、同步频率与云盘设置全部保存在独立用户数据目录和系统钥匙串中，**升级后 100% 自动继承，无需重新配置**。
 
 ---

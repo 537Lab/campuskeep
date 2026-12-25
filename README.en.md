@@ -1,8 +1,18 @@
 # CampusKeep
 
-[简体中文](README.md) | **English**
+[简体中文](README.md) | **English** | **[Live Website ↗](https://537lab.github.io/campuskeep/)** | **[Download Latest (macOS / Windows) ↗](https://github.com/537Lab/campuskeep/releases/latest)**
 
-A free, open-source, local-first academic workspace for university students using Canvas LMS — built natively for **macOS and Windows**. CampusKeep automatically organizes your Canvas assignments, announcements, and complete course files locally and to your cloud drive, so you can connect **ChatGPT, Gemini, WorkBuddy, or NotebookLM** to read an entire course with source citations.
+A free, open-source, local-first academic workspace for university students using Canvas LMS — built natively for **macOS and Windows**. Explore the full UI immediately with **zero-login Demo Mode**, then connect your own courses with strictly read-only sync and optional local + cloud organization for **ChatGPT, Gemini, WorkBuddy, or NotebookLM**.
+
+![537Lab CampusKeep Tonight Priority Dashboard (real capture from synthetic demo semester, no real student data)](site/assets/ck-home-tonight.png)
+
+*Screenshot captured at 2x from the built-in synthetic demo semester (no real student account data). Visit the live website: **[https://537lab.github.io/campuskeep/](https://537lab.github.io/campuskeep/)**.*
+
+> **✨ Latest Highlights (`v6.11.0`)**
+> - **Zero-Login Demo Mode (`先看示例学期（免登录）`)**: Explore the entire workspace on first launch using an isolated synthetic semester — no Canvas token required.
+> - **Tonight Priority Board**: Local tiered triage of urgent deadlines and resubmission obligations with clear demo/real status banners.
+> - **Exam Rule Conflict Check & Material Ledger Diff**: Aggregates exam policies with conflict alerts and source citations, plus on-demand detection of silent file replacements, local hash drift, and missing copies.
+> - **2-Column A4 Printable HTML Cheatsheet**: Exports a compact print-ready two-column HTML view (`Cmd+P` / `Ctrl+P` to save as PDF) alongside `.md` cheat sheet export.
 
 > **📖 3-Minute Visual Setup Guide (Canvas API Token, One-Click Cloud Sync, and ChatGPT / Gemini / WorkBuddy / NotebookLM Connectors)**
 > 👉 **[Read the Step-by-Step Illustrated Guide `docs/SETUP_GUIDE.en.md`](docs/SETUP_GUIDE.en.md)**
@@ -28,11 +38,11 @@ A free, open-source, local-first academic workspace for university students usin
    - Defaults to **On Launch + Every 2 Hours** (customizable to 30 / 60 / 120 / 240 min, On Launch, or Manual), plus offline semester archives and `.ics` calendar export.
    - **Non-intrusive In-App Updates**: Choose between *Auto-Check & Notify (Recommended)*, *Auto-Download & Prompt to Restart*, or *Manual Check Only*, verified with SHA-256 + code signature and automatic rollback.
    - **True Neutral Obsidian Dark Mode & Customizable Calm Course Colors** — zero harsh warning-red defaults, all settings preserved across upgrades.
-6. **Exam Rule Authority, Submission Guard & One-Click A4 Cheat Sheet**
-   - **Official Exam & Grading Rules**: Aggregates exam schedules, open/closed-book policies, calculator/A4 rules, and weights from course sources, surfacing conflicting versions explicitly.
+6. **Exam Rule Conflict Check, Submission Guard & 2-Column A4 Printable Cheatsheet**
+   - **Official Exam & Grading Rules**: Aggregates exam schedules, open/closed-book policies, calculator/A4 rules, and weights from course sources, automatically surfacing conflicting versions with source citations.
    - **Pre-Submission Guard**: Flags paired main vs. backup portals alongside allowed file extensions and naming rules to prevent wrong-portal uploads.
-   - **Material Change & Local Drift Ledger**: On-demand audit per course for suspected silent replacements, local hash drift, and missing local copies without slowing startup.
-   - **One-Click A4 Cheat Sheet Export (`.md`)**: Exports official exam rules, submission guards, recent announcements, and material drift into a structured Markdown cheat sheet draft.
+   - **Material Ledger Diff**: On-demand audit per course for suspected silent replacements, local hash drift, and missing local copies without slowing startup.
+   - **2-Column A4 Printable HTML Cheatsheet & `.md` Export**: Generates a compact two-column printable HTML view (`Cmd+P` / `Ctrl+P` to save as PDF under an isolated `default-src 'none'` + nonce CSP) alongside the structured Markdown cheat sheet draft.
 
 ---
 
@@ -41,13 +51,15 @@ A free, open-source, local-first academic workspace for university students usin
 ### Step 1: Download the Installer
 Download the prebuilt package for your OS from **[GitHub Releases](https://github.com/537Lab/campuskeep/releases/latest)** (self-contained runtime — no Python installation required):
 
-- **macOS (Apple Silicon M1/M2/M3/M4)**: Download `CampusKeep-macOS-arm64.zip`, unzip, and drag `CampusKeep.app` into `/Applications`. *(On first launch, if macOS shows an unverified developer prompt, right-click `CampusKeep.app` → **Open**, or go to **System Settings → Privacy & Security** and click **Open Anyway**.)*
-- **Windows (x64)**: Download `CampusKeep-Windows-x64.zip`, unzip, and run `CampusKeep.exe`.
+- **macOS (Apple Silicon M1/M2/M3/M4, macOS 13.0+)**: Download `CampusKeep-macOS-arm64.zip`, unzip, and drag `CampusKeep.app` into `/Applications`. *(On first launch, if macOS shows an unverified developer prompt, right-click `CampusKeep.app` → **Open**, or go to **System Settings → Privacy & Security** and click **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/CampusKeep.app`.)*
+- **Windows (64-bit x64)**: Download `CampusKeep-Windows-x64.zip`, unzip, and run `CampusKeep.exe`. *(On first launch, if Windows SmartScreen appears after verifying the official Releases source, click **More info → Run anyway**.)*
 
-### Step 2: Connect Your School Canvas (30 Seconds)
-Open CampusKeep → **Settings → Configure Credentials**:
+### Step 2: Connect Your School Canvas (or Try Zero-Login Demo Mode First)
+On first launch you can click **"先看示例学期（免登录）" (Explore Demo Semester)** to inspect the entire app without signing in. When ready to connect your real courses, open **Settings → Configure Credentials**:
 1. Paste your school Canvas URL (pasting any course page link works — CampusKeep extracts the base origin automatically);
 2. Click **"Open School Canvas Token Page ↗"**, sign in, scroll to **Approved Integrations → `+ New Access Token`**, set Purpose to `CampusKeep`, leave Expiration empty, and paste the generated token back into CampusKeep.
+
+> **Honest Note on University Restrictions**: Some universities disable student-created **`+ New Access Token`** access in Canvas. If your Canvas Settings page does not show an **Approved Integrations** or **`+ New Access Token`** button, direct token sync is currently unavailable for your institution — you can still explore the full UI anytime via zero-login Demo Mode (`先看示例学期（免登录）`), or ask your school IT whether personal read-only API tokens can be enabled. CampusKeep never asks for your campus password.
 
 ![Canvas Setup Modal](docs/assets/guide/01-canvas-setup.png)
 

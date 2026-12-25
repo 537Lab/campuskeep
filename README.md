@@ -1,12 +1,12 @@
 # 537Lab CampusKeep
 
-**简体中文** | [English](README.en.md)
+**简体中文** | [English](README.en.md) | **[官网预览 ↗](https://537lab.github.io/campuskeep/)** | **[下载最新版 (macOS / Windows) ↗](https://github.com/537Lab/campuskeep/releases/latest)**
 
 把 Canvas 散落的作业、课件变动和考试规则，收进本机这一页。一款专为高校 Canvas 学生打造的免费开源、本地优先跨平台学习工作台，原生支持 **macOS 与 Windows 双端**。打开即可**免登录一键体验合成示例学期**，连上自己课表后严格只读同步，也支持按需将全套讲义整理到本地与云盘。
 
 ![537Lab CampusKeep 今晚先做什么主工作台（合成演示学期真实运行界面，非真实学生账号数据）](site/assets/ck-home-tonight.png)
 
-*上图为合成演示学期真实运行界面（2x 实拍，非真实学生账号数据）。官网预览见 [`site/`](site/index.html)。*
+*上图为合成演示学期真实运行界面（2x 实拍，非真实学生账号数据）。访问项目官网：**[https://537lab.github.io/campuskeep/](https://537lab.github.io/campuskeep/)***。
 
 > **✨ 最新功能亮点**
 > - **免登录一键体验示例学期**：无需提前申请 Canvas Token，欢迎页一键进入完整合成示例学期先看懂再连课表。
@@ -51,13 +51,15 @@
 ### 第 1 步：下载安装包
 前往 **[Releases 最新版页面](https://github.com/537Lab/campuskeep/releases/latest)** 下载对应系统的现成安装包（已自带运行环境，无需额外安装 Python）：
 
-- **macOS（Apple Silicon M1/M2/M3/M4）**：下载 `CampusKeep-macOS-arm64.zip`，解压后拖入「应用程序」文件夹双击打开。（首次如遇未公证拦截，右键 `CampusKeep.app` → **打开**，或在「系统设置 → 隐私与安全性」底部点 **仍要打开**）
-- **Windows（x64）**：下载 `CampusKeep-Windows-x64.zip`，解压后双击运行 `CampusKeep.exe`。
+- **macOS（Apple Silicon M1/M2/M3/M4，支持 macOS 13.0+）**：下载 `CampusKeep-macOS-arm64.zip`，解压后拖入「应用程序」文件夹双击打开。首次如遇未公证拦截，右键 `CampusKeep.app` → **打开**，或在 **系统设置 → 隐私与安全性** 底部点 **仍要打开**（也可在终端运行 `xattr -dr com.apple.quarantine /Applications/CampusKeep.app`）。
+- **Windows（64 位 x64）**：下载 `CampusKeep-Windows-x64.zip`，解压后双击运行 `CampusKeep.exe`。首次如遇 Windows SmartScreen 提示，核实下载自官方 Releases 页面后点击 **「更多信息 → 仍要运行」** 即可。
 
-### 第 2 步：30 秒绑定学校 Canvas
-打开 CampusKeep → 左下角 **设置 → 配置凭据**：
+### 第 2 步：30 秒绑定学校 Canvas（也可先免登录逛示例学期）
+打开 CampusKeep → 欢迎页可直接点 **「先看示例学期（免登录）」** 完整体验；决定连上自己课表时，进入左下角 **设置 → 配置凭据**：
 1. 粘贴学校 Canvas 网址（直接粘贴任意一页课程链接也可自动识别主域名）；
 2. 点击 **「一键打开学校 Canvas Token 申请页 ↗」**，在学校页面登录后滑到底部 **Approved Integrations → `+ New Access Token`**，用途填 `CampusKeep`、过期时间留空，复制生成的密钥粘回软件保存即可自动拉取课程。
+
+> **诚实说明**：少数高校管理员会限制学生自行创建 **`+ New Access Token`**。如果学校页面底部没有新建按钮，则当前无法使用 Token 直连模式；你依然可以随时通过零登录示例学期 **「先看示例学期（免登录）」** 完整浏览并体验全部功能，或向学校 IT 咨询是否支持开通个人只读 API 令牌。CampusKeep 绝不会索取你的学校账号密码。
 
 ![CampusKeep 一键跳转申请 Canvas Token](docs/assets/guide/01-canvas-setup.png)
 
@@ -111,4 +113,4 @@ python build_windows.py
 
 ## 许可证
 
-本项目采用 [`MITNC-1.0`（MIT + NO CLAUDE License）](LICENSE) 许可证。
+本项目采用 [`MITNC-1.0`（MIT + NO CLAUDE License，个人学习与非排除方免费开源）](LICENSE) 许可证。

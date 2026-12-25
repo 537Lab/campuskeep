@@ -35,6 +35,11 @@ Because CampusKeep is a free independent open-source app without a paid Apple no
    xattr -dr com.apple.quarantine /Applications/CampusKeep.app
    ```
 
+### First-Launch Windows SmartScreen Prompt
+Because CampusKeep is an independent open-source app without a commercial code-signing certificate, Windows Defender SmartScreen may display a prompt on first launch (one-time only). After confirming you downloaded the archive from **537Lab/campuskeep official Releases**:
+1. Click **More info** in the SmartScreen dialog;
+2. Click **Run anyway** to launch CampusKeep (no need to disable Windows Security).
+
 > **Upgrading Later**: Simply replace `CampusKeep.app` (or the Windows folder) with the newer release. Your Canvas token, selected courses, sync schedule, and cloud configuration are stored separately and **inherited 100% automatically**.
 
 ---

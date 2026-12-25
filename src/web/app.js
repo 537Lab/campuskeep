@@ -201,6 +201,7 @@
     cloud_remote_missing: '请填写 rclone 远端目标（例如 remote:CampusKeep）',
     rclone_not_installed: '本机未找到 rclone 可执行文件，请在设置中指定路径',
     task_revision_conflict: '同一字段已有新版本，未覆盖。草稿已保留，请复制后重新打开任务核对',
+    invalid_task_revision: '任务版本信息异常，未覆盖本地修改，请刷新页面后重试',
     timetable_title_required: '请填写课程名称',
     timetable_invalid_weekday: '请选择有效的星期（周一至周日）',
     timetable_invalid_time: '请输入有效时间（如 09:00）',
