@@ -29,7 +29,7 @@
 
 ### macOS 首次打开如提示「无法验证开发者 / 已损坏」怎么办？
 开源独立软件未使用付费 Apple 商业公证证书，macOS 首次拦截属于正常现象，任选以下一种方式放行（只需操作一次）：
-1. **图形化放行（推荐）**：在「应用程序」里对 `CampusKeep.app` **右键 → 打开 → 仍要打开**；若系统设置拦截，打开 **系统设置 → 隐私与安全性**，滑到底部点击 **「仍要打开」** 即可。
+1. **图形化放行（推荐）**：双击尝试打开一次后，打开 **系统设置 → 隐私与安全性**，滑到底部点击 **「仍要打开」** 即可（macOS 14 及更早版本也可右键 `CampusKeep.app` → 打开）。
 2. **终端一行放行**：
    ```sh
    xattr -dr com.apple.quarantine /Applications/CampusKeep.app
@@ -51,7 +51,7 @@
 ### 1.1 在 CampusKeep 中输入学校 Canvas 网址并一键跳转
 打开 CampusKeep → 点击左下角 **「设置」→「配置凭据」**（首次打开也会直接引导）：
 1. 在第 1 栏输入学校 Canvas 网址（**直接粘贴浏览器里任意一页 Canvas 课程链接也可以，软件会自动提取学校主域名**，例如 `https://canvas.university.edu`）；
-2. 点击 **「一键打开学校 Canvas Token 申请页 ↗」**，系统浏览器会自动直达你学校的 `https://<你的学校Canvas域名>/profile/settings` 页面。
+2. 点击 **「打开学校 Token 申请页 ↗」**，系统浏览器会自动直达你学校的 `https://<你的学校Canvas域名>/profile/settings` 页面。
 
 ![CampusKeep 配置 Canvas 连接弹窗图例](assets/guide/01-canvas-setup.png)
 
@@ -63,7 +63,7 @@
    - **Purpose（用途）**：填写 `CampusKeep`
    - **Expiration Date（过期日期）**：**建议留空**（表示长期有效，避免期中/期末突然失效）
    - 点击 **`Generate Token`**；
-4. **立刻复制**生成的这一长串 Token（Canvas 只会完整显示这一次），切回 CampusKeep 粘贴到第 3 栏，点击 **「保存并拉取课程」**。
+4. **立刻复制**生成的这一长串 Token（Canvas 只会完整显示这一次），切回 CampusKeep 粘贴到第 3 栏，点击 **「保存并获取课程 →」**（或在设置弹窗里点 **「保存并同步」**）。
 
 ![Canvas 官方申请 Access Token 逐步图例](assets/guide/02-canvas-token-steps.png)
 
@@ -188,7 +188,7 @@
 ## 常见问题 FAQ
 
 **Q1：为什么我在学校 Canvas 的 `Settings` 页面底部看不到 `+ New Access Token` 按钮？**
-- 少数高校管理员默认关闭了学生自助生成 Personal Access Token 的开关。可联系学校 IT / Canvas 支持部门申请开通个人读取权限；未开通前，你也可以使用 CampusKeep 的本地资料整理与离线学期档案功能。
+- 少数高校管理员默认关闭了学生自助生成 Personal Access Token 的开关。可联系学校 IT / Canvas 支持部门申请开通个人只读 API 权限；未开通前，你可以直接点击欢迎页的 **「先看示例学期（免登录）」** 完整体验全部界面、考规冲突核对与双栏 A4 打印功能。
 
 **Q2：软件更新新版本后，我需要重新申请 Token 或重新配置云盘吗？**
 - **完全不需要**。所有配置、Canvas 凭据、同步策略、已下载课件和个人待办都保存在独立用户数据目录和系统钥匙串里，下载新版覆盖安装后自动无缝继承。

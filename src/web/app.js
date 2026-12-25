@@ -4789,9 +4789,17 @@
     { name: '约翰斯·霍普金斯大学', short: 'JHU', region: '美国', origin: 'https://canvas.jhu.edu', aliases: 'jhu hopkins 霍普金斯' },
   ];
 
-  function findSchoolByOrigin(origin) {
+  const selectedSchoolNames = { wizard: '', canvas: '' };
+
+  function findSchoolByOrigin(origin, preferredName = '') {
     const norm = normalizeCanvasOrigin(origin);
     if (!norm) return null;
+    if (preferredName) {
+      const exact = CANVAS_SCHOOL_PRESETS.find(
+        (s) => s.origin.toLowerCase() === norm.toLowerCase() && s.name === preferredName
+      );
+      if (exact) return exact;
+    }
     return CANVAS_SCHOOL_PRESETS.find((s) => s.origin.toLowerCase() === norm.toLowerCase()) || null;
   }
 
@@ -4804,8 +4812,9 @@
     });
   }
 
-  function renderSchoolChipsHtml(prefix, currentOrigin, query) {
+  function renderSchoolChipsHtml(prefix, currentOrigin, query, preferredName = '') {
     const normCurrent = normalizeCanvasOrigin(currentOrigin);
+    const activeName = preferredName || selectedSchoolNames[prefix] || '';
     const matches = filterSchoolPresets(query);
     if (!matches.length) {
       const parsedFromSearch = normalizeCanvasOrigin(query);
@@ -4819,8 +4828,12 @@
       }
       return `<div class="school-empty">暂未收录该校？直接把你平时打开 Canvas 的任意课程链接粘贴到下方「学校 Canvas 网址」框即可，系统会自动提取域名。</div>`;
     }
+    const exactHit = activeName && matches.some(
+      (s) => normCurrent && normCurrent.toLowerCase() === s.origin.toLowerCase() && s.name === activeName
+    );
     return matches.map((s) => {
-      const selected = normCurrent && normCurrent.toLowerCase() === s.origin.toLowerCase();
+      const originMatch = normCurrent && normCurrent.toLowerCase() === s.origin.toLowerCase();
+      const selected = originMatch && (!exactHit || s.name === activeName);
       return `<button type="button" class="school-chip${selected ? ' is-selected' : ''}" data-school-pick="${E(prefix)}" data-school-origin="${E(s.origin)}" data-school-name="${E(s.name)}" title="${E(s.origin)}">
         <span class="school-chip-top"><strong>${E(s.name)}</strong><span class="school-chip-tag">${E(s.short)}</span></span>
         <span class="school-chip-host">${E(s.origin.replace(/^https:\/\//, ''))}</span>
@@ -4837,17 +4850,17 @@
         </div>
         <input id="${E(prefix)}-school-search" class="field-input school-search-input" type="search" autocomplete="off" placeholder="搜索学校名称或缩写，找不到可直接粘贴下方网址…" value="${E(query)}">
         <div id="${E(prefix)}-school-grid" class="school-grid" role="listbox" aria-label="学校列表">
-          ${renderSchoolChipsHtml(prefix, currentOrigin, query)}
+          ${renderSchoolChipsHtml(prefix, currentOrigin, query, selectedSchoolNames[prefix])}
         </div>
       </div>
     `;
   }
 
-  function syncTokenJumpButton(prefix, rawOrigin) {
+  function syncTokenJumpButton(prefix, rawOrigin, preferredName = '') {
     const link = $(`#${prefix}-token-jump-link`);
     if (!link) return;
     const norm = normalizeCanvasOrigin(rawOrigin);
-    const school = findSchoolByOrigin(norm);
+    const school = findSchoolByOrigin(norm, preferredName || selectedSchoolNames[prefix] || '');
     link.href = norm ? `${norm}/profile/settings` : '#';
     link.classList.toggle('is-disabled', !norm);
     link.classList.toggle('btn-primary', Boolean(norm));
@@ -5536,11 +5549,14 @@
         originInp.value = pickedOrigin;
         if (prefix === 'wizard') welcomeWizardOriginDraft = pickedOrigin;
       }
-      syncTokenJumpButton(prefix, pickedOrigin);
+      selectedSchoolNames[prefix] = pickedName;
+      syncTokenJumpButton(prefix, pickedOrigin, pickedName);
       const grid = $(`#${prefix}-school-grid`);
       if (grid) {
         grid.querySelectorAll('[data-school-pick]').forEach((btn) => {
-          btn.classList.toggle('is-selected', (btn.dataset.schoolOrigin || '').toLowerCase() === pickedOrigin.toLowerCase());
+          const sameOrigin = (btn.dataset.schoolOrigin || '').toLowerCase() === pickedOrigin.toLowerCase();
+          const sameName = !pickedName || (btn.dataset.schoolName || '') === pickedName;
+          btn.classList.toggle('is-selected', sameOrigin && sameName);
         });
       }
       if (pickedName) toast(`已选择 ${pickedName}，可点击下方按钮直达 Token 申请页`);
@@ -7278,6 +7294,7 @@
       return;
     }
     if (inp && inp.id === 'canvas-origin-input') {
+      selectedSchoolNames.canvas = '';
       syncTokenJumpButton('canvas', inp.value);
       const grid = $('#canvas-school-grid');
       if (grid) {
@@ -7288,6 +7305,7 @@
       }
     }
     if (inp && inp.id === 'wizard-origin-input') {
+      selectedSchoolNames.wizard = '';
       welcomeWizardOriginDraft = inp.value;
       syncTokenJumpButton('wizard', inp.value);
       const grid = $('#wizard-school-grid');
