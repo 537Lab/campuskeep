@@ -560,8 +560,40 @@ $restoreStage = Join-Path $newStage 'restore'
 $failedStage = Join-Path $newStage 'failed'
 $newInternal = Join-Path $newStage '_internal'
 $newExe = Join-Path $newStage $exeName
+
+function Write-RollbackIncomplete($reason, $detail) {{
+  Write-Log "rollback_incomplete: $detail; backup=$backup; recovery materials retained; launch suppressed"
+  try {{
+    $diagnostic = @(
+      'rollback_incomplete: Do not launch CampusKeep. / 回滚未完成，请勿启动 CampusKeep。',
+      "Backup path / 完整备份路径（如有）: $backup",
+      'Keep the backup and restore/failed stages for manual or next recovery. / 请保留备份及恢复暂存区，供人工或下次恢复。',
+      "Reason / 原因: $reason; $detail"
+    ) -join [Environment]::NewLine
+    $candidate = Join-Path $target 'rollback-recovery-needed.txt'
+    while ($true) {{
+      try {{
+        $stream = [System.IO.File]::Open($candidate, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        break
+      }} catch [System.IO.IOException] {{
+        if (-not (Test-Path -LiteralPath $candidate)) {{ throw }}
+        $candidate = Join-Path $target ("rollback-recovery-needed.$PID." + [Guid]::NewGuid().ToString('N') + '.txt')
+      }}
+    }}
+    try {{
+      $bytes = [System.Text.Encoding]::UTF8.GetBytes($diagnostic + [Environment]::NewLine)
+      $stream.Write($bytes, 0, $bytes.Length)
+    }} finally {{
+      $stream.Dispose()
+    }}
+  }} catch {{
+    Write-Log ("rollback_incomplete: recovery marker write failed; backup=" + $backup + "; " + $_.Exception.Message)
+  }}
+}}
+
 if (Test-Path -LiteralPath $backup) {{
   Write-Log "previous backup exists at $backup; manual recovery required"
+  Write-RollbackIncomplete 'previous backup exists' 'previous backup exists; manual recovery required'
   exit 2
 }}
 try {{
@@ -590,51 +622,38 @@ try {{
 }}
 
 function Invoke-Rollback($reason) {{
-  function Write-RollbackIncomplete($detail) {{
-    Write-Log "rollback_incomplete: $detail; backup=$backup; recovery materials retained; launch suppressed"
-    try {{
-      $diagnostic = @(
-        'rollback_incomplete: Do not launch CampusKeep. / 回滚未完成，请勿启动 CampusKeep。',
-        "Backup path / 完整备份路径（如有）: $backup",
-        'Keep the backup and restore/failed stages for manual or next recovery. / 请保留备份及恢复暂存区，供人工或下次恢复。',
-        "Reason / 原因: $reason; $detail"
-      ) -join [Environment]::NewLine
-      $candidate = Join-Path $target 'rollback-recovery-needed.txt'
-      while ($true) {{
-        try {{
-          $stream = [System.IO.File]::Open($candidate, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-          break
-        }} catch [System.IO.IOException] {{
-          if (-not (Test-Path -LiteralPath $candidate)) {{ throw }}
-          $candidate = Join-Path $target ("rollback-recovery-needed.$PID." + [Guid]::NewGuid().ToString('N') + '.txt')
-        }}
-      }}
-      try {{
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($diagnostic + [Environment]::NewLine)
-        $stream.Write($bytes, 0, $bytes.Length)
-      }} finally {{
-        $stream.Dispose()
-      }}
-    }} catch {{
-      Write-Log ("rollback_incomplete: recovery marker write failed; backup=" + $backup + "; " + $_.Exception.Message)
-    }}
-  }}
   Write-Log ("$reason; rolling back from $backup")
   if (-not (Test-Path -LiteralPath $backup)) {{
     Write-Log "transaction backup unavailable at $backup; preserving recovery materials"
-    Write-RollbackIncomplete 'transaction backup unavailable'
+    Write-RollbackIncomplete $reason 'transaction backup unavailable'
     return $false
   }}
   if ($movedUnits.Count -eq 0) {{
     Write-Log "no completed unit backup; preserving possible partial move for manual recovery"
-    Write-RollbackIncomplete 'no completed unit backup'
+    Write-RollbackIncomplete $reason 'no completed unit backup'
     return $false
   }}
   try {{
-    # 先检查全部已接管单元，避免发现后续备份丢失前就破坏当前目标。
+    # 先检查全部已接管单元的备份与预暂存副本逐字节完整，避免发现损坏或缺失前就破坏当前目标。
     foreach ($unit in $movedUnits) {{
-      if (-not (Test-Path -LiteralPath (Join-Path $backup $unit))) {{
+      $backupUnit = Join-Path $backup $unit
+      if (-not (Test-Path -LiteralPath $backupUnit)) {{
         throw "rollback backup missing for $unit"
+      }}
+    }}
+    foreach ($unit in $movedUnits) {{
+      $backupUnit = Join-Path $backup $unit
+      $stagedUnit = Join-Path $restoreStage $unit
+      try {{
+        if (-not (Test-Path -LiteralPath $stagedUnit)) {{
+          throw "rollback restore stage missing for $unit"
+        }}
+        Assert-RestoreCopy $backupUnit $stagedUnit
+      }} catch {{
+        Write-Log ("rollback error verifying unit " + $unit + ": " + $_.Exception.Message)
+        Write-Log "rollback staging failed; targets untouched; backup and stages retained"
+        Write-RollbackIncomplete $reason 'rollback staging failed; targets untouched'
+        return $false
       }}
     }}
     # 已存在的文件用内核单步替换；目录用同卷重命名，失败仍继续其余单元。
@@ -676,13 +695,13 @@ function Invoke-Rollback($reason) {{
     }}
     if (-not $restored) {{
       Write-Log "rollback incomplete; backup and stages retained; launch suppressed"
-      Write-RollbackIncomplete 'managed unit replacement or compensation failed'
+      Write-RollbackIncomplete $reason 'managed unit replacement or compensation failed'
       return $false
     }}
 
     # 所有单元换入成功后才清理临时区，保留独立备份。
     try {{ Remove-Item -LiteralPath $newStage -Recurse -Force -ErrorAction Stop }} catch {{
-      Write-RollbackIncomplete 'stage cleanup failed'
+      Write-RollbackIncomplete $reason 'stage cleanup failed'
       return $false
     }}
     Write-Log "rollback restored managed units; backup retained"
@@ -692,7 +711,7 @@ function Invoke-Rollback($reason) {{
     return $true
   }} catch {{
     Write-Log ("rollback error: " + $_.Exception.Message)
-    Write-RollbackIncomplete $_.Exception.Message
+    Write-RollbackIncomplete $reason $_.Exception.Message
     return $false
   }}
 }}

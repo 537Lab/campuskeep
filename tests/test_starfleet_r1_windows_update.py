@@ -23,6 +23,8 @@ $ErrorActionPreference = 'Stop'
 $global:Fixture = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.json') -Raw | ConvertFrom-Json
 $global:FixtureEvents = Join-Path $PSScriptRoot 'events.jsonl'
 $global:FixtureRobocopy = Join-Path $env:SystemRoot 'System32\robocopy.exe'
+$global:FixtureNewPrefix = $global:Fixture.target + '.new.'
+$global:FixtureExeLock = $null
 
 function Assert-FixturePath([string]$Path) {
   $full = [IO.Path]::GetFullPath($Path)
@@ -35,20 +37,32 @@ function Write-FixtureEvent($Kind, $Source, $Destination) {
   $line = @{kind=$Kind; source=$Source; destination=$Destination} | ConvertTo-Json -Compress
   [IO.File]::AppendAllText($global:FixtureEvents, $line + [Environment]::NewLine)
 }
+function Find-StageRoot {
+  $dir = @(Get-ChildItem -LiteralPath $global:Fixture.root -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName.StartsWith($global:FixtureNewPrefix, [StringComparison]::OrdinalIgnoreCase) }) |
+    Select-Object -First 1
+  if ($dir) { return $dir.FullName }
+  return $null
+}
 function Move-Item {
   [CmdletBinding()]
   param([string]$LiteralPath, [string]$Destination, [switch]$Force)
   Assert-FixturePath $LiteralPath
   Assert-FixturePath $Destination
   Write-FixtureEvent 'move' $LiteralPath $Destination
-  $restorePrefix = $global:Fixture.backup + '.restore.'
-  $failedPrefix = $global:Fixture.backup + '.failed.'
+  $srcParentLeaf = Split-Path -Leaf (Split-Path -Parent $LiteralPath)
+  $srcLeaf = Split-Path -Leaf $LiteralPath
+  $dstParentLeaf = Split-Path -Leaf (Split-Path -Parent $Destination)
   if (($global:Fixture.case -eq 'restore_swap_internal' -and
-       $LiteralPath.StartsWith($restorePrefix) -and (Split-Path -Leaf $LiteralPath) -eq '_internal') -or
+       $LiteralPath.StartsWith($global:FixtureNewPrefix, [StringComparison]::OrdinalIgnoreCase) -and
+       $srcParentLeaf -eq 'restore' -and $srcLeaf -eq '_internal') -or
       ($global:Fixture.case -eq 'restore_swap_and_compensation_failure' -and
-       $LiteralPath.StartsWith($restorePrefix) -and (Split-Path -Leaf $LiteralPath) -eq '_internal') -or
+       $LiteralPath.StartsWith($global:FixtureNewPrefix, [StringComparison]::OrdinalIgnoreCase) -and
+       $srcParentLeaf -eq 'restore' -and $srcLeaf -eq '_internal') -or
       ($global:Fixture.case -eq 'restore_displace_internal' -and
-       $LiteralPath -eq $global:Fixture.targetInternal -and $Destination.StartsWith($failedPrefix))) {
+       $LiteralPath -eq $global:Fixture.targetInternal -and
+       $Destination.StartsWith($global:FixtureNewPrefix, [StringComparison]::OrdinalIgnoreCase) -and
+       $dstParentLeaf -eq 'failed')) {
     Write-FixtureEvent 'injected' $global:Fixture.case ''
     throw 'injected rollback atomic move failure'
   }
@@ -70,44 +84,28 @@ function Copy-Item {
   Assert-FixturePath $LiteralPath
   Assert-FixturePath $Destination
   Write-FixtureEvent 'copy' $LiteralPath $Destination
-  if ($global:Fixture.case -eq 'restore_failure' -and $LiteralPath -eq $global:Fixture.backupExe) {
+  if ($global:Fixture.case -eq 'copy_exe' -and $LiteralPath -eq $global:Fixture.stagedExe) {
     [IO.File]::WriteAllBytes($Destination, [byte[]]@(78))
-    Write-FixtureEvent 'injected' 'restore_failure' ''
-    throw 'injected disk full after partial exe copy to rollback stage'
+    Write-FixtureEvent 'injected' 'copy_exe' ''
+    throw 'injected disk full while staging new exe'
   }
-  if ($global:Fixture.case -eq 'restore_stage_internal_failure' -and $LiteralPath -eq $global:Fixture.backupInternal) {
+  if ($global:Fixture.case -eq 'stage_restore_internal_failure' -and $LiteralPath -eq $global:Fixture.targetInternal) {
     Microsoft.PowerShell.Management\New-Item -ItemType Directory -Path $Destination | Out-Null
     Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $LiteralPath 'runtime.dll') -Destination (Join-Path $Destination 'runtime.dll')
-    Write-FixtureEvent 'injected' 'restore_stage_internal_failure' ''
-    throw 'injected disk full after partial directory copy to rollback stage'
+    Write-FixtureEvent 'injected' 'stage_restore_internal_failure' ''
+    throw 'injected disk full while pre-staging old _internal'
+  }
+  if ($global:Fixture.case -eq 'stage_restore_exe_failure' -and $LiteralPath -eq $global:Fixture.targetExe) {
+    [IO.File]::WriteAllBytes($Destination, [byte[]]@(78))
+    Write-FixtureEvent 'injected' 'stage_restore_exe_failure' ''
+    throw 'injected disk full while pre-staging old exe'
   }
   Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters
-  if ($global:Fixture.case -eq 'restore_stage_corrupt' -and $LiteralPath -eq $global:Fixture.backupExe) {
-    # 保持长度但破坏内容，确认回滚校验确实比较字节而非只检查文件存在或长度。
+  if ($global:Fixture.case -eq 'stage_restore_corrupt' -and $LiteralPath -eq $global:Fixture.targetExe) {
     $bytes = [IO.File]::ReadAllBytes($Destination)
     $bytes[0] = $bytes[0] -bxor 1
     [IO.File]::WriteAllBytes($Destination, $bytes)
-    Write-FixtureEvent 'injected' 'restore_stage_corrupt' ''
-  }
-  if ($global:Fixture.case -eq 'restore_swap_exe' -and $LiteralPath -eq $global:Fixture.backupExe) {
-    # 真正锁住目标，令未改写的 .NET File.Replace 触发 Windows 共享冲突。
-    $global:FixtureExeLock = [IO.File]::Open($global:Fixture.targetExe,
-      [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
-    Write-FixtureEvent 'locked' $global:Fixture.targetExe ''
-  }
-  if ($LiteralPath -eq $global:Fixture.stagedExe -and $global:Fixture.case -in @(
-      'copy_exe', 'missing_unit', 'missing_backup', 'restore_failure', 'restore_stage_internal_failure',
-      'restore_stage_corrupt', 'restore_swap_internal', 'restore_swap_exe', 'restore_displace_internal',
-      'atomic_replace_exe', 'restore_swap_and_compensation_failure')) {
-    if ($global:Fixture.case -eq 'missing_unit') {
-      Microsoft.PowerShell.Management\Move-Item -LiteralPath $global:Fixture.backupExe -Destination $global:Fixture.rescue
-    } elseif ($global:Fixture.case -eq 'missing_backup') {
-      Microsoft.PowerShell.Management\Move-Item -LiteralPath $global:Fixture.backup -Destination $global:Fixture.rescue
-    } else {
-      [IO.File]::WriteAllBytes($Destination, [byte[]]@(78))
-    }
-    Write-FixtureEvent 'injected' $global:Fixture.case ''
-    throw 'injected failure after new exe copy mutated destination'
+    Write-FixtureEvent 'injected' 'stage_restore_corrupt' ''
   }
 }
 function Remove-Item {
@@ -115,12 +113,14 @@ function Remove-Item {
   param([string]$LiteralPath, [switch]$Force, [switch]$Recurse)
   Assert-FixturePath $LiteralPath
   if ($global:Fixture.case -eq 'atomic_replace_exe' -and
-      $LiteralPath.StartsWith($global:Fixture.backup + '.failed.')) {
-    # 清理前读取真实磁盘：旧版已换入，损坏新版由 Replace 留在 failedUnit。
-    $failedExe = Join-Path $LiteralPath 'CampusKeep.exe'
-    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($global:Fixture.targetExe)) -ne
+      $LiteralPath.StartsWith($global:FixtureNewPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    # 清理前读取真实磁盘：旧版已换入，被换出的新版由 File.Replace 留在 failed\CampusKeep.exe。
+    $failedExe = Join-Path (Join-Path $LiteralPath 'failed') 'CampusKeep.exe'
+    if (-not (Test-Path -LiteralPath $failedExe) -or
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($global:Fixture.targetExe)) -ne
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($global:Fixture.backupExe)) -or
-        [IO.File]::ReadAllText($failedExe) -ne 'N') {
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($failedExe)) -ne
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($global:Fixture.stagedExe))) {
       throw 'atomic replacement did not preserve old target and displaced new file'
     }
     Write-FixtureEvent 'replace_result' $failedExe $global:Fixture.targetExe
@@ -148,11 +148,42 @@ function Start-Process {
   param([string]$FilePath, [string]$WorkingDirectory, [switch]$PassThru)
   Assert-FixturePath $FilePath
   Assert-FixturePath $WorkingDirectory
-  Write-FixtureEvent 'launch' $FilePath $WorkingDirectory
+  $kind = if ($PassThru) { 'launch_new' } else { 'launch_old' }
+  Write-FixtureEvent $kind $FilePath $WorkingDirectory
   if ($PassThru) {
     # 仅提供启动边界的控制组，不把模拟存活描述为真实应用验收。
-    if ($global:Fixture.case -eq 'launch_failed') {
-      Write-FixtureEvent 'injected' 'launch_failed' ''
+    $c = $global:Fixture.case
+    if ($c -in @(
+        'launch_failed', 'missing_unit', 'missing_backup', 'restore_stage_missing',
+        'restore_stage_corrupt', 'restore_swap_internal', 'restore_swap_exe',
+        'restore_displace_internal', 'atomic_replace_exe', 'restore_swap_and_compensation_failure')) {
+      $stageRoot = Find-StageRoot
+      if ($c -eq 'missing_unit') {
+        Microsoft.PowerShell.Management\Move-Item -LiteralPath $global:Fixture.backupExe -Destination $global:Fixture.rescue
+        Write-FixtureEvent 'injected' $c ''
+      } elseif ($c -eq 'missing_backup') {
+        Microsoft.PowerShell.Management\Move-Item -LiteralPath $global:Fixture.backup -Destination $global:Fixture.rescue
+        Write-FixtureEvent 'injected' $c ''
+      } elseif ($c -eq 'restore_stage_missing') {
+        $restoreExe = Join-Path (Join-Path $stageRoot 'restore') 'CampusKeep.exe'
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $restoreExe -Force
+        Write-FixtureEvent 'injected' $c ''
+      } elseif ($c -eq 'restore_stage_corrupt') {
+        # 保持长度但破坏预暂存旧版内容，确认回滚前预检逐字节比对而非仅看存在或长度。
+        $restoreExe = Join-Path (Join-Path $stageRoot 'restore') 'CampusKeep.exe'
+        $bytes = [IO.File]::ReadAllBytes($restoreExe)
+        $bytes[0] = $bytes[0] -bxor 1
+        [IO.File]::WriteAllBytes($restoreExe, $bytes)
+        Write-FixtureEvent 'injected' $c ''
+      } elseif ($c -eq 'restore_swap_exe') {
+        # 真正锁住目标，令未改写的 .NET File.Replace 触发 Windows 共享冲突。
+        $global:FixtureExeLock = [IO.File]::Open($global:Fixture.targetExe,
+          [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        Write-FixtureEvent 'locked' $global:Fixture.targetExe ''
+        Write-FixtureEvent 'injected' $c ''
+      } elseif ($c -in @('launch_failed', 'atomic_replace_exe')) {
+        Write-FixtureEvent 'injected' $c ''
+      }
       [pscustomobject]@{HasExited=$true; Id=4242; ExitCode=17}
       return
     }
@@ -161,8 +192,16 @@ function Start-Process {
 }
 function Stop-Process { throw 'fixture forbids process termination' }
 function Get-Process { throw 'fixture forbids querying real processes' }
-& (Join-Path $PSScriptRoot 'apply.ps1')
-exit $LASTEXITCODE
+try {
+  & (Join-Path $PSScriptRoot 'apply.ps1')
+  $code = $LASTEXITCODE
+} finally {
+  if ($global:FixtureExeLock) {
+    $global:FixtureExeLock.Dispose()
+    $global:FixtureExeLock = $null
+  }
+}
+exit $code
 """
 
 
@@ -201,6 +240,24 @@ class WindowsStageValidationTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, reason):
                         app_updater.validate_staged_windows_dir(root)
                     self.assertEqual(file_tree(root), before)
+
+    def test_generated_script_contains_preflight_and_marker_contracts(self):
+        script = app_updater.build_windows_apply_script(
+            Path(r"C:\CampusKeep"), Path(r"C:\stage\portable"), "CampusKeep.exe", 0, Path(r"C:\stage")
+        )
+        self.assertIn("function Write-RollbackIncomplete($reason, $detail)", script)
+        self.assertIn("Write-RollbackIncomplete 'previous backup exists'", script)
+        self.assertIn("Assert-RestoreCopy $backupUnit $stagedUnit", script)
+        self.assertIn("rollback staging failed; targets untouched", script)
+        self.assertIn("[System.IO.File]::Replace($stagedUnit, $targetUnit, $failedUnit, $true)", script)
+        self.assertLess(
+            script.index("function Write-RollbackIncomplete($reason, $detail)"),
+            script.index("if (Test-Path -LiteralPath $backup)"),
+        )
+        self.assertLess(
+            script.index("Assert-RestoreCopy $backupUnit $stagedUnit"),
+            script.index("[System.IO.File]::Replace($stagedUnit, $targetUnit, $failedUnit, $true)"),
+        )
 
 
 @unittest.skipUnless(sys.platform == "win32", "需要真实 Windows PowerShell 和 robocopy；当前平台跳过，Windows 事务行为待验证")
@@ -246,8 +303,10 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
     def run_case(self, case):
         markers_before = {path.name for path in self.target.glob("rollback-recovery-needed*.txt")}
         fixture = {
-            "case": case, "root": str(self.root), "targetExe": str(self.target / "CampusKeep.exe"),
+            "case": case, "root": str(self.root), "target": str(self.target),
+            "targetExe": str(self.target / "CampusKeep.exe"),
             "targetInternal": str(self.target / "_internal"), "stagedExe": str(self.staged / "CampusKeep.exe"),
+            "stagedInternal": str(self.staged / "_internal"),
             "backup": str(self.backup), "backupExe": str(self.backup / "CampusKeep.exe"),
             "backupInternal": str(self.backup / "_internal"), "rescue": str(self.rescue),
         }
@@ -274,7 +333,7 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
             self.assertIn("Do not launch", marker_text, self.diagnostic)
             self.assertIn("rollback_incomplete", self.log_text, self.diagnostic)
             self.assertIn("launch suppressed", self.log_text, self.diagnostic)
-            self.assertFalse(any(event["kind"] == "launch" for event in self.events), self.diagnostic)
+            self.assertFalse(any(event["kind"] == "launch_old" for event in self.events), self.diagnostic)
         else:
             self.assertEqual(new_markers, set(), self.diagnostic)
         self.generated_markers = new_markers
@@ -291,13 +350,37 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
 
     def assert_restored(self):
         self.assertEqual(self.target_tree(), self.old_tree, self.diagnostic)
-        self.assertFalse(list(self.root.glob(self.backup.name + ".restore.*")), self.diagnostic)
-        self.assertFalse(list(self.root.glob(self.backup.name + ".failed.*")), self.diagnostic)
+        self.assertFalse(list(self.root.glob(self.target.name + ".new.*")), self.diagnostic)
 
     def assert_backup_intact(self):
         expected = {name: content for name, content in self.old_tree.items() if name in ("CampusKeep.exe", "_internal") or name.startswith("_internal/")}
         self.assertEqual(file_tree(self.backup), expected, self.diagnostic)
 
+    def assert_prestage_abort_untouched(self, case):
+        self.assertEqual(self.run_case(case), 1, self.diagnostic)
+        self.assert_restored()
+        self.assertFalse(self.backup.exists(), self.diagnostic)
+        self.assertIn("staging failed; targets untouched", self.log_text, self.diagnostic)
+        self.assertFalse(any(event["kind"] in ("move", "launch_new") for event in self.events), self.diagnostic)
+        self.assertEqual(sum(event["kind"] == "launch_old" for event in self.events), 1, self.diagnostic)
+
+    # ---- 预暂存阶段失败（目标目录与备份均零触碰） ----
+    def test_partial_robocopy_failure_aborts_before_touching_targets(self):
+        self.assert_prestage_abort_untouched("copy_internal")
+
+    def test_exe_stage_copy_failure_aborts_before_touching_targets(self):
+        self.assert_prestage_abort_untouched("copy_exe")
+
+    def test_prestage_old_internal_copy_failure_aborts_before_touching_targets(self):
+        self.assert_prestage_abort_untouched("stage_restore_internal_failure")
+
+    def test_prestage_old_exe_copy_failure_aborts_before_touching_targets(self):
+        self.assert_prestage_abort_untouched("stage_restore_exe_failure")
+
+    def test_prestage_restore_copy_corruption_aborts_before_touching_targets(self):
+        self.assert_prestage_abort_untouched("stage_restore_corrupt")
+
+    # ---- 切入与回滚阶段事务不变量 ----
     def test_second_move_failure_restores_only_completed_backup(self):
         self.assertEqual(self.run_case("move_exe"), 1, self.diagnostic)
         self.assert_restored()
@@ -305,13 +388,15 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
         self.assertFalse((self.backup / "CampusKeep.exe").exists())
         target_exe = str(self.target / "CampusKeep.exe")
         self.assertFalse(any(event["kind"] == "remove" and event["source"] == target_exe for event in self.events), self.diagnostic)
+        self.assertEqual(sum(event["kind"] == "launch_old" for event in self.events), 1, self.diagnostic)
 
     def test_partial_directory_move_preserves_unclaimed_target_and_recovery_material(self):
         self.assertEqual(self.run_case("partial_move"), 2, self.diagnostic)
         self.assertEqual((self.target / "CampusKeep.exe").read_bytes(), self.OLD["CampusKeep.exe"])
         self.assertEqual((self.target / "_internal/nested/legacy.dll").read_bytes(), self.OLD["_internal/nested/legacy.dll"])
         self.assertEqual((self.backup / "_internal/runtime.dll").read_bytes(), self.OLD["_internal/runtime.dll"])
-        self.assertFalse(any(event["kind"] in ("remove", "copy", "launch", "robocopy") for event in self.events), self.diagnostic)
+        self.assertFalse(any(event["kind"] in ("remove", "launch_new", "launch_old") for event in self.events), self.diagnostic)
+        self.assertTrue(list(self.root.glob(self.target.name + ".new.*")), self.diagnostic)
 
     def test_existing_user_recovery_marker_is_preserved_and_diagnostic_uses_unique_name(self):
         marker = self.target / "rollback-recovery-needed.txt"
@@ -319,7 +404,7 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
         marker.write_bytes(original)
         self.user_before = self.user_tree()
         self.old_tree = self.target_tree()
-        self.assertEqual(self.run_case("restore_failure"), 2, self.diagnostic)
+        self.assertEqual(self.run_case("restore_stage_corrupt"), 2, self.diagnostic)
         self.assertEqual(marker.read_bytes(), original, self.diagnostic)
         self.assertIn(marker.name, self.target_tree(), self.diagnostic)
         generated_name = next(iter(self.generated_markers))
@@ -329,16 +414,6 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
         self.assertIn("rollback staging failed; targets untouched", diagnostic, self.diagnostic)
         self.assert_backup_intact()
 
-    def test_partial_robocopy_failure_restores_old_exe_and_internal(self):
-        self.assertEqual(self.run_case("copy_internal"), 1, self.diagnostic)
-        self.assert_restored()
-        self.assert_backup_intact()
-
-    def test_exe_copy_failure_after_destination_write_restores_both_units(self):
-        self.assertEqual(self.run_case("copy_exe"), 1, self.diagnostic)
-        self.assert_restored()
-        self.assert_backup_intact()
-
     def test_missing_unit_preflight_preserves_new_target_and_remaining_backup(self):
         self.assertEqual(self.run_case("missing_unit"), 2, self.diagnostic)
         self.assertEqual((self.rescue).read_bytes(), self.OLD["CampusKeep.exe"])
@@ -346,59 +421,42 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
         self.assertEqual(file_tree(self.target / "_internal"), file_tree(self.staged / "_internal"))
         self.assertEqual((self.backup / "_internal/runtime.dll").read_bytes(), self.OLD["_internal/runtime.dll"])
         self.assertIn("rollback backup missing", self.log_text)
-        self.assertFalse(any(event["kind"] in ("remove", "launch") for event in self.events), self.diagnostic)
+        self.assertFalse(any(event["kind"] in ("remove", "launch_old") for event in self.events), self.diagnostic)
 
     def test_missing_backup_directory_preserves_target_staging_and_rescued_old_files(self):
         self.assertEqual(self.run_case("missing_backup"), 2, self.diagnostic)
         for name, content in self.OLD.items():
             self.assertEqual((self.rescue / name).read_bytes(), content)
             self.assertEqual((self.target / name).read_bytes() if (self.target / name).exists() else None, self.NEW.get(name))
-        self.assertFalse(any(event["kind"] in ("remove", "launch") for event in self.events), self.diagnostic)
+        self.assertFalse(any(event["kind"] in ("remove", "launch_old") for event in self.events), self.diagnostic)
 
-    def assert_stage_failure_preserves_targets(self, case):
+    def assert_rollback_preflight_failure_preserves_targets(self, case):
         self.assertEqual(self.run_case(case), 2, self.diagnostic)
         self.assert_backup_intact()
         expected = dict(self.user_before, **self.staged_before)
-        expected["CampusKeep.exe"] = b"N"  # 更新失败时已写入的残缺目标。
         self.assertEqual(self.target_tree(), expected, self.diagnostic)
-        self.assertFalse(any(event["kind"] in ("remove", "launch") for event in self.events), self.diagnostic)
-        rollback = next(i for i, event in enumerate(self.events) if event["kind"] == "copy" and event["source"] == str(self.backup / "_internal"))
-        self.assertFalse(any(event["kind"] == "move" for event in self.events[rollback:]), self.diagnostic)
-        self.assertEqual(
-            [event["source"] for event in self.events[rollback:] if event["kind"] == "copy"],
-            [str(self.backup / "_internal"), str(self.backup / "CampusKeep.exe")],
-            self.diagnostic,
-        )
-        self.assertIn("rollback error", self.log_text)
+        self.assertFalse(any(event["kind"] in ("remove", "launch_old") for event in self.events), self.diagnostic)
+        launch_idx = next(i for i, event in enumerate(self.events) if event["kind"] == "launch_new")
+        self.assertFalse(any(event["kind"] == "move" for event in self.events[launch_idx:]), self.diagnostic)
+        self.assertIn("rollback error verifying unit", self.log_text)
         self.assertIn("targets untouched", self.log_text)
-        restore = next(self.root.glob(self.backup.name + ".restore.*"))
-        if case == "restore_stage_internal_failure":
-            self.assertEqual((restore / "_internal/runtime.dll").read_bytes(), self.OLD["_internal/runtime.dll"])
-            self.assertFalse((restore / "_internal/nested/legacy.dll").exists())
-            self.assertEqual((restore / "CampusKeep.exe").read_bytes(), self.OLD["CampusKeep.exe"])
-        else:
-            self.assertEqual(file_tree(restore / "_internal"), file_tree(self.backup / "_internal"), self.diagnostic)
-            self.assertNotEqual((restore / "CampusKeep.exe").read_bytes(), self.OLD["CampusKeep.exe"])
+        self.assertTrue(list(self.root.glob(self.target.name + ".new.*")), self.diagnostic)
 
-    def test_later_rollback_stage_copy_failure_preserves_all_targets_and_complete_backup(self):
-        self.assert_stage_failure_preserves_targets("restore_failure")
+    def test_missing_restore_stage_unit_is_detected_before_any_target_move(self):
+        self.assert_rollback_preflight_failure_preserves_targets("restore_stage_missing")
 
-    def test_partial_directory_stage_copy_failure_keeps_targets_and_stages_remaining_unit(self):
-        self.assert_stage_failure_preserves_targets("restore_stage_internal_failure")
-
-    def test_silent_stage_copy_corruption_is_detected_before_any_target_move(self):
-        self.assert_stage_failure_preserves_targets("restore_stage_corrupt")
+    def test_silent_restore_stage_corruption_is_detected_before_any_target_move(self):
+        self.assert_rollback_preflight_failure_preserves_targets("restore_stage_corrupt")
 
     def test_first_restore_swap_failure_continues_other_unit_without_deleting_recovery_material(self):
         self.assertEqual(self.run_case("restore_swap_internal"), 2, self.diagnostic)
         self.assert_backup_intact()
         self.assertFalse((self.target / "_internal").exists(), self.diagnostic)
-        failed = next(self.root.glob(self.backup.name + ".failed.*"))
-        self.assertEqual(file_tree(failed / "_internal"), file_tree(self.staged / "_internal"), self.diagnostic)
+        stage_root = next(self.root.glob(self.target.name + ".new.*"))
+        self.assertEqual(file_tree(stage_root / "failed/_internal"), file_tree(self.staged / "_internal"), self.diagnostic)
         self.assertEqual((self.target / "CampusKeep.exe").read_bytes(), self.OLD["CampusKeep.exe"], self.diagnostic)
-        restore = next(self.root.glob(self.backup.name + ".restore.*"))
-        self.assertEqual(file_tree(restore / "_internal"), file_tree(self.backup / "_internal"), self.diagnostic)
-        self.assertFalse(any(event["kind"] in ("remove", "launch") for event in self.events), self.diagnostic)
+        self.assertEqual(file_tree(stage_root / "restore/_internal"), file_tree(self.backup / "_internal"), self.diagnostic)
+        self.assertFalse(any(event["kind"] in ("remove", "launch_old") for event in self.events), self.diagnostic)
         self.assertIn("rollback error replacing unit _internal", self.log_text)
         self.assertIn("rollback restored unit CampusKeep.exe", self.log_text)
 
@@ -411,27 +469,26 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
         self.assert_restored()
         self.assert_backup_intact()
         self.assertEqual(sum(event["kind"] == "replace_result" for event in self.events), 1, self.diagnostic)
-        rollback = next(i for i, event in enumerate(self.events) if event["kind"] == "copy" and event["source"] == str(self.backup / "_internal"))
+        launch_idx = next(i for i, event in enumerate(self.events) if event["kind"] == "launch_new")
         self.assertFalse(any(
             event["kind"] == "move" and
             (Path(event["source"]).name == "CampusKeep.exe" or Path(event["destination"]).name == "CampusKeep.exe")
-            for event in self.events[rollback:]
+            for event in self.events[launch_idx:]
         ), self.diagnostic)
-        self.assertEqual(sum(event["kind"] == "launch" for event in self.events), 1, self.diagnostic)
+        self.assertEqual(sum(event["kind"] == "launch_old" for event in self.events), 1, self.diagnostic)
 
     def test_swap_and_compensation_failure_keeps_complete_backup_marks_recovery_and_never_launches(self):
         self.assertEqual(self.run_case("restore_swap_and_compensation_failure"), 2, self.diagnostic)
         self.assert_backup_intact()
         self.assertFalse((self.target / "_internal").exists(), self.diagnostic)
         self.assertEqual((self.target / "CampusKeep.exe").read_bytes(), self.OLD["CampusKeep.exe"], self.diagnostic)
-        restore = next(self.root.glob(self.backup.name + ".restore.*"))
-        failed = next(self.root.glob(self.backup.name + ".failed.*"))
-        self.assertEqual(file_tree(restore / "_internal"), file_tree(self.backup / "_internal"), self.diagnostic)
-        self.assertEqual(file_tree(failed / "_internal"), file_tree(self.staged / "_internal"), self.diagnostic)
-        attempts = [event for event in self.events if event["kind"] == "move" and event["source"] == str(restore / "_internal")]
+        stage_root = next(self.root.glob(self.target.name + ".new.*"))
+        self.assertEqual(file_tree(stage_root / "restore/_internal"), file_tree(self.backup / "_internal"), self.diagnostic)
+        self.assertEqual(file_tree(stage_root / "failed/_internal"), file_tree(self.staged / "_internal"), self.diagnostic)
+        attempts = [event for event in self.events if event["kind"] == "move" and event["source"] == str(stage_root / "restore/_internal")]
         self.assertEqual(len(attempts), 2, self.diagnostic)
-        self.assertFalse(any(event["kind"] == "move" and event["source"].startswith(str(failed)) for event in self.events), self.diagnostic)
-        self.assertFalse(any(event["kind"] in ("remove", "launch") for event in self.events), self.diagnostic)
+        self.assertFalse(any(event["kind"] == "move" and event["source"].startswith(str(stage_root / "failed")) for event in self.events), self.diagnostic)
+        self.assertFalse(any(event["kind"] in ("remove", "launch_old") for event in self.events), self.diagnostic)
         self.assertIn("rollback error compensating unit _internal", self.log_text, self.diagnostic)
         self.assertNotIn("rollback restored managed units", self.log_text, self.diagnostic)
 
@@ -440,7 +497,7 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
         self.assert_backup_intact()
         self.assertEqual(file_tree(self.target / "_internal"), file_tree(self.staged / "_internal"), self.diagnostic)
         self.assertEqual((self.target / "CampusKeep.exe").read_bytes(), self.OLD["CampusKeep.exe"], self.diagnostic)
-        self.assertFalse(any(event["kind"] in ("remove", "launch") for event in self.events), self.diagnostic)
+        self.assertFalse(any(event["kind"] in ("remove", "launch_old") for event in self.events), self.diagnostic)
         self.assertIn("rollback restored unit CampusKeep.exe", self.log_text)
 
     def test_later_swap_failure_keeps_backups_and_displaced_earlier_unit(self):
@@ -448,12 +505,11 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
         self.assert_backup_intact()
         self.assertTrue(any(event["kind"] == "locked" and event["source"] == str(self.target / "CampusKeep.exe") for event in self.events), self.diagnostic)
         self.assertEqual(file_tree(self.target / "_internal"), file_tree(self.backup / "_internal"), self.diagnostic)
-        self.assertEqual((self.target / "CampusKeep.exe").read_bytes(), b"N", self.diagnostic)
-        failed = next(self.root.glob(self.backup.name + ".failed.*"))
-        self.assertEqual(file_tree(failed / "_internal"), file_tree(self.staged / "_internal"), self.diagnostic)
-        restore = next(self.root.glob(self.backup.name + ".restore.*"))
-        self.assertEqual((restore / "CampusKeep.exe").read_bytes(), self.OLD["CampusKeep.exe"], self.diagnostic)
-        self.assertFalse(any(event["kind"] in ("remove", "launch") for event in self.events), self.diagnostic)
+        self.assertEqual((self.target / "CampusKeep.exe").read_bytes(), self.NEW["CampusKeep.exe"], self.diagnostic)
+        stage_root = next(self.root.glob(self.target.name + ".new.*"))
+        self.assertEqual(file_tree(stage_root / "failed/_internal"), file_tree(self.staged / "_internal"), self.diagnostic)
+        self.assertEqual((stage_root / "restore/CampusKeep.exe").read_bytes(), self.OLD["CampusKeep.exe"], self.diagnostic)
+        self.assertFalse(any(event["kind"] in ("remove", "launch_old") for event in self.events), self.diagnostic)
 
     def test_new_process_exit_after_copy_rolls_back_managed_units_and_keeps_user_data(self):
         """新版文件已就位但启动即退出时，完整恢复受管单元与同级用户状态。"""
@@ -470,7 +526,8 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
             self.USER["data/notes.db"],
             self.diagnostic,
         )
-        self.assertTrue(any(event["kind"] == "launch" for event in self.events), self.diagnostic)
+        self.assertEqual(sum(event["kind"] == "launch_new" for event in self.events), 1, self.diagnostic)
+        self.assertEqual(sum(event["kind"] == "launch_old" for event in self.events), 1, self.diagnostic)
         self.assertIn("new exe exited prematurely (code=17); rolling back", self.log_text)
 
     def test_existing_backup_is_not_claimed_or_deleted(self):
@@ -488,9 +545,11 @@ class WindowsUpdateTransactionTests(unittest.TestCase):
             self.assertEqual((self.target / name).read_bytes(), content)
         self.assertFalse((self.target / "_internal/nested/legacy.dll").exists())
         self.assertFalse(self.backup.exists())
+        self.assertFalse(list(self.root.glob(self.target.name + ".new.*")), self.diagnostic)
         self.assertFalse(self.cleanup.exists())
         self.assertFalse(self.script.exists())
-        self.assertEqual(sum(event["kind"] == "launch" for event in self.events), 1)
+        self.assertEqual(sum(event["kind"] == "launch_new" for event in self.events), 1)
+        self.assertEqual(sum(event["kind"] == "launch_old" for event in self.events), 0)
         self.assertIn("application readiness not verified", self.log_text)
 
 
