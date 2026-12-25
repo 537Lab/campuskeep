@@ -354,7 +354,7 @@ def build_synthetic_demo_view(token='', now=None):
             'course_code': 'CS101',
             'course_name': 'CS101 · 数据结构',
             'kind': 'canvas',
-            'title': 'Lab 4：二叉堆与优先队列（含防交错示例）',
+            'title': 'Lab 4：二叉堆与优先队列',
             'status': 'todo',
             'priority': 'urgent',
             'points_possible': 15,
