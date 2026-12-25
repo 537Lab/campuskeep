@@ -8,7 +8,7 @@ A free, open-source, local-first academic workspace for university students usin
 
 *Screenshot captured at 2x from the built-in synthetic demo semester (no real student account data). Visit the live website: **[https://537lab.github.io/campuskeep/](https://537lab.github.io/campuskeep/)**.*
 
-> **✨ Latest Highlights (`v6.11.1`)**
+> **✨ Latest Highlights (`v6.11.2`)**
 > - **Zero-Login Demo Mode (`先看示例学期（免登录）`)**: Explore the entire workspace on first launch using an isolated synthetic semester — no Canvas token required.
 > - **Tonight Priority Board**: Local tiered triage of urgent deadlines and resubmission obligations with clear demo/real status banners.
 > - **Exam Rule Conflict Check & Material Ledger Diff**: Aggregates exam policies with conflict alerts and source citations, plus on-demand detection of silent file replacements, local hash drift, and missing copies.

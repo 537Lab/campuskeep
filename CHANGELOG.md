@@ -2,6 +2,10 @@
 
 所有正式版本的安装包与校验文件均可在 [GitHub Releases](https://github.com/537Lab/campuskeep/releases) 获取。
 
+## v6.11.2 (2026-12-25)
+- **高校选择器共享域名消歧**：针对「杜克大学 (Duke)」与「昆山杜克大学 (DKU)」共用 `canvas.duke.edu` 的场景，点击预设改为按学校名精确高亮，手动粘贴共享域名或旧配置回退仅对唯一域名自动高亮，彻底消除双高亮歧义。
+- **首次连接向导与设置弹窗体验收口**：向导第 1 步保存凭据后若拉取课程失败，顶部状态卡片诚实降级为琥珀色「待验证」（避免上方绿色「已就绪」与下方红色报错自相矛盾）；设置弹窗内的「先体验示例学期」改为可一键点击按钮，禁用 Token 的学生从设置进入也可直接体验；对齐 macOS Gatekeeper 放行步骤顺序与 FAQ 文案。
+
 ## v6.11.1 (2026-12-25)
 - **Windows 自更新事务与回滚预检加固**：在已有历史备份早退路径补齐 `rollback-recovery-needed*.txt` 唯一恢复标记与 `launch suppressed` 契约，在回滚替换目标单元前新增全量预暂存字节校验（`Assert-RestoreCopy`）；将 23 项 Windows 更新与回滚事务测试完整对齐 stage-first 架构，GitHub Actions `test-windows (3.11/3.12)` 全绿通过。
 - **首次连接 Canvas 体验与官网首屏提速**：修复设置弹窗保存凭据后 `discover_courses` 静默吞错问题，失败时直接弹出清晰错误提示；优化 Canvas `401/403` 提示文案明确区分「Token 无效/贴错」与「学校禁用个人 API Token（可先点示例学期）」；为官网隐藏场景标签的 5 张高分截图添加 `loading="lazy"` 显著减轻首屏带宽开销。
