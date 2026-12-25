@@ -4490,10 +4490,10 @@
         ${connSaved && savedOrigin ? `
           <div class="wizard-status-card">
             <div class="wizard-status-copy">
-              <strong>已连接 Canvas</strong>
-              <span>${E(savedOrigin)} · 凭据已安全保存</span>
+              <strong>${welcomeWizardError ? '凭据已保存，但连接尚未验证通过' : '已连接 Canvas'}</strong>
+              <span>${E(savedOrigin)} · ${welcomeWizardError ? '请核对下方报错并重试，或先体验示例学期' : '凭据已安全保存'}</span>
             </div>
-            <span class="pill is-good">已就绪</span>
+            <span class="pill ${welcomeWizardError ? 'is-warn' : 'is-good'}">${welcomeWizardError ? '待验证' : '已就绪'}</span>
           </div>
         ` : ''}
         <div class="wizard-howto">
@@ -4947,7 +4947,7 @@
         <ul class="wizard-safety-notes">
           <li>密钥只存在你电脑的系统钥匙串 / 本地安全存储里，绝不上传第三方；</li>
           <li>随时可以在 Canvas 页面一键撤销；</li>
-          <li>若学校禁用了个人 Token，可先体验示例学期或等待后续手动导入方式。</li>
+          <li>若学校禁用了个人 Token，可<button type="button" class="btn-link" id="canvas-modal-try-demo-btn">先体验示例学期</button>，或等待后续手动导入方式。</li>
         </ul>
         <div class="row-actions">
           <button type="submit" class="btn btn-primary">保存并同步</button>
@@ -5498,8 +5498,9 @@
     if (modalEl?.open && el === modalEl) { closeModal(); return; }
 
     // 示例学期进入 / 退出事件
-    if (el.closest('#wizard-try-demo-btn, #onboard-try-demo-btn')) {
+    if (el.closest('#wizard-try-demo-btn, #onboard-try-demo-btn, #canvas-modal-try-demo-btn')) {
       e?.preventDefault?.();
+      closeModal();
       await setDemoMode(true);
       return;
     }
