@@ -4828,12 +4828,13 @@
       }
       return `<div class="school-empty">暂未收录该校？直接把你平时打开 Canvas 的任意课程链接粘贴到下方「学校 Canvas 网址」框即可，系统会自动提取域名。</div>`;
     }
-    const exactHit = activeName && matches.some(
-      (s) => normCurrent && normCurrent.toLowerCase() === s.origin.toLowerCase() && s.name === activeName
-    );
+    const originMatches = normCurrent
+      ? CANVAS_SCHOOL_PRESETS.filter((s) => s.origin.toLowerCase() === normCurrent.toLowerCase())
+      : [];
+    const exactHit = activeName && originMatches.some((s) => s.name === activeName);
     return matches.map((s) => {
       const originMatch = normCurrent && normCurrent.toLowerCase() === s.origin.toLowerCase();
-      const selected = originMatch && (!exactHit || s.name === activeName);
+      const selected = originMatch && (exactHit ? s.name === activeName : originMatches.length === 1);
       return `<button type="button" class="school-chip${selected ? ' is-selected' : ''}" data-school-pick="${E(prefix)}" data-school-origin="${E(s.origin)}" data-school-name="${E(s.name)}" title="${E(s.origin)}">
         <span class="school-chip-top"><strong>${E(s.name)}</strong><span class="school-chip-tag">${E(s.short)}</span></span>
         <span class="school-chip-host">${E(s.origin.replace(/^https:\/\//, ''))}</span>
@@ -7299,8 +7300,9 @@
       const grid = $('#canvas-school-grid');
       if (grid) {
         const norm = normalizeCanvasOrigin(inp.value).toLowerCase();
+        const uniqueOrigin = Boolean(norm) && CANVAS_SCHOOL_PRESETS.filter((s) => s.origin.toLowerCase() === norm).length === 1;
         grid.querySelectorAll('[data-school-pick]').forEach((btn) => {
-          btn.classList.toggle('is-selected', Boolean(norm) && (btn.dataset.schoolOrigin || '').toLowerCase() === norm);
+          btn.classList.toggle('is-selected', uniqueOrigin && (btn.dataset.schoolOrigin || '').toLowerCase() === norm);
         });
       }
     }
@@ -7311,8 +7313,9 @@
       const grid = $('#wizard-school-grid');
       if (grid) {
         const norm = normalizeCanvasOrigin(inp.value).toLowerCase();
+        const uniqueOrigin = Boolean(norm) && CANVAS_SCHOOL_PRESETS.filter((s) => s.origin.toLowerCase() === norm).length === 1;
         grid.querySelectorAll('[data-school-pick]').forEach((btn) => {
-          btn.classList.toggle('is-selected', Boolean(norm) && (btn.dataset.schoolOrigin || '').toLowerCase() === norm);
+          btn.classList.toggle('is-selected', uniqueOrigin && (btn.dataset.schoolOrigin || '').toLowerCase() === norm);
         });
       }
     }
