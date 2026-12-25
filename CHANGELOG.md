@@ -2,6 +2,10 @@
 
 所有正式版本的安装包与校验文件均可在 [GitHub Releases](https://github.com/537Lab/campuskeep/releases) 获取。
 
+## v6.11.1 (2026-12-25)
+- **Windows 自更新事务与回滚预检加固**：在已有历史备份早退路径补齐 `rollback-recovery-needed*.txt` 唯一恢复标记与 `launch suppressed` 契约，在回滚替换目标单元前新增全量预暂存字节校验（`Assert-RestoreCopy`）；将 23 项 Windows 更新与回滚事务测试完整对齐 stage-first 架构，GitHub Actions `test-windows (3.11/3.12)` 全绿通过。
+- **首次连接 Canvas 体验与官网首屏提速**：修复设置弹窗保存凭据后 `discover_courses` 静默吞错问题，失败时直接弹出清晰错误提示；优化 Canvas `401/403` 提示文案明确区分「Token 无效/贴错」与「学校禁用个人 API Token（可先点示例学期）」；为官网隐藏场景标签的 5 张高分截图添加 `loading="lazy"` 显著减轻首屏带宽开销。
+
 ## v6.11.0 (2026-12-25)
 - **免登录零污染示例学期（Demo Mode）**：欢迎页内置「先看示例学期（免登录）」入口，无需提前申请 Canvas Token 即可在隔离演示数据中体验完整工作台、课程详情、考规冲突核对、课件变动账本与双栏 A4 打印纸，绝不写入真实文件。
 - **「今晚先做什么」分层救急看板**：首页新增纯本地分层的今晚优先级清单，按紧迫程度与重交义务清晰排序，顶部醒目提示演示/真实学期状态，并保持严格零内联 CSP。

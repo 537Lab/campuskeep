@@ -280,8 +280,8 @@ class DesktopSync:
     @staticmethod
     def failure(error):
         return {
-            'canvas_auth_failed': 'Canvas 登录已失效，请更新本机保存的凭据。',
-            'canvas_permission_failed': '这门课程暂时无法访问，请在 Canvas 确认访问权限。',
+            'canvas_auth_failed': 'Canvas Access Token 无效或已失效，请核对是否粘贴完整或在 Canvas 重新生成新 Token。',
+            'canvas_permission_failed': 'Canvas 拒绝访问（可能权限不足，或学校禁用了个人 API Token）；请确认权限，或先点「示例学期」离线体验。',
             'credential_unavailable': 'Canvas 连接暂不可读取，请在连接设置中允许访问；缓存仍可使用。',
             'credential_authorization_required': '请在连接设置中允许访问 Canvas 连接，再继续同步或获取文件。',
             'credential_access_denied': '钥匙串访问未获允许；可在连接设置中重新授权，缓存仍可使用。',

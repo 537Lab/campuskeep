@@ -7108,7 +7108,9 @@
         await refresh();
         toast('Canvas 连接已保存，正在获取课程列表…');
         if (!(S?.desktop_sync?.course_scope || []).length) {
-          api({ action: 'discover_courses', consent: true }).then(() => refresh()).catch(() => {});
+          api({ action: 'discover_courses', consent: true }).then(() => refresh()).catch((err) => {
+            toast(humanError(err));
+          });
         }
       } catch (err) { toast(humanError(err)); }
       return;
