@@ -103,6 +103,21 @@ def exam_history(connection, items):
                                     last_seen=seen, historical=True))
     return records
 
+def syllabus_rows(courses):
+    """Current and earlier syllabus texts from the index, as exam rule sources."""
+    rows = []
+    for course in courses:
+        syllabus = course.get('syllabus')
+        if not isinstance(syllabus, dict) or not course.get('scope'):
+            continue
+        base = dict(scope=course['scope'], kind='syllabus', key=course['scope'] + '/syllabus',
+                    title='课程大纲', source=syllabus.get('source'))
+        rows.append(dict(base, text=syllabus.get('text') or '', last_seen=syllabus.get('last_seen'),
+                         first_seen=syllabus.get('first_seen')))
+        rows.extend(dict(base, text=old['text'], last_seen=old['observed_at'], historical=True)
+                    for old in syllabus.get('history') or [])
+    return rows
+
 class Workbench:
     def __init__(self,root,recordings,binary):
         self.root=Path(root);self.store=Store(root);self.library=Library(root,recordings,self.store);self.bridge=Bridge(self.store,binary)
@@ -275,8 +290,10 @@ class Workbench:
         for task in tasks:
             if task['key'] in guards:
                 task['submission_guard'] = guards[task['key']]
-        cards = build_exam_authority(indexed + history)
-        courses = [dict(c, exam_authority=cards.get(c.get('scope'), [])) for c in index.get('courses', [])]
+        cards = build_exam_authority(indexed + history + syllabus_rows(index.get('courses', [])), settings.timezone())
+        # The syllabus text stays in the local index; rules carry the quoted lines the page needs.
+        courses = [dict({k: v for k, v in c.items() if k != 'syllabus'}, exam_authority=cards.get(c.get('scope'), []))
+                   for c in index.get('courses', [])]
         project_assignment_workflow(self.root,items,tasks,news,timeline,canvas_url(),files)
         health = {k:load(self.root/(k+'.json')) for k in ['RUN_RESULT','LAST_COMPLETED_RUN','SOURCE_GENERATION','CLOUD_RESULT','SCHEDULE_STATE','SYNC_PROGRESS','NOTIFICATION_STATUS','RETRY_STATE']}
         last_sync_at = (
@@ -292,7 +309,7 @@ class Workbench:
                 ledger = build_material_ledger(self.root)
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
                 ledger = None
-        tonight_priority = build_tonight_priority(tasks, courses, material_ledger=ledger, now=wall, last_sync_at=last_sync_at)
+        tonight_priority = build_tonight_priority(tasks, courses, material_ledger=ledger, now=wall, last_sync_at=last_sync_at, tz=settings.timezone())
         result = {'source_index_status':index_status,'local_files':files.view(),'news_status':news_status,'news_timeline':timeline,'tasks':tasks,'news':news,'announcements':announcements,
                 'candidates':self.store.candidates(),'decks':index.get('decks',[]),'courses':courses,
                 'lectures':recordings['rows'],'lecture_error':recordings['error'],'lecture_state':recordings['state'],'jobs':self.jobs(),'now':iso(time.time()),

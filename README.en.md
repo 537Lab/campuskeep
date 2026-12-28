@@ -8,11 +8,11 @@ A free, open-source, local-first academic workspace for university students usin
 
 *Screenshot captured at 2x from the built-in synthetic demo semester (no real student account data). Visit the live website: **[https://537lab.github.io/campuskeep/](https://537lab.github.io/campuskeep/)**.*
 
-> **✨ Latest Highlights (`v6.11.2`)**
-> - **Zero-Login Demo Mode (`先看示例学期（免登录）`)**: Explore the entire workspace on first launch using an isolated synthetic semester — no Canvas token required.
-> - **Tonight Priority Board**: Local tiered triage of urgent deadlines and resubmission obligations with clear demo/real status banners.
-> - **Exam Rule Conflict Check & Material Ledger Diff**: Aggregates exam policies with conflict alerts and source citations, plus on-demand detection of silent file replacements, local hash drift, and missing copies.
-> - **2-Column A4 Printable HTML Cheatsheet**: Exports a compact print-ready two-column HTML view (`Cmd+P` / `Ctrl+P` to save as PDF) alongside `.md` cheat sheet export.
+> **✨ Latest Highlights (`v6.12.0`)**
+> - **Exam Countdown Strip + Interactive Target-Grade Calculator**: See every upcoming exam across the semester in a clean top strip, and drag the target-grade slider on Grades to compute the exact final exam score needed (with honest warnings whenever weights are incomplete).
+> - **Trustworthy Exam Authority (Syllabus + Updates vs Conflicts)**: Parses synced `syllabus_body` alongside announcements and calendar events, distinguishing proven rule updates from true equal-time conflicts with full citations, plus fixed local-timezone and cross-year date handling.
+> - **Calm Minimal Home Screen**: Top countdown → Tonight Top-3 (resubmission-required items automatically hoisted) → single-line slide/rule change alerts → due list, with technical evidence tucked under expandable details.
+> - **Zero-Login Demo Mode & Pre-Exam Brief**: Explore the full workspace with realistic synthetic data (computed by the real exam-authority engine) and export a clean printable Pre-Exam Brief or `.md` draft.
 
 > **📖 3-Minute Visual Setup Guide (Canvas API Token, One-Click Cloud Sync, and ChatGPT / Gemini / WorkBuddy / NotebookLM Connectors)**
 > 👉 **[Read the Step-by-Step Illustrated Guide `docs/SETUP_GUIDE.en.md`](docs/SETUP_GUIDE.en.md)**

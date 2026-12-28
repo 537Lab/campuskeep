@@ -259,6 +259,11 @@ class DesktopSync:
                             cid = batch['course']['id']
                             store.ingest(f'course_{cid}', 'assignment_groups', groups, run_id,
                                          observed_at=observations[cid, 'assignment_groups'], commit=False)
+                        if isinstance(batch.get('syllabus'), dict):
+                            cid = batch['course']['id']
+                            # 与命令行同步共用 kind='course'，一份大纲只有一个来源。
+                            store.ingest(f'course_{cid}', 'course', batch['syllabus'], run_id,
+                                         observed_at=observations[cid, 'syllabus'], commit=False)
                     if provenance is not None:
                         store.db.execute('CREATE TABLE IF NOT EXISTS rc2_source_evidence(run TEXT,scope TEXT,body TEXT,PRIMARY KEY(run,scope))')
                         for batch in batches:
@@ -434,6 +439,22 @@ class DesktopSync:
                         raise
                     calendar_warning = 'Canvas 日历读取失败，已有日程可能已过期，请稍后重试。'
                     calendar_retryable = retryable(error)
+            # 大纲只补充考规来源：排在作业、公告与日历之后，读取失败时保留上次大纲，不影响本次同步。
+            for batch in batches:
+                budget = getattr(client, 'budget', None)
+                if type(budget) is int and client.used > budget - 2:
+                    break  # 留一次请求给末尾的账户确认
+                cid = batch['course']['id']
+                try:
+                    detail = client.get(f'/api/v1/courses/{cid}?include[]=syllabus_body')
+                except ValueError:
+                    if client.terminal:
+                        raise
+                    continue
+                row = detail['data']
+                if type(row) is dict and row.get('id') == cid and isinstance(row.get('syllabus_body'), (str, type(None))) and 'syllabus_body' in row:
+                    batch['syllabus'] = {'id': cid, 'syllabus_body': row['syllabus_body']}
+                    observations[cid, 'syllabus'] = detail['wire']['observed_at']
             publish('正在确认账户并保存已完整读取的课程…')
             post = client.get('/api/v1/users/self/profile')['data']
             if type(post) is not dict or post.get('id') != profile['id']:

@@ -385,7 +385,7 @@ async function drain(host) {
   assert.equal(ledgerCalls.length, 0, '进入课程资料页时也不得自动请求 /api/material-ledger');
 
   const actionsHtml = host.document.querySelector('#header-actions').innerHTML;
-  assert.match(actionsHtml, /href="\/api\/course-cheatsheet\.html\?course=course_101"[^>]*>打印 A4 复习纸<\/a>/);
+  assert.match(actionsHtml, /href="\/api\/course-cheatsheet\.html\?course=course_101"[^>]*>考前须知单<\/a>/);
   assert.match(actionsHtml, /href="\/api\/course-cheatsheet\.md\?course=course_101"\s+download>导出 \.md 底稿<\/a>/);
 
   const content = host.document.querySelector('#content');

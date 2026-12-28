@@ -287,20 +287,6 @@ def export_course_cheatsheet_markdown(overview, ledger, course_scope):
     else:
         lines.extend(['暂未同步到本课程的公告记录。', ''])
 
-    # 5. 可直接导入 a4-cheatsheet-studio 的留白结构
-    lines.extend([
-        '## 核心题型路由与易错坑（待补充）',
-        '',
-        ':::route 高频题型 → 解法模板',
-        '- 识别信号：在此填写题目关键词、条件与第一步公式',
-        '- 适用前提：写明公式成立条件、符号含义与边界情形',
-        ':::',
-        '',
-        ':::trap 考前高频易错点',
-        '- 单位/符号/边界：在此补充最容易失分的反例与核查项',
-        ':::',
-        '',
-    ])
     return '\n'.join(lines)
 
 
@@ -363,7 +349,7 @@ def _render_md_list_html(raw_lines):
 def _render_markdown_body_to_html(markdown):
     """Convert cheatsheet Markdown (including :::route / :::trap fences) to safe HTML."""
     lines = markdown.splitlines()
-    title = 'A4 复习纸'
+    title = '考前须知单'
     subtitle = ''
     sections = []
     current_section = None
@@ -382,7 +368,7 @@ def _render_markdown_body_to_html(markdown):
         if not stripped:
             i += 1
             continue
-        if stripped.startswith('# ') and title == 'A4 复习纸' and not sections:
+        if stripped.startswith('# ') and title == '考前须知单' and not sections:
             title = stripped[2:].strip()
             i += 1
             continue

@@ -351,7 +351,7 @@ class FrontendAndPublicDocsTests(unittest.TestCase):
             '系统钥匙串',
             '一键撤销',
             '若学校禁用了个人 Token',
-            '打印 A4 复习纸',
+            '考前须知单',
             '导出 .md 底稿',
             '/api/course-cheatsheet.html?course=',
             '/api/demo-mode',
@@ -377,12 +377,14 @@ class FrontendAndPublicDocsTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
 
             # Verify renderExamAuthority collapses when clear and auto-expands on conflict or missing
-            m = re.search(r'(  function renderExamAuthority\(course, expanded\) \{.*?\n  \})\n\n  function renderSubmissionGuard', app_js, flags=re.S)
+            m = re.search(r'(  const EXAM_FIELDS = \{.*?\n  function renderExamAuthority\(course, expanded\) \{.*?\n  \})\n\n  function renderSubmissionGuard', app_js, flags=re.S)
             self.assertIsNotNone(m)
             js_check = f'''
 const E = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
 const courseCode = (c) => c.course_code || c.code || '';
 const fmtFullDate = (v) => String(v || '');
+const fmtDate = (v) => String(v || '');
+const ts = (v) => (v ? Date.parse(v) / 1000 : null);
 {m.group(1)}
 const clearCourse = {{
   course_code: 'CS101',
