@@ -5,9 +5,13 @@ import math
 import re
 import time
 
+import settings
+from exam_authority import exam_clock, exam_date
+
 TIER1_SECONDS = 48 * 3600
 TIER2_SECONDS = 7 * 86400
 
+RESUBMIT_LABEL = '老师要求重交'
 TIER1_LABEL = '48 小时内未确认提交'
 TIER2_LABEL = '7 天内截止或考试'
 TIER3_LABEL = '近期课件变动待核对'
@@ -17,12 +21,6 @@ NO_DUE_LABEL = '无截止日期 · 待确认'
 TIER3_REASON_TEXT = '本地记录检测到课件变动，建议核对是否影响作业或复习'
 
 _EXCLUDED_SOURCE_STATES = frozenset({'deleted', 'hidden', 'unpublished'})
-_DATE_FULL_RE = re.compile(r'^(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})[日号]?$')
-_DATE_MD_RE = re.compile(r'^(\d{1,2})月(\d{1,2})[日号]?$')
-_TIME_START_RE = re.compile(
-    r'(?:(上午|下午|晚上)\s*)?(\d{1,2})[:：](\d{2})(?:\s*(am|pm))?',
-    re.IGNORECASE,
-)
 _PERCENT_NUM_RE = re.compile(r'(\d+(?:\.\d+)?)\s*[%％]')
 _RANGE_SPLIT_RE = re.compile(r'\s*[–—]\s*|\s+-\s+')
 
@@ -82,14 +80,16 @@ def _parse_instant(value):
     return None, None, None
 
 
-def _resolve_now(now):
+def _resolve_now(now, tz=None):
+    """An epoch carries no zone, so written exam times then follow the course timezone."""
     if now is None:
-        now_val = time.time()
-        return now_val, dt.timezone.utc, _epoch_to_iso(now_val)
+        now = time.time()
     epoch_val, tz_info, iso_text = _parse_instant(now)
     if epoch_val is None:
         raise ValueError('invalid_now_timestamp')
-    return epoch_val, tz_info or dt.timezone.utc, iso_text or _epoch_to_iso(epoch_val)
+    if tz is None:
+        tz = settings.timezone() if _is_number(now) else tz_info
+    return epoch_val, tz, iso_text
 
 
 def _scope_of_course(course):
@@ -314,9 +314,28 @@ def _weight_reason(weight, weight_kind):
     if weight is None:
         return '权重/分值：未知'
     num = _fmt_num(weight)
-    if weight_kind in ('weight', 'group_weight'):
-        return f'占比权重：{num}%'
+    if weight_kind == 'group_weight':
+        return f'所属作业组占 {num}%（不是这一份作业的占比）'
+    if weight_kind == 'weight':
+        return f'任务记录的占比：{num}%'
     return f'分值：{num} 分（不等同总评占比）'
+
+
+def _task_headline(label, state, needs_resubmission):
+    """One plain sentence; every technical basis stays in ``reasons``."""
+    if needs_resubmission:
+        return {
+            RESUBMIT_LABEL: '老师让你重交，原截止时间已过，先确认现在还能不能交',
+            NO_DUE_LABEL: '老师让你重交，但没写截止时间，先问清楚',
+        }.get(label, '老师让你重交，还没到截止时间')
+    status = {
+        'unsubmitted': '还没提交',
+        'no_online': '不用在线提交，确认做完就行',
+        'external': '要到外部平台确认有没有交',
+        'graded': '有评分，但没查到提交回执',
+    }.get(state, '还没确认交没交')
+    when = {TIER1_LABEL: '48 小时内截止', TIER2_LABEL: '一周内截止', OVERDUE_LABEL: '截止时间已过'}
+    return f"{when.get(label, '老师没写截止日期')}，{status}"
 
 
 def _build_task_item(task, course_map, *, tier, tier_label, due_ep, due_iso, due_basis,
@@ -346,6 +365,7 @@ def _build_task_item(task, course_map, *, tier, tier_label, due_ep, due_iso, due
         'due_at': due_iso,
         'weight': weight,
         'submission_state': state,
+        'headline': _task_headline(tier_label, state, needs_resubmission),
         'reasons': reasons,
         'target_view': 'tasks',
         'target_key': key,
@@ -353,51 +373,70 @@ def _build_task_item(task, course_map, *, tier, tier_label, due_ep, due_iso, due
     }
 
 
-def _parse_exam_time_hint(text):
-    if not isinstance(text, str):
-        return 0, 0
-    match = _TIME_START_RE.search(text)
-    if not match:
-        return 0, 0
-    period, hour_s, minute_s, ampm = match.groups()
-    hour = int(hour_s)
-    minute = int(minute_s)
-    if ampm:
-        ap = ampm.lower()
-        if ap == 'pm' and hour < 12:
-            hour += 12
-        elif ap == 'am' and hour == 12:
-            hour = 0
-    elif period in ('下午', '晚上') and hour < 12:
-        hour += 12
-    hour = max(0, min(23, hour))
-    minute = max(0, min(59, minute))
-    return hour, minute
-
-
-def _parse_exam_date_value(value, time_hint, now_dt, tz_info):
-    if not isinstance(value, str):
-        return None, None
-    raw = value.strip()
-    m_full = _DATE_FULL_RE.match(raw)
-    m_md = _DATE_MD_RE.match(raw)
-    if m_full:
-        year, month, day = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
-    elif m_md:
-        year = now_dt.year
-        month, day = int(m_md.group(1)), int(m_md.group(2))
+def _exam_slot(field, fact, clock_text, now_dt):
+    """Resolve one recorded exam fact to a local slot, or None when it is unreadable."""
+    tz_info = now_dt.tzinfo
+    raw = str(fact.get('value') or '').strip()
+    if field == 'schedule':
+        start, end = [_parse_instant(part.strip())[0] for part in (_RANGE_SPLIT_RE.split(raw, maxsplit=1) + [''])[:2]]
+        if start is None:
+            return None
+        start_dt = dt.datetime.fromtimestamp(start, tz=tz_info)
+        end_dt = dt.datetime.fromtimestamp(end, tz=tz_info) if end is not None else None
+        clock = True
     else:
-        return None, None
-    hour, minute = _parse_exam_time_hint(time_hint)
-    try:
-        parsed = dt.datetime(year, month, day, hour, minute, tzinfo=tz_info)
-    except ValueError:
-        return None, None
-    return parsed.timestamp(), parsed.isoformat()
+        written, _, _ = _parse_instant(
+            fact.get('source_at')
+            or (fact.get('first_seen') if fact.get('kind') == 'syllabus' else None)
+            or fact.get('observed_at')
+        )
+        reference = dt.datetime.fromtimestamp(written, tz=tz_info) if written is not None else now_dt
+        day = exam_date(raw, reference)
+        if day is None:
+            return None
+        clock = exam_clock(clock_text)
+        start_dt = dt.datetime.combine(day, dt.time(*(clock[0] if clock else (0, 0))), tzinfo=tz_info)
+        end_dt = dt.datetime.combine(day, dt.time(*clock[1]), tzinfo=tz_info) if clock and clock[1] else None
+    span = ''
+    if clock:
+        span = start_dt.strftime('%H:%M')
+        if end_dt and end_dt > start_dt and end_dt.date() == start_dt.date():
+            span += end_dt.strftime('–%H:%M')
+    return {
+        'start': start_dt,
+        'time_known': bool(clock),
+        'clock': span,
+        # With no written time the exam stays ahead until its day is over.
+        'last': start_dt if clock else start_dt + dt.timedelta(days=1),
+        'title': str(fact.get('source_title') or '').strip(),
+        'written_at': _parse_instant(fact.get('source_at'))[0],
+    }
+
+
+def _exam_slots(fields, now_dt):
+    """Return (slots, conflict); several slots mean the sources disagree on the day."""
+    time_rule = fields.get('time')
+    clock_text = '' if not time_rule or time_rule.get('conflict') is True else time_rule['versions'][-1].get('value')
+    slots, conflict = [], False
+    for field in ('schedule', 'date'):
+        rule = fields.get(field)
+        if not rule:
+            continue
+        disputed = rule.get('conflict') is True
+        facts = [v for v in rule['versions'] if not v.get('historical')] if disputed else rule['versions'][-1:]
+        found = [slot for slot in (_exam_slot(field, fact, clock_text, now_dt) for fact in facts) if slot]
+        conflict = conflict or (disputed and bool(found))
+        slots.extend(found)
+    if conflict or len(slots) < 2 or slots[0]['start'].date() == slots[1]['start'].date():
+        return (slots if conflict else slots[:1]), conflict
+    # The calendar and a notice name different days: only a proven later source wins.
+    if None in (slots[0]['written_at'], slots[1]['written_at']) or slots[0]['written_at'] == slots[1]['written_at']:
+        return slots, True
+    return [max(slots, key=lambda slot: slot['written_at'])], False
 
 
 def _extract_exam_items(courses, now_ep, tz_info):
-    """Extract verified (non-conflicting) upcoming exams within 7 days from exam_authority."""
+    """List every upcoming exam recorded in exam_authority, nearest first."""
     now_dt = dt.datetime.fromtimestamp(now_ep, tz=tz_info)
     seen = set()
     items = []
@@ -413,68 +452,56 @@ def _extract_exam_items(courses, now_ep, tz_info):
         by_exam = {}
         final_weight = None
         for rule in rules:
-            if not isinstance(rule, dict) or rule.get('conflict') is True:
+            if not isinstance(rule, dict):
                 continue
             versions = rule.get('versions')
-            if not isinstance(versions, list) or not versions:
-                continue
-            latest = versions[-1]
-            if not isinstance(latest, dict):
+            if not isinstance(versions, list) or not versions or not all(isinstance(v, dict) for v in versions):
                 continue
             field = str(rule.get('field') or '').strip()
             exam_name = str(rule.get('exam') or '').strip() or '考试'
-            value = str(latest.get('value') or '').strip()
-            if not value:
-                continue
-            if field == 'final_weight' and final_weight is None:
-                m_pct = _PERCENT_NUM_RE.search(value)
+            if field == 'final_weight' and rule.get('conflict') is not True and final_weight is None:
+                m_pct = _PERCENT_NUM_RE.search(str(versions[-1].get('value') or ''))
                 if m_pct:
-                    try:
-                        final_weight = float(m_pct.group(1))
-                    except ValueError:
-                        pass
-            by_exam.setdefault(exam_name, {})[field] = latest
+                    final_weight = float(m_pct.group(1))
+            by_exam.setdefault(exam_name, {})[field] = rule
 
         for exam_name in sorted(by_exam):
             fields = by_exam[exam_name]
-            due_ep = due_iso = source_title = None
-            field_basis = ''
-            if 'schedule' in fields:
-                sched = fields['schedule']
-                raw_sched = str(sched.get('value') or '').strip()
-                start_part = _RANGE_SPLIT_RE.split(raw_sched, maxsplit=1)[0].strip()
-                ep, _, iso_str = _parse_instant(start_part)
-                if ep is not None:
-                    due_ep, due_iso = ep, iso_str
-                    source_title = str(sched.get('source_title') or '').strip()
-                    field_basis = 'exam_authority.schedule'
-            if due_ep is None and 'date' in fields:
-                date_entry = fields['date']
-                time_val = str(fields['time'].get('value') or '') if 'time' in fields else ''
-                ep, iso_str = _parse_exam_date_value(str(date_entry.get('value') or ''), time_val, now_dt, tz_info)
-                if ep is not None:
-                    due_ep, due_iso = ep, iso_str
-                    source_title = str(date_entry.get('source_title') or '').strip()
-                    field_basis = 'exam_authority.date'
-            if due_ep is None:
+            slots, date_conflict = _exam_slots(fields, now_dt)
+            if not slots or max(slot['last'] for slot in slots) < now_dt:
                 continue
-            delta = due_ep - now_ep
-            if not (0 <= delta <= TIER2_SECONDS):
-                continue
+            slot = min((s for s in slots if s['last'] >= now_dt), key=lambda s: s['start'])
+            due_ep = slot['start'].timestamp()
             dedupe_key = (scope, exam_name, int(round(due_ep)))
             if dedupe_key in seen:
                 continue
             seen.add(dedupe_key)
             weight = final_weight if exam_name == '期末' else None
+            titles = list(dict.fromkeys(s['title'] for s in slots if s['title']))
             reasons = [
-                '来源：考试日程' + (f'《{source_title}》' if source_title else ''),
+                '来源：考试日程' + ''.join(f'《{title}》' for title in titles),
                 '提交状态：不适用（考试日程）',
                 f'期末占比：{_fmt_num(weight)}%' if weight is not None else '权重/分值：未知',
             ]
-            loc_entry = fields.get('location')
-            if isinstance(loc_entry, dict) and loc_entry.get('value'):
-                reasons.append(f"地点：{str(loc_entry['value']).strip()}")
+            if date_conflict:
+                reasons.append('日期：两处说法不一，尚未确认哪个有效')
+            elif not slot['time_known']:
+                reasons.append('时间：来源没有写明具体几点')
+            location = ''
+            loc_rule = fields.get('location')
+            if loc_rule and loc_rule.get('conflict') is not True:
+                location = str(loc_rule['versions'][-1].get('value') or '').strip()
+            if location:
+                reasons.append(f'地点：{location}')
             items.append({
+                'exam': exam_name,
+                'day': slot['start'].date().isoformat(),
+                'clock': slot['clock'],
+                'time_known': slot['time_known'],
+                'date_conflict': date_conflict,
+                'conflict_days': sorted({s['start'].date().isoformat() for s in slots}) if date_conflict else [],
+                'location': location,
+                'headline': '一周内考试' + (f'，占总评 {_fmt_num(weight)}%' if weight is not None else '，先看考规和考试范围'),
                 'key': f'exam:{scope}:{exam_name}:{int(round(due_ep))}',
                 'title': f'{course_name} · {exam_name}',
                 'course_scope': scope,
@@ -482,19 +509,24 @@ def _extract_exam_items(courses, now_ep, tz_info):
                 'tier': 2,
                 'tier_label': TIER2_LABEL,
                 'due_epoch': due_ep,
-                'due_at': due_iso,
+                'due_at': slot['start'].isoformat(),
                 'weight': weight,
                 'submission_state': 'not_applicable',
                 'reasons': reasons,
                 'target_view': 'courses',
                 'target_key': scope,
-                'action_label': '查看课程',
+                'action_label': '看考规',
             })
-    return items
+    return sorted(items, key=_sort_key)
+
+
+def _file_version(label, record):
+    text = f"{label}：ID {record.get('id') or '未知'} · 版本 {str(record.get('version') or '未知')[:8]}"
+    return text + (f" · SHA-256 {record['hash8']}" if record.get('hash8') else '')
 
 
 def _extract_material_items(material_ledger, course_map):
-    """Build at most one Tier 3 summary item per course with replaced or drifted local materials."""
+    """Build at most one summary item per course with replaced or drifted local materials."""
     if not isinstance(material_ledger, dict):
         return []
     ledger_courses = material_ledger.get('courses')
@@ -507,6 +539,7 @@ def _extract_material_items(material_ledger, course_map):
             continue
         replaced_seen = set()
         replaced_names = []
+        files = []
         for change in entry.get('silently_replaced') or ():
             if not isinstance(change, dict):
                 continue
@@ -519,6 +552,8 @@ def _extract_material_items(material_ledger, course_map):
             name = str(new.get('name') or old.get('name') or '未命名课件').strip()
             if name not in replaced_names:
                 replaced_names.append(name)
+            files.append({'name': name, 'change': '老师更新', 'changed_at': new.get('updated_at') or None,
+                          'details': [_file_version('旧', old), _file_version('新', new)]})
 
         drift_seen = set()
         drift_names = []
@@ -532,6 +567,8 @@ def _extract_material_items(material_ledger, course_map):
             name = str(drift.get('name') or '未命名课件').strip()
             if name not in drift_names:
                 drift_names.append(name)
+            files.append({'name': name, 'change': '本机文件和下载时不同', 'changed_at': None,
+                          'details': [_file_version('记录', drift), f"本机 SHA-256 {drift.get('actual_hash8') or '未知'}"]})
 
         if not replaced_seen and not drift_seen:
             continue
@@ -561,6 +598,7 @@ def _extract_material_items(material_ledger, course_map):
             'due_at': None,
             'weight': None,
             'submission_state': 'material_changed',
+            'files': files,
             'reasons': reasons,
             'target_view': 'materials',
             'target_key': scope,
@@ -579,12 +617,13 @@ def _sort_key(item):
     )
 
 
-def build_tonight_priority(tasks, courses, material_ledger=None, *, now=None, last_sync_at=None) -> dict:
-    """Build deterministic 3-tier tonight-priority action card data purely offline."""
-    now_ep, tz_info, generated_at = _resolve_now(now)
+def build_tonight_priority(tasks, courses, material_ledger=None, *, now=None, last_sync_at=None, tz=None) -> dict:
+    """Build deterministic tonight-priority, exam countdown and material-change data purely offline."""
+    now_ep, tz_info, generated_at = _resolve_now(now, tz)
     course_map = _build_course_map(courses)
     sync_at = last_sync_at.strip() if isinstance(last_sync_at, str) and last_sync_at.strip() else None
 
+    resubmit = []
     tier1 = []
     tier2 = []
     needs_attention = []
@@ -595,6 +634,20 @@ def build_tonight_priority(tasks, courses, material_ledger=None, *, now=None, la
             continue
         due_ep, due_iso, due_basis = _extract_due(task)
         weight, weight_kind = _extract_weight(task)
+
+        settled = (str(task.get('status') or 'todo').strip().lower() in ('done', 'archived')
+                   or str(task.get('source_state') or '').strip().lower() in _EXCLUDED_SOURCE_STATES)
+        if needs_resubmission and not settled and (due_ep is None or due_ep < now_ep):
+            # A passed deadline never hides work the teacher has asked for again.
+            resubmit.append(_build_task_item(
+                task, course_map,
+                tier=1, tier_label=RESUBMIT_LABEL if due_ep is not None else NO_DUE_LABEL,
+                due_ep=due_ep, due_iso=due_iso, due_basis=due_basis,
+                weight=weight, weight_kind=weight_kind,
+                state=state, needs_resubmission=True,
+                action_label='去重交',
+            ))
+            continue
 
         if due_ep is None:
             needs_attention.append(_build_task_item(
@@ -636,17 +689,20 @@ def build_tonight_priority(tasks, courses, material_ledger=None, *, now=None, la
                 action_label='查看安排',
             ))
 
-    tier2.extend(_extract_exam_items(courses, now_ep, tz_info))
-    tier3 = _extract_material_items(material_ledger, course_map)
+    exams = _extract_exam_items(courses, now_ep, tz_info)
+    tier2.extend(exam for exam in exams
+                 if not exam['date_conflict'] and exam['due_epoch'] - now_ep <= TIER2_SECONDS)
 
+    resubmit.sort(key=_sort_key)
     tier1.sort(key=_sort_key)
     tier2.sort(key=_sort_key)
-    tier3.sort(key=_sort_key)
+    needs_attention.extend(resubmit[3:])
     needs_attention.sort(key=_sort_key)
 
-    top_items = (tier1 + tier2 + tier3)[:3]
     return {
-        'top_items': top_items,
+        'top_items': (resubmit + tier1 + tier2)[:3],
+        'exams': exams,
+        'material_changes': _extract_material_items(material_ledger, course_map),
         'needs_attention': needs_attention,
         'last_sync_at': sync_at,
         'generated_at': generated_at,

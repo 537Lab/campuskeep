@@ -401,7 +401,7 @@ class TonightPriorityCoreTests(unittest.TestCase):
             'status': 'todo',
         }]
         res = tonight_priority.build_tonight_priority(single_t2, courses, material_ledger=ledger, now=NOW_ISO)
-        self.assertEqual(len(res['top_items']), 3)
+        self.assertEqual(len(res['top_items']), 2)
         self.assertEqual(res['top_items'][0]['key'], 'course_101/assignments/6')
         self.assertEqual(res['top_items'][0]['tier'], 2)
         # Verified exam from course_101 (conflict=False); conflicting course_202 exam must NOT appear
@@ -410,8 +410,8 @@ class TonightPriorityCoreTests(unittest.TestCase):
         self.assertEqual(res['top_items'][1]['weight'], 60.0)
         self.assertEqual(res['top_items'][1]['target_view'], 'courses')
         self.assertFalse(any('course_202' in item['key'] and item['key'].startswith('exam:') for item in res['top_items']))
-        # Tier 3 comes strictly after Tier 2
-        t3 = res['top_items'][2]
+        # Material changes live in dedicated material_changes channel, never displacing top_items
+        t3 = res['material_changes'][0]
         self.assertEqual(t3['tier'], 3)
         self.assertEqual(t3['target_view'], 'materials')
         joined_t3 = ' '.join(t3['reasons'])
@@ -454,9 +454,9 @@ class TonightPriorityCoreTests(unittest.TestCase):
                 for bad in FORBIDDEN_EXAM_ASSERTIONS:
                     self.assertNotIn(bad, item['title'] + ' ' + joined)
 
-        # Also check Tier 3 alone has required schema + wording
+        # Also check Tier 3 material changes channel has required schema + wording
         res_t3 = tonight_priority.build_tonight_priority([], courses, material_ledger=ledger, now=NOW_ISO)
-        t3_items = [x for x in res_t3['top_items'] if x['tier'] == 3]
+        t3_items = [x for x in res_t3['material_changes'] if x['tier'] == 3]
         self.assertEqual(len(t3_items), 2)
         for item in t3_items:
             self.assertEqual(REQUIRED_ITEM_KEYS - set(item.keys()), set())
@@ -559,7 +559,7 @@ class TonightPriorityServerAndUiTests(unittest.TestCase):
             self.assertEqual(tp['canvas_requests'], 0)
             self.assertEqual(tp['last_sync_at'], '2026-12-24T09:15:00Z')
             self.assertTrue(any(item['key'] == 'course_101/assignments/1' for item in tp['top_items']))
-            self.assertTrue(any(item['tier'] == 3 for item in tp['top_items']))
+            self.assertTrue(any(item['tier'] == 3 for item in tp['material_changes']))
 
             # Compact view preserves tonight_priority
             compact = workbench_server.compact_state_view(payload)

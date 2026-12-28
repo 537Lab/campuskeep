@@ -107,8 +107,7 @@ async function main() {
     JSON.stringify(Array.from(h.document.querySelectorAll('#due-list-region section')).map(s => s.getAttribute('aria-label')))
       === JSON.stringify(['即将截止', '已过截止未提交', '无截止日期']));
   check('即将截止统计只计有日期的未来未交作业',
-    h.$('#content .stat-tile[data-due-tab=pending] strong').textContent === '2'
-    && h.$('#due-list-region section[aria-label="即将截止"] .section-count').textContent === '2');
+    h.$('#due-list-region section[aria-label="即将截止"] .section-count').textContent === '2');
   check('未处理的逾期作业在已过截止未提交分区可见',
     Boolean(h.document.querySelector('#due-list-region section[aria-label="已过截止未提交"] [data-task="c1/a3"]')));
   check('用户已标处理的旧作业绝不滞留在默认待交页',

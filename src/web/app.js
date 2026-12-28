@@ -17,6 +17,8 @@
   let courseFiles = {};
   const materialLedgerCache = new Map(); // scope -> { status: 'loading'|'ready'|'error', data, error }
   const materialLedgerExpanded = new Set(); // 按课程记录账本折叠展开态
+  const gradeTargets = new Map(); // scope -> 目标总评（仅本次打开有效）
+  const advancedOpen = new Set(); // 设置页「高级设置」展开态，避免后台重绘时自动收起
   let fileListLimit = 200;
   let fileListContext = '';
   let openTreeScope = null;
@@ -422,12 +424,22 @@
     return /\[optional\]|\(optional\)|\boptional\b|可选|选做/i.test(title);
   }
 
+  // 示例学期由顶部横幅统一标明是演示，每张卡片按正常作业展示倒计时与分数。
+  function isDemoTask(t) {
+    return S?.demo_semester?.interactive === true && t?.demo === true;
+  }
+
+  function needsResubmission(t) {
+    const c = t.canvas_status || {};
+    return Boolean(c.needs_resubmission || c.raw?.redo_request === true);
+  }
+
   function classifyTask(t) {
     const c = t.canvas_status || {};
     const raw = c.raw || {};
     const st = c.state;
     const isManual = t.kind === 'manual';
-    const needsResub = Boolean(c.needs_resubmission || raw.redo_request === true);
+    const needsResub = needsResubmission(t);
     const hasSubmitted = t.task_view?.received ?? c.received ?? (st === 'submitted');
     const isSubmitted = !isManual && hasSubmitted && !needsResub;
     // 用户亲手标记「已处理」或「已归档」后，必须立即移出默认待交页（在「全部」分栏仍可随时查看和恢复）
@@ -446,7 +458,7 @@
     const resolved = isSubmitted || (!isManual && (t.task_view?.source_resolved ?? c.resolved ?? (st === 'graded' && c.grade_visibility === 'visible' && !c.missing)) && !needsResub && !sourceObligation);
     const personalPlan = !isDismissed && (goal !== null || t.personal_progress_explicit || taskStatusRecovery.has(t.key));
     if (resolved) {
-      const receipt = expired || c.current === false ? '已提交记录' : '已提交';
+      const receipt = !isDemoTask(t) && (expired || c.current === false) ? '已提交记录' : '已提交';
       return {
         bucket: personalPlan ? 'upcoming' : isSubmitted ? 'submitted' : 'handled',
         dueMs, goalFirst: activeGoal, isSubmitted, resolved: true, isOverdue: false, isDismissed,
@@ -460,7 +472,7 @@
         goalFirst: activeGoal, needsVerification: review, isSubmitted: false, isOverdue: false, isDismissed,
         pillText: needsResub ? '课程已结束 · 核对重交' : '课程已结束', pillCls: review ? 'is-warn' : ''};
     }
-    const verify = !isManual && (expired || t.canvas_due_state === 'unavailable' ||
+    const verify = !isManual && !isDemoTask(t) && (expired || t.canvas_due_state === 'unavailable' ||
       (t.deadline_authoritative === false && dueMs !== null) ||
       (!sourceObligation && (t.task_view?.needs_verification || st === 'unknown' || c.current === false)));
     const outside = !sourceObligation && !verify && (optional || isNonCanvasSubmit) && isOverdue;
@@ -515,7 +527,7 @@
     if (t.kind === 'manual') return info.dueMs === null ? '未设日期' : `目标 ${fmtDate(info.dueMs)}`;
     const date = info.recordedDueMs ?? info.dueMs;
     if (date === null) return info.needsVerification || t.canvas_due_state === 'unavailable' ? '截止时间待确认' : '无截止日期';
-    return `${info.needsVerification || t.deadline_authoritative === false ? '上次记录' : '截止'} ${fmtDate(date)}`;
+    return `${info.needsVerification || (t.deadline_authoritative === false && !isDemoTask(t)) ? '上次记录' : '截止'} ${fmtDate(date)}`;
   }
 
   function countdownBadge(t, info) {
@@ -1739,11 +1751,14 @@
     const tomorrow = midnight(1);
     const nextMonday = midnight(8 - (now.getDay() || 7));
     const horizon = midnight(7);
-    const today = [], week = [], next = [], upcoming = [], overdue = [], verify = [], undated = [], plans = [];
-    let datedCount = 0;
+    const redo = [], today = [], week = [], next = [], upcoming = [], overdue = [], verify = [], undated = [], plans = [];
     const time = ({info}) => info.goalFirst ?? info.dueMs ?? Infinity;
     for (const item of items) {
       const {info} = item;
+      // 老师要求重交的作业即使已过截止或日期待核实，也必须排在最前面。
+      if (needsResubmission(item.t) && !info.isDismissed && (info.bucket === 'overdue' || info.needsVerification)) {
+        redo.push(item); continue;
+      }
       if (info.bucket === 'overdue') overdue.push(item);
       if (info.bucket !== 'upcoming') continue;
       if (!info.goalFirst && (info.resolved || item.t.course_completed && !info.needsVerification)) {
@@ -1752,7 +1767,6 @@
       const at = time(item);
       const demoMs = (S?.demo_semester && item.t?.demo && info.dueMs === null) ? (info.recordedDueMs ?? null) : null;
       const effectiveAt = at < Infinity ? at : (demoMs ?? Infinity);
-      if ((info.dueMs !== null || demoMs !== null) && !info.resolved) datedCount++;
       if (effectiveAt < tomorrow) today.push(item);
       else if (effectiveAt < nextMonday) week.push(item);
       else if (effectiveAt < horizon) next.push(item);
@@ -1766,16 +1780,35 @@
     const sections = near.some((x) => x.info.goalFirst || x.t.kind === 'manual')
       ? [['今天', today], ['本周稍后', week], ['下周', next], ['即将截止', upcoming]]
       : [['即将截止', [...near, ...upcoming]]];
+    sections.unshift(['老师要求重交', redo]);
     sections.push([overdueLabel, overdue], ['待核实', verify], ['个人计划', plans], ['无截止日期', undated]);
     for (const [, rows] of sections) rows.sort(rows === overdue ? (a, b) => b.info.dueMs - a.info.dueMs : byTime);
-    return {sections, datedCount, overdue, overdueLabel, todayCount: today.length, weekCount: today.length + week.length};
+    return {sections, overdue};
   }
+
+  const EXAM_FIELDS = { mode: '形式', a4: 'A4 纸', calculator: '计算器', schedule: '日程', date: '日期',
+    time: '时间', location: '地点', final_weight: '期末占比', assignment_weight: '作业占比' };
 
   function renderExamAuthority(course, expanded) {
     const rules = Array.isArray(course?.exam_authority) ? course.exam_authority : [];
     if (!rules.length) return '';
-    const labels = { mode: '形式', a4: 'A4 纸', calculator: '计算器', schedule: '日程', date: '日期',
-      time: '时间', location: '地点', final_weight: '期末占比', assignment_weight: '作业占比' };
+    const kinds = { syllabus: '大纲', announcements: '公告', assignments: '作业说明', calendar: '日历', calendar_events: '日历' };
+    // 每个说法都带上原句、来源标题与时间，方便学生自己对照。
+    const versionHtml = (rule, v) => {
+      const value = rule.field === 'schedule' ? String(v.value || '').split(' – ').map(fmtFullDate).join(' – ') : (v.value || '未提供');
+      const when = v.source_at ? `发布于 ${fmtFullDate(v.source_at)}` : v.first_seen ? `${fmtFullDate(v.first_seen)} 首次记录` : '';
+      return `<div>${E(value)}
+        ${v.quote && v.quote !== v.value ? `<q>${E(v.quote)}</q>` : ''}
+        <span>来源：《${E(v.source_title || '未注明')}》${when ? ' · ' + E(when) : ''}${v.observed_at ? ' · 记录于 ' + E(fmtFullDate(v.observed_at)) : ''}</span>
+        ${/^https:\/\//.test(v.source_url || '') ? `<a href="${E(v.source_url)}" target="_blank" rel="noopener noreferrer">看原文</a>` : ''}
+      </div>`;
+    };
+    const updateText = (rule) => {
+      const latest = rule.versions[rule.versions.length - 1];
+      const day = rule.updated_at ? new Date(rule.updated_at) : null;
+      const date = day && !Number.isNaN(day.getTime()) ? `${day.getMonth() + 1}月${day.getDate()}日` : '';
+      return `${date}${kinds[latest.kind] || '来源'}更新`;
+    };
     const missingTokens = new Set(['', '未提供', '未知', '待定', '?', '—', '-']);
     const isRuleMissing = (rule) => {
       const versions = Array.isArray(rule?.versions) ? rule.versions : [];
@@ -1805,9 +1838,10 @@
       }
     }
     const compactText = summaryVals.join(' · ') || `${rules.length} 项规则`;
+    const updated = rules.filter((rule) => !rule?.conflict && rule?.status === 'updated');
     const statusCue = hasConflict
       ? ' · 有冲突，请核对原文'
-      : (hasMissing ? ' · 关键项待补充' : ' · 展开详情');
+      : (hasMissing ? ' · 关键项待补充' : updated.length ? ` · ${updateText(updated[0])}` : ' · 展开详情');
     const shouldOpen = hasIssue;
 
     return `<details class="fact-box exam-authority-card${hasIssue ? ' has-issue' : ''}" ${shouldOpen ? 'open' : ''}>
@@ -1818,15 +1852,17 @@
       <div class="exam-authority-body">
         <span class="exam-authority-note">本次未重新联网，以上次同步记录为准；重要考规请核对课程原文。</span>
         ${rules.map(rule => {
-          const versions = Array.isArray(rule?.versions) ? rule.versions : [];
+          const all = Array.isArray(rule?.versions) ? rule.versions : [];
+          const versions = rule?.conflict ? all.filter((v) => !v.historical) : all;
           const missing = isRuleMissing(rule);
+          const isUpdated = !rule.conflict && versions.length > 1;
           return `<div class="exam-authority-row${rule.conflict ? ' is-conflict' : (missing ? ' is-missing' : '')}">
-            <strong>${E(rule.exam || '考试')} · ${E(labels[rule.field] || rule.field || '规则')}</strong>
-            ${rule.conflict ? ' <span class="pill is-danger">记录冲突，请核对原文</span>' : (missing ? ' <span class="pill is-warn">关键项缺失</span>' : '')}
+            <strong>${E([rule.exam, EXAM_FIELDS[rule.field] || rule.field || '规则'].filter(Boolean).join(' · '))}</strong>
+            ${rule.conflict ? ' <span class="pill is-danger">记录冲突，请核对原文</span>'
+              : missing ? ' <span class="pill is-warn">关键项缺失</span>'
+              : isUpdated ? ` <span class="pill is-primary">${E(updateText(rule))}，以最后一条为准</span>` : ''}
             ${versions.length
-              ? versions.map(v => `<div>${E(v.value || '未提供')}
-                  <span>来源：《${E(v.source_title || '未注明')}》${v.source_at ? ' · ' + E(fmtFullDate(v.source_at)) : ''}${v.observed_at ? ' · 记录于 ' + E(fmtFullDate(v.observed_at)) : ''}</span>
-                </div>`).join(rule.conflict ? '<div class="exam-vs">或</div>' : '<div class="exam-vs">↓ 更新记录</div>')
+              ? versions.map((v) => versionHtml(rule, v)).join(`<div class="exam-vs">${rule.conflict ? '或（无法判断先后）' : '↓ 更新为'}</div>`)
               : '<div>暂未提供具体内容，请核对课程大纲或公告。</div>'}
           </div>`;
         }).join('')}
@@ -1883,6 +1919,139 @@
     navigateTo('due');
   }
 
+  function buildFoldEl(label, lines, className) {
+    const fold = document.createElement('details');
+    fold.className = className;
+    const summary = document.createElement('summary');
+    summary.textContent = label;
+    fold.appendChild(summary);
+    const list = document.createElement('ul');
+    for (const line of lines) {
+      const li = document.createElement('li');
+      li.textContent = String(line);
+      list.appendChild(li);
+    }
+    fold.appendChild(list);
+    return fold;
+  }
+
+  // 考试日期按课程时区给出，直接用年月日计算，避免浏览器时区把它挪到另一天。
+  function examDayParts(day) {
+    const [year, month, date] = String(day || '').split('-').map(Number);
+    const now = new Date();
+    return {
+      label: `${month}月${date}日`,
+      weekday: '周' + '日一二三四五六'[new Date(year, month - 1, date).getDay()],
+      left: Math.round((Date.UTC(year, month - 1, date) - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000),
+    };
+  }
+
+  function examWhenText(exam) {
+    const { label, weekday } = examDayParts(exam.day);
+    return `${label} ${weekday} ${exam.clock || '时间待定'}`;
+  }
+
+  // 顶部考试带：列出全部未来考试，不受 7 天限制。
+  function mountExamBand(tp) {
+    const slot = $('#exam-band-slot');
+    if (!slot) return;
+    while (slot.firstChild) slot.removeChild(slot.firstChild);
+    const exams = Array.isArray(tp?.exams) ? tp.exams : [];
+    slot.hidden = !exams.length;
+    for (const exam of exams) {
+      const { left } = examDayParts(exam.day);
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = `exam-chip${exam.date_conflict ? ' is-conflict' : left <= 7 ? ' is-near' : ''}`;
+      chip.setAttribute('data-exam-key', String(exam.key || ''));
+      const name = document.createElement('strong');
+      name.textContent = `${String(exam.course_name || '').split(' · ').pop()}${exam.exam || '考试'}`;
+      const count = document.createElement('span');
+      count.className = 'exam-chip-count';
+      const days = left <= 0 ? '就是今天' : left === 1 ? '就在明天' : `还剩 ${left} 天`;
+      const weight = Number.isFinite(exam.weight) ? ` · 占 ${fmtScoreNum(exam.weight)}%` : '';
+      const dates = (exam.conflict_days || []).map((day) => examDayParts(day).label);
+      count.textContent = !exam.date_conflict ? days + weight
+        : dates.length > 1 ? '日期说法不一，请核对' : '时间说法不一，请核对';
+      const when = document.createElement('small');
+      when.textContent = exam.date_conflict && dates.length > 1 ? dates.join(' 或 ') : examWhenText(exam);
+      chip.appendChild(name);
+      chip.appendChild(count);
+      chip.appendChild(when);
+      chip.addEventListener('click', () => navigateTonightItem(exam, chip));
+      slot.appendChild(chip);
+    }
+  }
+
+  // 首页次要提醒：考规变更、课件变更各占一行，不与前三件事抢位置。
+  function mountHomeNotes(tp) {
+    const slot = $('#home-notes-slot');
+    if (!slot) return;
+    while (slot.firstChild) slot.removeChild(slot.firstChild);
+
+    const changed = [];
+    for (const course of courses()) {
+      const rules = (Array.isArray(course.exam_authority) ? course.exam_authority : [])
+        .filter((rule) => rule?.conflict || rule?.status === 'updated');
+      if (!rules.length) continue;
+      const text = rules.map((rule) => `${rule.exam || ''}${EXAM_FIELDS[rule.field] || '规则'}${rule.conflict ? '说法不一' : '有更新'}`);
+      changed.push({ scope: scopeOf(course), text: `${courseCode(course)} ${text.slice(0, 2).join('、')}${text.length > 2 ? `等 ${text.length} 处` : ''}` });
+    }
+    if (changed.length) {
+      const line = document.createElement('p');
+      line.className = 'home-note';
+      const label = document.createElement('strong');
+      label.textContent = '考规变更';
+      line.appendChild(label);
+      for (const entry of changed) {
+        const link = document.createElement('a');
+        link.setAttribute('href', `#course?id=${encodeURIComponent(entry.scope)}`);
+        link.textContent = entry.text;
+        line.appendChild(link);
+      }
+      slot.appendChild(line);
+    }
+
+    const groups = Array.isArray(tp?.material_changes) ? tp.material_changes : [];
+    const files = groups.flatMap((group) => Array.isArray(group.files) ? group.files : []);
+    if (files.length) {
+      const fileText = (file) => `${file.name}（${file.change}${file.changed_at ? ' ' + fmtDate(file.changed_at) : ''}）`;
+      const fold = document.createElement('details');
+      fold.className = 'home-note';
+      const summary = document.createElement('summary');
+      const label = document.createElement('strong');
+      label.textContent = '老师改了什么课件';
+      const brief = document.createElement('span');
+      const first = files.find((file) => file.changed_at) || files[0];
+      brief.textContent = fileText(first) + (files.length > 1 ? ` 等 ${files.length} 个` : '');
+      summary.appendChild(label);
+      summary.appendChild(brief);
+      fold.appendChild(summary);
+      for (const group of groups) {
+        const row = document.createElement('div');
+        row.className = 'home-note-group';
+        const lines = (group.files || []).map(fileText);
+        const technical = (group.files || []).flatMap((file) => [file.name, ...(file.details || [])]);
+        const title = document.createElement('strong');
+        title.textContent = String(group.course_name || '');
+        const text = document.createElement('span');
+        text.textContent = lines.join('；');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-xs btn-soft';
+        btn.textContent = '核对课件';
+        btn.addEventListener('click', () => navigateTonightItem(group, btn));
+        row.appendChild(title);
+        row.appendChild(text);
+        row.appendChild(btn);
+        row.appendChild(buildFoldEl('详情', [...technical, ...(group.reasons || [])], 'tonight-why'));
+        fold.appendChild(row);
+      }
+      slot.appendChild(fold);
+    }
+    slot.hidden = !changed.length && !files.length;
+  }
+
   function buildTonightRowEl(item, isAttention) {
     const row = document.createElement('article');
     const tierNum = item?.tier === 1 || item?.tier === 2 || item?.tier === 3 ? item.tier : 0;
@@ -1894,11 +2063,6 @@
 
     const topLine = document.createElement('div');
     topLine.className = 'tonight-item-head';
-
-    const badge = document.createElement('span');
-    badge.className = isAttention ? 'tonight-tier-badge is-attention' : `tonight-tier-badge is-tier-${tierNum}`;
-    badge.textContent = String(item?.tier_label || (isAttention ? '待确认' : '优先级'));
-    topLine.appendChild(badge);
 
     if (item?.course_name) {
       const courseChip = document.createElement('span');
@@ -1915,26 +2079,20 @@
     if (item?.due_at || item?.due_epoch != null) {
       const dueEl = document.createElement('span');
       dueEl.className = 'tonight-due';
-      const dueSrc = item.due_at || item.due_epoch;
-      dueEl.textContent = fmtDate(dueSrc);
+      dueEl.textContent = item.day ? examWhenText(item) : fmtDate(item.due_at || item.due_epoch);
       topLine.appendChild(dueEl);
     }
 
     main.appendChild(topLine);
 
-    const reasons = Array.isArray(item?.reasons) ? item.reasons : [];
-    if (reasons.length) {
-      const reasonsWrap = document.createElement('div');
-      reasonsWrap.className = 'tonight-reasons';
-      for (const reason of reasons) {
-        if (!reason) continue;
-        const tag = document.createElement('span');
-        tag.className = 'tonight-reason-tag';
-        tag.textContent = String(reason);
-        reasonsWrap.appendChild(tag);
-      }
-      main.appendChild(reasonsWrap);
-    }
+    const headline = document.createElement('p');
+    headline.className = 'tonight-headline';
+    headline.textContent = String(item?.headline || item?.tier_label || '');
+    main.appendChild(headline);
+
+    // 判断依据只在需要追问时展开，默认每行只有一句大白话。
+    const reasons = [item?.headline && item?.tier_label, ...(Array.isArray(item?.reasons) ? item.reasons : [])].filter(Boolean);
+    if (reasons.length) main.appendChild(buildFoldEl('为什么？', reasons, 'tonight-why'));
 
     row.appendChild(main);
 
@@ -1957,6 +2115,8 @@
     if (!slot) return;
     while (slot.firstChild) slot.removeChild(slot.firstChild);
     const tp = S?.tonight_priority;
+    mountExamBand(tp);
+    mountHomeNotes(tp);
     if (!tp || typeof tp !== 'object') {
       slot.hidden = true;
       return;
@@ -2028,7 +2188,7 @@
       return true;
     }).map((t) => ({ t, info: classifyTask(t) }));
 
-    const {sections, datedCount, overdue, overdueLabel, todayCount, weekCount} = pendingSections(filtered);
+    const {sections, overdue} = pendingSections(filtered);
     const pending = sections.flatMap(([, rows]) => rows);
     const submitted = filtered
       .filter((x) => x.info.isSubmitted)
@@ -2065,25 +2225,12 @@
         : '<div class="empty-card"><strong>暂无作业</strong></div>';
     }
 
-    const summaryHtml = `
-      <button type="button" class="stat-tile is-primary" data-show-plans>
-        <span class="stat-tile-head">今日待办<small class="stat-tile-note">本周共 ${weekCount} 项</small></span>
-        <strong>${todayCount}</strong>
-      </button>
-      <button type="button" class="stat-tile" data-due-tab="pending">
-        <span>即将截止</span>
-        <strong>${datedCount}</strong>
-      </button>
-      <button type="button" class="stat-tile${overdue.length ? ' is-danger' : ''}" data-scroll-overdue>
-        <span>${overdueLabel}</span>
-        <strong>${overdue.length}</strong>
-      </button>`;
     const tabsHtml = [
       ['pending', '待办', pending.length], ['submitted', '已提交', submitted.length],
       ['graded', '已评分', graded.length], ['all', '全部', filtered.length],
     ].map(([key, label, count]) => `<button type="button" data-due-tab="${key}" class="${dueTab === key ? 'selected' : ''}">${label} <small>${count}</small></button>`).join('');
     return {
-      summaryHtml, tabsHtml, listHtml,
+      tabsHtml, listHtml,
       title: '待交',
       contextBadge: S?.demo_semester ? { text: '演示模式' } : null,
       actionsHtml: `<button type="button" class="btn btn-primary" data-new-task>+ 待办</button>`,
@@ -2091,10 +2238,9 @@
         ${renderStaleSyncBanner()}
         ${renderOnboardingBanner()}
         ${renderUndoBanner()}
+        <section id="exam-band-slot" class="exam-band" aria-label="考试倒计时" hidden></section>
         <section id="tonight-priority-slot" aria-label="今晚先做什么"></section>
-        <section class="summary-strip" aria-label="关键统计">
-          ${summaryHtml}
-        </section>
+        <section id="home-notes-slot" class="home-notes" aria-label="考规与课件变更" hidden></section>
 
         <div class="toolbar-wrap">
           <div class="toolbar">
@@ -2115,8 +2261,6 @@
           </div>
         </div>
 
-        ${courses().filter(c => !dueCourseFilter || scopeOf(c) === dueCourseFilter)
-          .map(c => renderExamAuthority(c, !!dueCourseFilter)).join('')}
         <div id="due-list-region">${listHtml}</div>
       `,
     };
@@ -2554,9 +2698,60 @@
     if (c?.state !== 'graded' || c.grade_visibility !== 'visible') return null;
     const { score, grade } = c.raw || {};
     if (!grade && !Number.isFinite(score)) return null;
-    const expired = c.current === false || (c.current_until != null && Date.now() > c.current_until * 1000);
+    const demo = isDemoTask(t);
+    const expired = !demo && (c.current === false || (c.current_until != null && Date.now() > c.current_until * 1000));
     const prefix = expired ? '上次 ' : '';
-    return { score, current: c.current === true && !expired, prefix, text: prefix + (grade || `${fmtScoreNum(score)} 分`) };
+    return { score, current: demo || (c.current === true && !expired), prefix, text: prefix + (grade || `${fmtScoreNum(score)} 分`) };
+  }
+
+  // 目标分反推：只在每组权重、计分规则都明确时计算，否则返回说不清的原因。
+  function gradeTargetModel(groups, { problem, useWeights, historical }) {
+    if (problem) return { problem };
+    if (!useWeights) return { problem: '课程没有按分组计算总评，无法倒推期末。' };
+    if (groups.some((g) => g.rules?.drop_lowest > 0 || g.rules?.drop_highest > 0)) return { problem: '课程设有剔除最高或最低分的计分规则。' };
+    if (groups.some((g) => !Number.isFinite(g.weight) || g.weight < 0)) return { problem: '部分分组缺少有效权重。' };
+    const sum = groups.reduce((n, g) => n + g.weight, 0);
+    if (Math.abs(sum - 100) > 0.5) return { problem: `各分组权重合计 ${fmtScoreNum(sum)}%，不是 100%。` };
+    if (historical) return { problem: `${historical} 项成绩未确认是否最新，请先同步。` };
+    const finals = groups.filter((g) => /期末|\bfinals?\b/i.test(g.name || '')
+      && !/期中|mid-?term|项目|论文|报告|展示|作业|project|paper|report|presentation|essay/i.test(g.name));
+    if (finals.length !== 1 || !finals[0].weight) return { problem: '没有找到单独的期末考试分组。' };
+    if (finals[0].possible > 0) return { problem: '期末分组已经有成绩。' };
+    const counted = groups.filter((g) => g.possible > 0 && g.weight > 0);
+    if (!counted.length) return { problem: '还没有计入总评的分数。' };
+    const countedWeight = counted.reduce((n, g) => n + g.weight, 0);
+    const average = counted.reduce((n, g) => n + g.earned / g.possible * g.weight, 0) / countedWeight;
+    const finalWeight = finals[0].weight;
+    const waiting = groups.filter((g) => g !== finals[0] && g.weight > 0 && !(g.possible > 0));
+    return { average, finalWeight, base: average * (sum - finalWeight), waiting: waiting.map((g) => `「${g.name}」`).join('、') };
+  }
+
+  function gradeTargetText(base, finalWeight, target) {
+    if (!Number.isFinite(target) || target < 0 || target > 100) return '请输入 0 到 100 之间的目标总评。';
+    // 先抹掉浮点误差再向上取一位小数，避免把刚好够说成差 0.1 分。
+    const needed = Math.ceil(Number(((target - base) / finalWeight * 1000).toFixed(6))) / 10;
+    if (needed > 100) return `期末满分也只能到约 ${fmtScoreNum(Number((base + finalWeight).toFixed(1)))}%，达不到 ${fmtScoreNum(target)}%`;
+    if (needed <= 0) return `其他部分保持现在的水平，总评就已达到 ${fmtScoreNum(target)}%`;
+    return `期末至少需考 ${fmtScoreNum(needed)} 分`;
+  }
+
+  function renderGradeTargetHtml(sc, model) {
+    if (model.problem) {
+      return `<section class="section-card grade-target" aria-label="目标总评">
+        <div class="section-head"><h2>目标总评</h2></div>
+        <p class="grade-note">无法可靠估算：${E(model.problem)}</p>
+      </section>`;
+    }
+    const target = gradeTargets.get(sc) ?? 85;
+    return `<section class="section-card grade-target" aria-label="目标总评" data-grade-target="${E(sc)}" data-target-base="${model.base}" data-target-final="${model.finalWeight}">
+      <div class="section-head"><h2>目标总评</h2><span class="pill">期末占 ${fmtScoreNum(model.finalWeight)}%</span></div>
+      <div class="grade-target-row">
+        <input type="range" min="0" max="100" step="1" value="${target}" aria-label="拖动设置目标总评">
+        <label><input type="number" min="0" max="100" step="0.5" value="${target}" aria-label="输入目标总评"> %</label>
+      </div>
+      <output class="grade-target-result" aria-live="polite">${E(gradeTargetText(model.base, model.finalWeight, target))}</output>
+      <p class="grade-note">按百分制计算，假设已出分的部分保持目前平均 ${(model.average * 100).toFixed(1)}%${model.waiting ? `，还没出分的${E(model.waiting)}也按这个平均算` : ''}。只供参考，以 Canvas 为准。</p>
+    </section>`;
   }
 
   function renderCourseGradesHtml(course, cTasks, released) {
@@ -2632,6 +2827,7 @@
         </div>
       </section>
       ${official.length ? `<div class="grade-note${problem ? ' notice-banner is-warn' : ''}">${E(description)}${historical ? ` ${historical} 项未确认时效的记录未计入。` : ''}</div>` : ''}
+      ${renderGradeTargetHtml(scopeOf(course), gradeTargetModel(groups, { problem, useWeights, historical }))}
 
       ${base ? `
         <section class="section-card">
@@ -2662,7 +2858,7 @@
           <div class="section-head">
             <div class="section-title-wrap">
               <h2>${E(g.name)}</h2>
-              ${showWeight && Number.isFinite(g.weight) ? `<span class="pill">占比 ${fmtScoreNum(g.weight)}%</span>` : ''}
+              ${showWeight && Number.isFinite(g.weight) ? `<span class="pill">本组占 ${fmtScoreNum(g.weight)}%</span>` : ''}
             </div>
             <span class="section-count">${g.items.length}</span>
           </div>
@@ -2686,15 +2882,18 @@
     `;
   }
 
-  function renderMaterialLedgerItem(item) {
-    const name = item?.name || '未命名';
-    const id = item?.id ?? '?';
-    const ver = item?.version ? String(item.version).slice(0, 8) : '';
-    const hash8 = item?.hash8 ? String(item.hash8) : '';
-    const parts = [`${name}（ID ${id}`];
-    if (ver) parts.push(`版本 ${ver}`);
-    if (hash8) parts.push(`SHA-256 ${hash8}`);
-    return parts.join(' · ') + '）';
+  // 默认只写文件名和变更时间；文件 ID、版本号和 SHA-256 收进详情。
+  function renderMaterialLedgerRow(item, text, technical) {
+    const when = ts(item?.updated_at) !== null ? ` · ${fmtDate(item.updated_at)}` : '';
+    return `<li><strong>${E(item?.name || '未命名')}</strong> ${E(text + when)}
+      <details class="tonight-why"><summary>详情</summary><ul>${technical.map((line) => `<li>${E(line)}</li>`).join('')}</ul></details></li>`;
+  }
+
+  function materialLedgerIds(label, item) {
+    const parts = [`${label}：${item?.name || '未命名'}`, `ID ${item?.id ?? '?'}`];
+    if (item?.version) parts.push(`版本 ${String(item.version).slice(0, 8)}`);
+    if (item?.hash8) parts.push(`SHA-256 ${item.hash8}`);
+    return parts.join(' · ');
   }
 
   function renderMaterialLedgerCard(sc) {
@@ -2732,7 +2931,7 @@
             <strong>疑似静默替换（${replaced.length}）</strong>
             <ul class="material-ledger-list">${replaced.map((c) => {
               const reason = replaceReasons[c?.reason] || (c?.reason ? String(c.reason) : '版本变动');
-              return `<li>[${E(reason)}] 旧：${E(renderMaterialLedgerItem(c?.old))} → 新：${E(renderMaterialLedgerItem(c?.new))}</li>`;
+              return renderMaterialLedgerRow(c?.new, reason, [materialLedgerIds('旧', c?.old), materialLedgerIds('新', c?.new)]);
             }).join('')}</ul>
           </section>`);
         }
@@ -2740,7 +2939,7 @@
           sections.push(`<section class="material-ledger-section">
             <strong>本地批注/文件差异（${drifts.length}）</strong>
             <ul class="material-ledger-list">${drifts.map((item) =>
-              `<li>${E(renderMaterialLedgerItem(item))} → 本地 SHA-256 ${E(item?.actual_hash8 || '未知')}</li>`
+              renderMaterialLedgerRow(item, '本机文件和下载时不同', [materialLedgerIds('记录', item), `本机 SHA-256 ${item?.actual_hash8 || '未知'}`])
             ).join('')}</ul>
           </section>`);
         }
@@ -2749,7 +2948,7 @@
             <strong>缺失本地副本（${missing.length}）</strong>
             <ul class="material-ledger-list">${missing.map((item) => {
               const reason = missingReasons[item?.reason] || (item?.reason ? String(item.reason) : '本地缺失');
-              return `<li>${E(renderMaterialLedgerItem(item))} · ${E(reason)}</li>`;
+              return renderMaterialLedgerRow(item, reason, [materialLedgerIds('记录', item)]);
             }).join('')}</ul>
           </section>`);
         }
@@ -2821,7 +3020,7 @@
     return {
       title: courseFullTitle(c),
       contextBadge: { text: courseCode(c) },
-      actionsHtml: `<a class="btn btn-soft" href="/api/course-cheatsheet.html?course=${E(encodeURIComponent(sc))}" target="_blank" rel="noopener noreferrer">打印 A4 复习纸</a><a class="btn btn-ghost btn-sm" href="/api/course-cheatsheet.md?course=${E(encodeURIComponent(sc))}" download>导出 .md 底稿</a><button type="button" class="btn btn-primary" data-new-task="${E(sc)}">+ 待办</button>`,
+      actionsHtml: `<a class="btn btn-soft" href="/api/course-cheatsheet.html?course=${E(encodeURIComponent(sc))}" target="_blank" rel="noopener noreferrer">考前须知单</a><details class="more-menu"><summary class="btn btn-ghost btn-sm">更多</summary><a class="btn btn-soft btn-sm" href="/api/course-cheatsheet.md?course=${E(encodeURIComponent(sc))}" download>导出 .md 底稿</a></details><button type="button" class="btn btn-primary" data-new-task="${E(sc)}">+ 待办</button>`,
       html: `
         <div class="segmented">
           <a href="#course?id=${E(encodeURIComponent(sc))}&tab=due" class="${subTab === 'due' ? 'selected' : ''}">作业 <small>${cPending.length}/${cTasks.length}</small></a>
@@ -2925,14 +3124,20 @@
             <span class="pill is-good">${availFiles}/${totalFiles} 本机已缓存</span>
           </div>
           ${!S?.demo_semester ? `
+            <div class="option-grid-2">
+              <button type="button" class="option-card${mode !== 'manual' ? ' selected' : ''}" data-set-auto-sync="auto" data-sync-interval="120"><span>自动${mode === 'launch' ? '（仅打开时）' : mode === 'periodic' ? `（每 ${iv < 120 ? `${iv} 分钟` : `${iv / 60} 小时`}）` : ''}</span>${mode !== 'manual' ? '<span>✓</span>' : ''}</button>
+              <button type="button" class="option-card${mode === 'manual' ? ' selected' : ''}" data-set-auto-sync="manual" data-sync-interval="120"><span>仅手动</span>${mode === 'manual' ? '<span>✓</span>' : ''}</button>
+            </div>
+            <details class="advanced-settings" data-advanced="sync"${advancedOpen.has('sync') ? ' open' : ''}>
+            <summary>高级设置</summary>
             <div class="option-grid-3">
               <button type="button" class="option-card${isPer(30) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="30"><span>打开 + 每 30 分钟</span>${isPer(30) ? '<span>✓</span>' : ''}</button>
               <button type="button" class="option-card${isPer(60) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="60"><span>打开 + 每 60 分钟</span>${isPer(60) ? '<span>✓</span>' : ''}</button>
               <button type="button" class="option-card${isPer(120) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="120"><span>打开 + 每 2 小时</span>${isPer(120) ? '<span>✓</span>' : ''}</button>
               <button type="button" class="option-card${isPer(240) ? ' selected' : ''}" data-set-auto-sync="periodic" data-sync-interval="240"><span>打开 + 每 4 小时</span>${isPer(240) ? '<span>✓</span>' : ''}</button>
               <button type="button" class="option-card${mode === 'launch' ? ' selected' : ''}" data-set-auto-sync="launch" data-sync-interval="120"><span>仅打开时同步</span>${mode === 'launch' ? '<span>✓</span>' : ''}</button>
-              <button type="button" class="option-card${mode === 'manual' ? ' selected' : ''}" data-set-auto-sync="manual" data-sync-interval="120"><span>仅手动</span>${mode === 'manual' ? '<span>✓</span>' : ''}</button>
             </div>
+            </details>
           ` : '<p class="meta">演示模式</p>'}
           <div class="row-actions">
             <label class="filter-chip${autoDl ? ' selected' : ''}">
@@ -3298,6 +3503,33 @@
 
             ${(() => {
               const curModelVal = aiSettingsDraft?.model ?? (ai.model || activeOauthMeta?.default_model || '');
+              return modelChips.length ? `<div class="chip-strip">
+                ${modelChips.map((m) => `<button type="button" class="filter-chip${curModelVal === m ? ' selected' : ''}" data-pick-ai-model="${E(m)}">${E(m)}</button>`).join('')}
+              </div>` : '';
+            })()}
+
+            <div class="field-group">
+              <label>输出内容</label>
+              <input type="hidden" name="content_mode" value="${E(contentMode)}">
+              <div class="option-grid-3">
+                <button type="button" class="option-card${contentMode === 'both' ? ' selected' : ''}" data-ai-content-mode="both"><span>总结 + 翻译</span>${contentMode === 'both' ? '<span>✓</span>' : ''}</button>
+                <button type="button" class="option-card${contentMode === 'summary' ? ' selected' : ''}" data-ai-content-mode="summary"><span>仅总结</span>${contentMode === 'summary' ? '<span>✓</span>' : ''}</button>
+                <button type="button" class="option-card${contentMode === 'translate' ? ' selected' : ''}" data-ai-content-mode="translate"><span>仅翻译</span>${contentMode === 'translate' ? '<span>✓</span>' : ''}</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label>触发方式</label>
+              <input type="hidden" name="summary_mode" value="${E(summaryMode)}">
+              <div class="option-grid-2">
+                <button type="button" class="option-card${summaryMode.startsWith('manual') ? ' selected' : ''}" data-ai-trigger="manual"><span>手动</span></button>
+                <button type="button" class="option-card${summaryMode.startsWith('auto') ? ' selected' : ''}" data-ai-trigger="auto"><span>自动</span></button>
+              </div>
+            </div>
+
+            <details class="advanced-settings" data-advanced="ai"${advancedOpen.has('ai') ? ' open' : ''}>
+            <summary>高级设置</summary>
+            ${(() => {
               const eff = aiSettingsDraft?.reasoning_effort ?? (ai.reasoning_effort || 'auto');
               const tier = aiSettingsDraft?.service_tier ?? (ai.service_tier || 'default');
               const effOpts = [
@@ -3305,9 +3537,6 @@
                 ['medium', '中'], ['high', '高'], ['xhigh', '极高'],
               ];
               return `
-                ${modelChips.length ? `<div class="chip-strip">
-                  ${modelChips.map((m) => `<button type="button" class="filter-chip${curModelVal === m ? ' selected' : ''}" data-pick-ai-model="${E(m)}">${E(m)}</button>`).join('')}
-                </div>` : ''}
                 <div class="field-group">
                   <label>思考强度</label>
                   <input type="hidden" name="reasoning_effort" value="${E(eff)}">
@@ -3327,18 +3556,7 @@
             })()}
 
             <div class="field-group">
-              <label>输出内容</label>
-              <input type="hidden" name="content_mode" value="${E(contentMode)}">
-              <div class="option-grid-3">
-                <button type="button" class="option-card${contentMode === 'both' ? ' selected' : ''}" data-ai-content-mode="both"><span>总结 + 翻译</span>${contentMode === 'both' ? '<span>✓</span>' : ''}</button>
-                <button type="button" class="option-card${contentMode === 'summary' ? ' selected' : ''}" data-ai-content-mode="summary"><span>仅总结</span>${contentMode === 'summary' ? '<span>✓</span>' : ''}</button>
-                <button type="button" class="option-card${contentMode === 'translate' ? ' selected' : ''}" data-ai-content-mode="translate"><span>仅翻译</span>${contentMode === 'translate' ? '<span>✓</span>' : ''}</button>
-              </div>
-            </div>
-
-            <div class="field-group">
-              <label>触发方式</label>
-              <input type="hidden" name="summary_mode" value="${E(summaryMode)}">
+              <label>触发范围</label>
               <div class="option-grid-2">
                 <button type="button" class="option-card${summaryMode === 'manual_single' ? ' selected' : ''}" data-ai-summary-mode="manual_single"><span>手动单条</span>${summaryMode === 'manual_single' ? '<span>✓</span>' : ''}</button>
                 <button type="button" class="option-card${summaryMode === 'manual_batch' ? ' selected' : ''}" data-ai-summary-mode="manual_batch"><span>手动批量</span>${summaryMode === 'manual_batch' ? '<span>✓</span>' : ''}</button>
@@ -3346,6 +3564,7 @@
                 <button type="button" class="option-card${summaryMode === 'auto_all' ? ' selected' : ''}" data-ai-summary-mode="auto_all"><span>自动总结公告与作业</span>${summaryMode === 'auto_all' ? '<span>✓</span>' : ''}</button>
               </div>
             </div>
+            </details>
 
             ${conn.message ? `<div class="meta">${E(humanError(conn.message))}</div>` : ''}
             ${aiBatch.message ? `<div class="meta">${E(aiBatch.message)}</div>` : ''}
@@ -5802,14 +6021,6 @@
     if (icsBtn) { downloadCalendar(icsBtn.dataset.downloadIcs || 'both'); return; }
 
     // 待交页切换
-    if (el.closest('[data-scroll-overdue], [data-show-plans]')) {
-      dueTab = 'pending';
-      renderAll();
-      const section = el.closest('[data-scroll-overdue]') ? '#overdue-section' : '#due-list-region';
-      $(section)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      return;
-    }
-
     const dueTabBtn = el.closest('[data-due-tab]');
     if (dueTabBtn) { dueTab = dueTabBtn.dataset.dueTab; renderAll(); return; }
 
@@ -5918,7 +6129,10 @@
     // 配置自动同步（打开+定时 30/60/120/240 分钟 / 仅打开自动同步 / 仅手动）
     const autoSyncBtn = el.closest('[data-set-auto-sync],#enable-launch-sync-btn');
     if (autoSyncBtn) {
-      const mode = autoSyncBtn.dataset.setAutoSync || 'periodic';
+      const choice = autoSyncBtn.dataset.setAutoSync || 'periodic';
+      // 已经是自动时再点「自动」不能把用户在高级设置里选的频率改回默认值。
+      if (choice === 'auto' && (S?.auto_sync?.mode || 'manual') !== 'manual') return;
+      const mode = choice === 'auto' ? 'periodic' : choice;
       const interval = Number(autoSyncBtn.dataset.syncInterval || 120);
       const selected = (S?.desktop_sync?.course_scope || []).map(Number).filter(Boolean);
       if (mode !== 'manual' && !selected.length) { toast('请先勾选至少一门课程'); return; }
@@ -6693,10 +6907,20 @@
       return;
     }
     if (t.id === 'course-search') { renderSidebar(); return; }
+    const targetPanel = t.closest?.('[data-grade-target]');
+    if (targetPanel) {
+      const value = t.value === '' ? NaN : Number(t.value);
+      if (value >= 0 && value <= 100) {
+        gradeTargets.set(targetPanel.dataset.gradeTarget, value);
+        for (const input of targetPanel.querySelectorAll('input')) if (input !== t) input.value = String(value);
+      }
+      targetPanel.querySelector('output').textContent = gradeTargetText(
+        Number(targetPanel.dataset.targetBase), Number(targetPanel.dataset.targetFinal), value);
+      return;
+    }
     if (t.id === 'due-search') {
       dueSearch = t.value;
-      const {summaryHtml, tabsHtml, listHtml} = renderDuePage();
-      $('#content .summary-strip').innerHTML = summaryHtml;
+      const {tabsHtml, listHtml} = renderDuePage();
       $('#content .segmented').innerHTML = tabsHtml;
       $('#due-list-region').innerHTML = listHtml;
       return;
@@ -6718,6 +6942,10 @@
 
   document.addEventListener('toggle', (e) => {
     const panel = e.target;
+    if (panel?.matches?.('[data-advanced]')) {
+      if (panel.open) advancedOpen.add(panel.dataset.advanced);
+      else advancedOpen.delete(panel.dataset.advanced);
+    }
     if (panel?.matches?.('[data-material-ledger-panel]')) {
       const sc = panel.dataset.materialLedgerPanel || '';
       if (sc) {
